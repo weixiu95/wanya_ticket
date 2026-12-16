@@ -194,6 +194,17 @@ button:disabled {
   flex-shrink: 0;
 }
 
+/* 品牌图片 logo：与 .app-logo 同尺寸，圆角裁切避免方形生硬 */
+.app-logo-img {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-md);
+  object-fit: cover;
+  flex-shrink: 0;
+  /* 细边框让浅色图案在浅色背景上仍有轮廓 */
+  box-shadow: 0 0 0 1px var(--border-default);
+}
+
 .app-title {
   font-size: var(--text-lg);
   font-weight: 600;

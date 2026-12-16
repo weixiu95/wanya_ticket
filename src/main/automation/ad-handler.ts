@@ -461,8 +461,8 @@ export class AdHandler {
       return false;
     }
 
-    // 红线校验：即使是关闭按钮也过护栏，防止误命中投票入口
-    const decision = VoteGuard.checkNode(target);
+    // 红线校验：使用 ad 场景（广告元素无 resource-id，白名单无法枚举）
+    const decision = VoteGuard.checkNode(target, "ad");
     if (!decision.allowed) {
       this.deps.logger.warn("ad", "护栏拒绝点击该元素", {
         reason: decision.reason,
@@ -518,8 +518,8 @@ export class AdHandler {
       return false;
     }
 
-    // 红线校验
-    const decision = VoteGuard.checkNode(chosen);
+    // 红线校验（ad 场景：广告答题选项无 resource-id）
+    const decision = VoteGuard.checkNode(chosen, "ad");
     if (!decision.allowed) {
       this.deps.logger.warn("ad", "护栏拒绝点击该选项", { reason: decision.reason });
       return false;
@@ -591,7 +591,8 @@ export class AdHandler {
     });
 
     if (playIcon) {
-      const decision = VoteGuard.checkNode(playIcon);
+      // ad 场景：广告元素无 resource-id，用黑名单策略
+      const decision = VoteGuard.checkNode(playIcon, "ad");
       if (decision.allowed) {
         const c = nodeCenter(playIcon);
         this.deps.logger.info("ad", "点击左上角 Google Play 图标", { x: c.x, y: c.y });
@@ -616,6 +617,13 @@ export class AdHandler {
       });
 
       if (downloadBtn) {
+        // 红线校验：下载按钮同样要过护栏（此前遗漏）
+        const decision = VoteGuard.checkNode(downloadBtn, "ad");
+        if (!decision.allowed) {
+          this.deps.logger.warn("ad", "护栏拒绝点击下载按钮", { reason: decision.reason });
+          return false;
+        }
+
         const c = nodeCenter(downloadBtn);
         this.deps.logger.info("ad", "点击下载按钮以切换到 endcard", {
           text: downloadBtn.text,

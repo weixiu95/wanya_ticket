@@ -7,6 +7,7 @@
  */
 
 import type { DiagnosticReport } from "../../shared/types";
+import logoUrl from "../assets/logo.png";
 
 interface AppHeaderProps {
   /** 诊断报告，用于推导连接状态 */
@@ -53,11 +54,10 @@ export function AppHeader({
   return (
     <header className="app-header">
       <div className="app-brand">
-        <div className="app-logo" aria-hidden="true">
-          W
-        </div>
+        {/* 品牌图标：使用项目内置 logo.png，圆角裁切以贴合圆形徽标观感 */}
+        <img className="app-logo-img" src={logoUrl} alt="" aria-hidden="true" />
         <div>
-          <h1 className="app-title">wanyaAuto</h1>
+          <h1 className="app-title">完雅Auto</h1>
           <p className="app-subtitle">看广告攒心 · 自动完成</p>
         </div>
       </div>

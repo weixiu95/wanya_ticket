@@ -198,26 +198,56 @@ export type GuardDecision =
   | { allowed: false; reason: string; rule: "blacklist" | "not-whitelisted" | "unknown-target" };
 
 /* -------------------------------------------------------------------------- */
+/*                                 点击场景                                    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 点击发生的场景，决定采用哪种校验策略。
+ *
+ * 为什么必须区分（这是上一版最严重的设计缺陷）：
+ *
+ * - `app`（App 内操作）：元素属于 IdolChamp，resource-id 稳定（如 `id/tvJoin`），
+ *   因此可以用「白名单」精确约束——只允许点击已知的安全元素。
+ *
+ * - `ad`（广告内操作）：元素由第三方广告 SDK 动态渲染，
+ *   **全部没有 resource-id**（实测：广告关闭 X、答题选项、Google Play 图标
+ *   的 resource-id 都是空字符串）。白名单在这种情况下必然全部拒绝，
+ *   导致广告永远关不掉。
+ *
+ * 因此广告场景改用「黑名单」策略：只排除明确的投票语义，
+ * 其余放行。这不会削弱红线——广告界面里不可能存在投票按钮，
+ * 而黑名单仍会拦截任何含投票关键词的元素。
+ */
+export type GuardContext = "app" | "ad";
+
+/* -------------------------------------------------------------------------- */
 /*                                   护栏                                      */
 /* -------------------------------------------------------------------------- */
 
 /**
  * 投票禁区护栏。
  *
- * 使用方式：任何点击前必须调用 {@link VoteGuard.checkNode} 或
- * {@link VoteGuard.checkRawCoords}，返回 allowed=false 时必须放弃点击。
+ * 使用方式：
+ * - App 内点击 → {@link VoteGuard.checkNode}(node, "app")
+ * - 广告内点击 → {@link VoteGuard.checkNode}(node, "ad")
+ * - 裸坐标点击 → {@link VoteGuard.checkRawCoords}
+ *
+ * 返回 allowed=false 时必须放弃点击。
  */
 export class VoteGuard {
   /**
    * 检查一个 UI 节点是否允许点击。
    *
    * 判定顺序（顺序即优先级）：
-   * 1. 黑名单（文字 / 描述 / id）—— 最高优先级，命中即拒绝
-   * 2. 白名单（id 后缀）—— 命中则允许
-   * 3. 其余一律拒绝
+   * 1. 黑名单（文字 / 描述 / id）—— 始终生效，最高优先级
+   * 2. 白名单（仅 app 场景）—— 命中则允许
+   * 3. 兜底：app 场景拒绝未知元素；ad 场景放行
+   *
+   * @param node 待检查的节点
+   * @param context 点击场景，默认 app（最严格）
    */
-  static checkNode(node: UiNode): GuardDecision {
-    // ---- 第一关：黑名单。命中即拒绝，不给任何例外 ----
+  static checkNode(node: UiNode, context: GuardContext = "app"): GuardDecision {
+    // ---- 第一关：黑名单。命中即拒绝，任何场景都不例外 ----
     const textBlob = [node.text, node.desc].filter(Boolean).join(" ").toLowerCase();
 
     for (const keyword of VOTE_BLACKLIST) {
@@ -237,6 +267,35 @@ export class VoteGuard {
           reason: `元素 id 命中投票模式 ${pattern}`,
           rule: "blacklist",
         };
+      }
+    }
+
+    /**
+     * ---- 广告场景：通过黑名单即放行 ----
+     *
+     * 广告元素没有 resource-id，无法用白名单穷举。
+     * 这里放行的前提是「已通过上面的投票黑名单」，
+     * 且广告界面本身不存在投票入口，因此不构成红线风险。
+     *
+     * 但有一个例外必须挡住：如果元素的 resource-id 属于本 App
+     * （形如 com.nwz.ichampclient:id/xxx），说明它其实是 App 自己的控件，
+     * 不是广告元素。这种情况必须继续走白名单校验，
+     * 否则「ad 场景」就成了绕过白名单的后门。
+     */
+    if (context === "ad") {
+      /**
+       * 判断是否为本 App 自己的控件。
+       *
+       * 规则：resource-id 形如 `包名:id/xxx`，且包名不是 `android`
+       * （`android:id/content` 之类是系统框架控件，广告树里普遍存在，
+       *  不能因此就把它当 App 控件拦掉）。
+       */
+      const idMatch = node.resourceId.match(/^([\w.]+):id\//);
+      const packagePrefix = idMatch?.[1] ?? "";
+      const isAppOwned = packagePrefix !== "" && packagePrefix !== "android";
+
+      if (!isAppOwned) {
+        return { allowed: true, purpose: "ad-interaction" };
       }
     }
 

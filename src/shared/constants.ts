@@ -5,9 +5,13 @@
  */
 
 /** 应用显示名，用于窗口标题、日志前缀、用户目录名 */
-export const APP_DISPLAY_NAME = "wanyaAuto";
+export const APP_DISPLAY_NAME = "完雅Auto";
 
-/** 应用英文标识，用于 app.setName 与 %APPDATA% 目录名 */
+/** 应用英文标识，用于 app.setName 与 %APPDATA% 目录名。
+ *
+ * 刻意保持英文且不随显示名变化：该值决定用户数据目录（%APPDATA%\wanyaAuto），
+ * 一旦修改，已有的数据库与日志会"消失"（实际留在旧目录里）。
+ * 显示名与内部标识分离是标准做法。 */
 export const APP_INTERNAL_NAME = "wanyaAuto";
 
 /**
