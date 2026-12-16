@@ -13,6 +13,7 @@
  */
 
 import { app, BrowserWindow, dialog, nativeTheme } from "electron";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { APP_DISPLAY_NAME, APP_INTERNAL_NAME, ADB_SERVER_PORT } from "../shared/constants";
 import { resolveAppVersion } from "./core/app-meta";
@@ -118,6 +119,40 @@ function acquireSingleInstanceLock(): boolean {
 }
 
 /**
+ * 定位窗口图标文件。
+ *
+ * 为什么需要多路径探测：开发态与打包态的目录结构不同。
+ * - 开发态：项目根下的 build/icon.ico
+ * - 打包态：图标已由 electron-builder 编进 exe，此处返回 null 让系统用内置图标
+ *
+ * @returns 图标绝对路径；找不到返回 null
+ */
+function resolveWindowIcon(): string | null {
+  const candidates: string[] = [];
+
+  if (!app.isPackaged) {
+    // 本文件编译后在 dist/main/index.js，向上两级是项目根
+    candidates.push(join(__dirname, "..", "..", "build", "icon.ico"));
+    candidates.push(join(app.getAppPath(), "build", "icon.ico"));
+    candidates.push(join(process.cwd(), "build", "icon.ico"));
+  } else {
+    // 打包态：extraResources 之外的位置，通常已被编进 exe，这里仅作兜底
+    candidates.push(join(process.resourcesPath, "icon.ico"));
+  }
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  getLogger().warn("window", "未找到窗口图标，将使用默认图标", {
+    searched: candidates,
+  });
+  return null;
+}
+
+/**
  * 创建主窗口。
  *
  * 安全配置是重点：
@@ -126,6 +161,18 @@ function acquireSingleInstanceLock(): boolean {
  * - sandbox: false          需要 preload 使用 require，但已通过 contextBridge 限制暴露面
  */
 function createMainWindow(): BrowserWindow {
+  /**
+   * 窗口图标（任务栏与标题栏左上角）。
+   *
+   * 开发态必须显式指定，否则会显示 Electron 默认图标——
+   * 这就是之前「左上角图标没改」的真正原因：那个位置由 BrowserWindow
+   * 的 icon 参数决定，与界面里 <img> 渲染的品牌 Logo 是两套东西。
+   *
+   * 打包态由 electron-builder 把 icon.ico 编进 exe，系统自动读取，
+   * 但仍传一次图标可确保任务栏与标题栏一致。
+   */
+  const windowIcon = resolveWindowIcon();
+
   const win = new BrowserWindow({
     width: 1_100,
     height: 760,
@@ -135,6 +182,7 @@ function createMainWindow(): BrowserWindow {
     autoHideMenuBar: true,
     backgroundColor: nativeTheme.shouldUseDarkColors ? "#141519" : "#f5f6f8",
     title: APP_DISPLAY_NAME,
+    ...(windowIcon ? { icon: windowIcon } : {}),
     webPreferences: {
       preload: join(__dirname, "../preload/index.js"),
       contextIsolation: true,
