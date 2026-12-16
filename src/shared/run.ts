@@ -1,0 +1,53 @@
+/**
+ * 任务运行相关的共享类型。
+ *
+ * 主进程推送的进度事件与界面渲染都用同一定义，避免两边字段错位。
+ */
+
+/** 运行状态 */
+export type RunState = "idle" | "running" | "stopping";
+
+/** 可执行技能的描述信息，供界面渲染技能列表 */
+export interface SkillDescriptor {
+  /** 技能 id */
+  id: string;
+  /** 展示名 */
+  name: string;
+  /** 一句话说明 */
+  description: string;
+  /** 预估耗时 */
+  estimatedTime: string;
+  /** 所属 App 展示名 */
+  appName: string;
+  /** 所属 App 包名 */
+  packageName: string;
+}
+
+/** 进度阶段枚举 */
+export type RunStage = "prepare" | "open" | "spin" | "ad" | "reward" | "done";
+
+/**
+ * 运行进度事件。
+ * 用可辨识联合，便于界面穷举处理。
+ */
+export type RunProgressEvent =
+  /** 任务开始 */
+  | { type: "started"; skillId: string; skillName: string }
+  /** 阶段进度 */
+  | {
+      type: "progress";
+      stage: RunStage;
+      current: number;
+      total: number;
+      message: string;
+    }
+  /** 正在停止（已收到停止请求，技能在收尾） */
+  | { type: "stopping" }
+  /** 任务结束 */
+  | {
+      type: "finished";
+      completed: number;
+      heartsGained: number;
+      aborted: boolean;
+      errorMessage?: string;
+    };

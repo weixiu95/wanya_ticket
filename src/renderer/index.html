@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <!--
+      CSP 说明：
+      - script-src 'self' 禁止内联脚本，防止 XSS 注入执行任意代码
+      - img-src 允许 data: 是因为截图以 dataURL 形式展示
+      - connect-src 中的 1217 是开发服务器端口（正式版走 file:// 不需要）
+      - 不使用 unsafe-eval，Vite 生产构建不需要
+    -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self' ws://localhost:1217 http://localhost:1217;"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>wanyaAuto</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="./main.tsx"></script>
+  </body>
+</html>

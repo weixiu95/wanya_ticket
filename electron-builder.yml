@@ -1,0 +1,87 @@
+# =============================================================================
+# electron-builder 打包配置
+# -----------------------------------------------------------------------------
+# 目标：生成免安装的绿色版 wanyaAuto.exe，用户双击即用，无需安装 Node 或 adb。
+#
+# 关键技术点：
+# 1. asar 打包：将 JS 打成一个归档，减少文件数、加快启动；
+#    但 adb.exe 与原生模块必须排除在 asar 外（无法从归档内执行）。
+# 2. extraResources：把 platform-tools 整目录复制到 resources/，
+#    打包后主进程通过 process.resourcesPath 定位。
+# 3. portable 目标：生成单个 exe，运行时自解压到临时目录。
+#    用户拿到的就是一个文件，符合「技术小白」的分发需求。
+# =============================================================================
+
+appId: com.wanya.auto
+productName: wanyaAuto
+copyright: Copyright © 2026 wanya
+
+directories:
+  # 输出目录
+  output: release
+  # 图标等资源目录
+  buildResources: build
+
+# -----------------------------------------------------------------------------
+# 主进程与渲染层产物
+# -----------------------------------------------------------------------------
+files:
+  - dist/**/*
+  # 排除构建产物中不需要分发的内容
+  - "!dist/**/*.map"
+  - "!dist/test/**"
+  - "!dist/probe/**"
+  - "!dist/smoke.png"
+  - package.json
+
+# -----------------------------------------------------------------------------
+# 需要在 asar 之外的文件
+# -----------------------------------------------------------------------------
+# adb.exe 与两个 DLL 必须能被系统直接执行，不能塞进 asar 归档。
+# 原生模块 better-sqlite3 的 .node 文件同理。
+asar: true
+asarUnpack:
+  - "**/node_modules/better-sqlite3/**"
+
+# 随包分发的 adb 组件，复制到 resources/platform-tools/
+extraResources:
+  - from: resources/platform-tools
+    to: platform-tools
+    filter:
+      - "**/*"
+
+# -----------------------------------------------------------------------------
+# Windows 目标
+# -----------------------------------------------------------------------------
+win:
+  # 图标：build/icon.ico，由 scripts/make-icon.mjs 生成
+  icon: build/icon.ico
+  target:
+    # portable：单文件绿色版，双击运行
+    - target: portable
+      arch:
+        - x64
+  # 请求执行级别：普通用户权限即可，不需要管理员
+  requestedExecutionLevel: asInvoker
+  # 文件名：用户看到的就是 wanyaAuto.exe
+  artifactName: wanyaAuto.exe
+
+# portable 目标的额外配置
+portable:
+  # 解压后运行的入口名
+  artifactName: wanyaAuto.exe
+  # 解压到临时目录的固定子目录名，保证多次运行复用
+  unpackDirName: wanyaAuto
+
+# -----------------------------------------------------------------------------
+# 其它
+# -----------------------------------------------------------------------------
+# 关闭自动更新：本项目使用「引导壳 + 载荷分离」方案自行实现强制更新，
+# 不依赖 electron-updater（其 portable 目标下更新行为不可靠）
+publish: null
+
+# 压缩级别：maximum 会让打包慢很多但体积更小，normal 已经足够
+compression: normal
+
+# 不生成 32 位与 arm 版本，减少打包时间
+npmRebuild: false

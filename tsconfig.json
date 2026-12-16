@@ -1,0 +1,11 @@
+{
+  "//": "IDE 语言服务用的聚合配置；严格的分域类型检查由 tsconfig.node.json 与 tsconfig.web.json 分别执行",
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
+    "types": ["node"],
+    "noEmit": true
+  },
+  "include": ["src/**/*.ts", "src/**/*.tsx"]
+}
