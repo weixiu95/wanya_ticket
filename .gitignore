@@ -17,3 +17,6 @@ logs/
 .vscode/
 .idea/
 .DS_Store
+
+# 图标调试产物（icon.ico 是打包必需资源，需要入库）
+build/icon-preview.png
