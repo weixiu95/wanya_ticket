@@ -1,0 +1,368 @@
+/**
+ * 更新服务：版本检查 → 下载 → 校验 → 安装 → 切换 → 重启。
+ *
+ * ═══════════════════════════════════════════════════════════════════════════
+ * 为什么「强制更新」是产品要求而不是可选项
+ *
+ * 本程序靠 ADB 驱动真机完成自动化，App 一改版选择器就会失效。
+ * 若允许用户跳过更新，他们会一直跑旧版本、一直失败，
+ * 然后来问「为什么不好用」——这是最差的体验。
+ * 因此有新版一律强制：不可关闭弹窗、不可 ESC、不可点遮罩关掉，
+ * 只有「立即更新」与「退出程序」两条路。
+ *
+ * 但强制不等于粗暴：下载失败必须给出可操作的出路（去官网手动下载），
+ * 而不是把人锁在一个永远转圈的死界面里。
+ * ═══════════════════════════════════════════════════════════════════════════
+ */
+
+import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import type { Logger } from "../core/logger";
+import {
+  isNewerVersion,
+  isShellCompatible,
+  parseManifest,
+  type UpdateManifest,
+  type UpdatePhase,
+  type UpdateState,
+} from "../../shared/update";
+import { downloadFile, verifySha256 } from "./downloader";
+import { PayloadManager } from "./payload-manager";
+
+export type { UpdatePhase, UpdateState };
+
+/** 更新服务依赖 */
+export interface UpdateServiceDeps {
+  /** 远程清单地址；为空表示未配置（开发态） */
+  manifestUrl: string;
+  /** 当前版本 */
+  currentVersion: string;
+  /** 当前进程的可执行文件路径 */
+  currentExePath: string;
+  /** 用户数据目录 */
+  userDataDir: string;
+  /** 日志器 */
+  logger: Logger;
+  /** 状态变化回调 */
+  onStateChange: (state: UpdateState) => void;
+  /**
+   * 启动新载荷并退出当前进程。
+   *
+   * @param exePath 新载荷的绝对路径
+   * @param version 该载荷对应的版本号，会通过环境变量注入新进程，
+   *                用于切断「清单谎报版本 → 无限重启」的循环
+   */
+  relaunch: (exePath: string, version: string) => void;
+}
+
+/** 检查清单的网络超时 */
+const MANIFEST_TIMEOUT_MS = 8_000;
+
+/**
+ * 更新服务。
+ *
+ * 实例状态机刻意保持线性：checking → available → downloading
+ * → verifying → installing → ready。任何一步失败都进 failed，
+ * 不允许跳步，这样界面只需按 phase 渲染即可，无需推断。
+ */
+export class UpdateService {
+  private readonly deps: UpdateServiceDeps;
+  private readonly payloads: PayloadManager;
+
+  /** 当前状态 */
+  private state: UpdateState;
+
+  /** 已发现的清单，下载时复用 */
+  private manifest: UpdateManifest | null = null;
+
+  /** 中止下载用的信号 */
+  private abortController: AbortController | null = null;
+
+  constructor(deps: UpdateServiceDeps) {
+    this.deps = deps;
+    this.payloads = new PayloadManager(deps.userDataDir, deps.currentVersion);
+    this.state = {
+      phase: "checking",
+      currentVersion: deps.currentVersion,
+    };
+  }
+
+  /** 读取当前状态 */
+  getState(): UpdateState {
+    return { ...this.state };
+  }
+
+  /** 更新状态并推送 */
+  private setState(patch: Partial<UpdateState>): void {
+    this.state = { ...this.state, ...patch };
+    this.deps.onStateChange(this.getState());
+  }
+
+  /**
+   * 检查是否有新版本。
+   *
+   * 这里刻意吞掉所有网络异常并进入 up-to-date 而不是 failed：
+   * 用户可能是没网、可能在公司代理后面，这种情况不应该拦住程序启动。
+   * 强制更新针对的是「确认有新版」，而不是「查不到就禁止使用」。
+   *
+   * @returns 是否发现新版本
+   */
+  async check(): Promise<boolean> {
+    const { manifestUrl, currentVersion, logger } = this.deps;
+
+    // 未配置更新源：开发态或自建分发场景，直接跳过
+    if (!manifestUrl) {
+      logger.info("update", "未配置更新源，跳过版本检查");
+      this.setState({ phase: "disabled" });
+      return false;
+    }
+
+    this.setState({ phase: "checking" });
+
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), MANIFEST_TIMEOUT_MS);
+
+      let response: Response;
+      try {
+        response = await fetch(manifestUrl, {
+          signal: controller.signal,
+          headers: { "User-Agent": "wanyaAuto-updater/1.0", Accept: "application/json" },
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (!response.ok) {
+        logger.warn("update", "版本检查失败：服务器返回异常状态", { status: response.status });
+        this.setState({ phase: "up-to-date" });
+        return false;
+      }
+
+      const raw = (await response.json()) as unknown;
+      const result = parseManifest(raw);
+
+      if (!result.ok) {
+        // 清单格式错误要记 warn 并放行，不能让一个坏清单拦住所有人
+        logger.warn("update", "远程版本清单格式非法", { error: result.error });
+        this.setState({ phase: "up-to-date" });
+        return false;
+      }
+
+      const manifest = result.manifest;
+      logger.info("update", "版本检查完成", {
+        current: currentVersion,
+        remote: manifest.version,
+      });
+
+      if (!isNewerVersion(manifest.version, currentVersion)) {
+        this.setState({ phase: "up-to-date", latestVersion: manifest.version });
+        return false;
+      }
+
+      /* ---- 壳版本兼容性：壳太旧就要求重装完整包 ---- */
+      if (!isShellCompatible(currentVersion, manifest.minShellVersion)) {
+        logger.warn("update", "当前版本过旧，无法自动更新，需重新下载完整程序", {
+          shell: currentVersion,
+          required: manifest.minShellVersion,
+        });
+        this.manifest = manifest;
+        this.setState({
+          phase: "failed",
+          latestVersion: manifest.version,
+          needFullReinstall: true,
+          error: `当前版本 ${currentVersion} 过旧，无法自动更新。请重新下载完整程序。`,
+          fallbackUrl: manifest.fallbackUrl,
+        });
+        return true;
+      }
+
+      this.manifest = manifest;
+      this.setState({
+        phase: "available",
+        latestVersion: manifest.version,
+        notes: manifest.notes,
+        totalBytes: manifest.size,
+        fallbackUrl: manifest.fallbackUrl,
+      });
+      return true;
+    } catch (error) {
+      // 网络问题不应阻断启动
+      logger.warn("update", "版本检查异常，按无更新处理", {
+        reason: error instanceof Error ? error.message.slice(0, 120) : String(error),
+      });
+      this.setState({ phase: "up-to-date" });
+      return false;
+    }
+  }
+
+  /**
+   * 执行下载、校验、安装、切换，并在成功后重启。
+   *
+   * 每一步失败都会让状态进入 failed 并附带可操作的建议，
+   * 界面据此展示「去官网手动下载」按钮。
+   */
+  async downloadAndInstall(): Promise<void> {
+    const { logger, currentVersion, userDataDir } = this.deps;
+    const manifest = this.manifest;
+
+    if (!manifest) {
+      this.setState({ phase: "failed", error: "没有可用的更新信息，请重新检查版本" });
+      return;
+    }
+
+    const tempDir = join(userDataDir, "update-temp");
+    const tempFile = join(tempDir, `payload-${manifest.version}.exe`);
+
+    try {
+      /* ---- 1. 下载 ---- */
+      if (!existsSync(tempDir)) {
+        mkdirSync(tempDir, { recursive: true });
+      }
+      // 清掉上次失败留下的半截文件
+      if (existsSync(tempFile)) {
+        rmSync(tempFile, { force: true });
+      }
+
+      this.abortController = new AbortController();
+      this.setState({ phase: "downloading", percent: 0, receivedBytes: 0 });
+
+      const download = await downloadFile({
+        url: manifest.url,
+        destination: tempFile,
+        signal: this.abortController.signal,
+        onProgress: (progress) => {
+          this.setState({
+            phase: "downloading",
+            percent: progress.percent,
+            receivedBytes: progress.received,
+            totalBytes: progress.total || manifest.size,
+          });
+        },
+      });
+
+      if (!download.ok) {
+        logger.error("update", "下载失败", { reason: download.reason });
+        this.setState({
+          phase: "failed",
+          error: `下载失败：${download.reason}`,
+          // 关键：失败必须给出路，不能把人锁死
+          fallbackUrl: manifest.fallbackUrl,
+        });
+        return;
+      }
+
+      /* ---- 2. 校验 ---- */
+      this.setState({ phase: "verifying", percent: 100 });
+
+      /**
+       * 双重校验：
+       * 下载时已边下边算过哈希，这里再用独立入口复核一次。
+       * 看似重复，但这一步挡住了「磁盘写入被其它进程篡改」这类极端情况，
+       * 而校验一个 120MB 文件只需约 0.3 秒，代价极低。
+       */
+      const hashOk =
+        download.sha256.toLowerCase() === manifest.sha256.toLowerCase() &&
+        verifySha256(tempFile, manifest.sha256);
+
+      if (!hashOk) {
+        logger.error("update", "校验失败，载荷可能被篡改或下载损坏", {
+          expected: manifest.sha256.slice(0, 12),
+          actual: download.sha256.slice(0, 12),
+        });
+        this.setState({
+          phase: "failed",
+          error: "更新包校验失败，文件可能已损坏。请重试或手动下载。",
+          fallbackUrl: manifest.fallbackUrl,
+        });
+        return;
+      }
+
+      /* ---- 3. 安装到载荷目录 ---- */
+      this.setState({ phase: "installing" });
+      const installedPath = this.payloads.install(tempFile, manifest.version);
+
+      if (!installedPath) {
+        /**
+         * 安装失败最常见的两个原因，都直接把话说清楚：
+         * 1. 下载到的不是真正的可执行文件（清单指向了错误的资源）
+         * 2. 磁盘空间不足或权限受限
+         *
+         * 不写含糊的「安装失败」，因为用户看到这句话无法采取任何行动。
+         */
+        logger.error("update", "安装载荷失败", {
+          likely: "文件不是合法的 Windows 可执行文件，或磁盘空间/权限不足",
+        });
+        this.setState({
+          phase: "failed",
+          error: "更新包装不上：文件可能不是完整的程序，或磁盘空间不足。建议去官网手动下载。",
+          fallbackUrl: manifest.fallbackUrl,
+        });
+        return;
+      }
+
+      /* ---- 4. 切换启用版本 ---- */
+      if (!this.payloads.activate(manifest.version, installedPath)) {
+        logger.error("update", "切换版本失败");
+        this.setState({
+          phase: "failed",
+          error: "切换版本失败，请手动下载完整程序。",
+          fallbackUrl: manifest.fallbackUrl,
+        });
+        return;
+      }
+
+      /* ---- 5. 清理临时文件与过期载荷 ---- */
+      try {
+        rmSync(tempFile, { force: true });
+      } catch {
+        // 清理失败不影响更新结果
+      }
+      const removed = this.payloads.cleanupOld();
+      if (removed.length > 0) {
+        logger.info("update", "已清理过期载荷", { versions: removed });
+      }
+
+      /* ---- 6. 准备重启 ---- */
+      logger.info("update", "更新完成，准备重启", {
+        from: currentVersion,
+        to: manifest.version,
+      });
+      this.setState({ phase: "ready", latestVersion: manifest.version });
+
+      // 必须把版本号一并传下去，否则新进程无法得知自己是哪个载荷
+      this.deps.relaunch(installedPath, manifest.version);
+    } catch (error) {
+      logger.error("update", "更新过程异常", undefined, error);
+      this.setState({
+        phase: "failed",
+        error: `更新过程出错：${error instanceof Error ? error.message : String(error)}`,
+        fallbackUrl: manifest.fallbackUrl,
+      });
+    }
+  }
+
+  /** 取消进行中的下载（供「退出程序」按钮使用） */
+  cancel(): void {
+    this.abortController?.abort();
+  }
+
+  /**
+   * 启动时检查是否需要切换到已安装的新载荷。
+   *
+   * 这个逻辑必须放在最早期：若上一次更新已装好新版但还没重启，
+   * 本次启动就应该直接拉起新版，而不是又跑一遍旧版。
+   *
+   * @returns 目标载荷信息；无需切换返回 null
+   */
+  resolvePendingPayload(): { version: string; exePath: string } | null {
+    const target = this.payloads.resolveTarget(this.deps.currentExePath, this.deps.currentVersion);
+    if (target) {
+      this.deps.logger.info("update", "检测到已安装的新版本，切换到该载荷", {
+        from: this.deps.currentVersion,
+        to: target.version,
+      });
+    }
+    return target;
+  }
+}

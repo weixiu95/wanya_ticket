@@ -14,6 +14,7 @@ import { IPC, IPC_EVENT } from "../shared/ipc";
 import type { WanyaApi } from "../shared/api";
 import type { AppRuntimeInfo, DiagnosticReport, VendorKey } from "../shared/types";
 import type { RunProgressEvent, RunState } from "../shared/run";
+import type { UpdateState } from "../shared/update";
 
 /**
  * 构造对外 API。
@@ -101,6 +102,66 @@ const api: WanyaApi = {
     openLogDir: () => ipcRenderer.invoke(IPC.SHELL_OPEN_LOG_DIR) as Promise<void>,
     openUserData: () => ipcRenderer.invoke(IPC.SHELL_OPEN_USER_DATA) as Promise<void>,
     openExternal: (url: string) => ipcRenderer.invoke(IPC.SHELL_OPEN_EXTERNAL, url) as Promise<void>,
+  },
+
+  update: {
+    status: () => ipcRenderer.invoke(IPC.UPDATE_STATUS) as Promise<UpdateState>,
+
+    check: () => ipcRenderer.invoke(IPC.UPDATE_CHECK) as Promise<{ hasUpdate: boolean }>,
+
+    download: () => ipcRenderer.invoke(IPC.UPDATE_DOWNLOAD) as Promise<{ ok: boolean }>,
+
+    quit: () => ipcRenderer.invoke(IPC.UPDATE_QUIT) as Promise<void>,
+
+    /**
+     * 订阅更新状态。
+     * 与 onProgress 同理，必须用包装函数才能在取消订阅时拿到同一引用。
+     */
+    onState: (listener: (state: UpdateState) => void) => {
+      const wrapped = (_event: unknown, payload: UpdateState): void => {
+        listener(payload);
+      };
+      ipcRenderer.on(IPC_EVENT.UPDATE_STATE, wrapped);
+      return () => {
+        ipcRenderer.removeListener(IPC_EVENT.UPDATE_STATE, wrapped);
+      };
+    },
+  },
+
+  ai: {
+    /**
+     * 测试大模型连通性。
+     *
+     * 只转发参数，不在渲染层做任何网络请求——密钥必须留在主进程，
+     * 否则界面一旦被注入脚本就能直接读走用户的 token。
+     */
+    testConnection: (params: { baseUrl: string; model: string; apiKey: string }) =>
+      ipcRenderer.invoke(IPC.AI_TEST, params) as Promise<{ ok: boolean; message: string }>,
+
+    /** 读取脱敏后的配置（不含明文密钥） */
+    getConfig: () =>
+      ipcRenderer.invoke(IPC.AI_GET_CONFIG) as Promise<{
+        configured: boolean;
+        provider: string;
+        baseUrl: string;
+        model: string;
+      }>,
+
+    /** 保存配置（密钥由主进程加密落盘） */
+    saveConfig: (params: {
+      provider: string;
+      baseUrl: string;
+      model: string;
+      apiKey: string;
+    }) =>
+      ipcRenderer.invoke(IPC.AI_SAVE_CONFIG, params) as Promise<{
+        ok: boolean;
+        reason?: string;
+      }>,
+
+    /** 清除配置 */
+    clearConfig: () =>
+      ipcRenderer.invoke(IPC.AI_CLEAR_CONFIG) as Promise<{ ok: boolean }>,
   },
 };
 

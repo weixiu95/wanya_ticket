@@ -28,8 +28,36 @@ import { assertTapPurpose, type TapPurpose } from "../safety/vote-guard";
 
 const execFileAsync = promisify(execFile);
 
+/** 界面树临时文件的序号，避免同一毫秒里两次抓取写到同一个路径 */
+let dumpSerial = 0;
+
+/** 抓取失败后稍等再试，给轮播动画一个停下来的机会 */
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
 /** PNG 文件头魔数，用于校验截图数据是否完整 */
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/**
+ * 从 dumpsys activity 里找出目标应用自己的任务号。
+ *
+ * 浏览器和 IdolChamp 会同时出现在这份输出里，必须按包名取任务，
+ * 不能拿到当前前台（往往已经是浏览器）的那个号。
+ */
+export function findHostTaskId(dump: string, packageName: string): string | null {
+  const escaped = packageName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const taskLine = new RegExp(`Task\\{[^\\n#]*#(\\d+)[^\\n]*${escaped}`);
+  const fromTask = dump.match(taskLine);
+  if (fromTask?.[1]) {
+    return fromTask[1];
+  }
+  const record = new RegExp(`${escaped}/[^\\s}]+\\s+t(\\d+)`);
+  const fromRecord = dump.match(record);
+  return fromRecord?.[1] ?? null;
+}
 
 /** 一条 adb 命令的执行结果 */
 export interface AdbResult {
@@ -260,11 +288,15 @@ export class AdbDriver {
    * 并行发起多个 getprop 与 wm 命令，缩短首次连接等待时间。
    */
   async getSpec(serial: string): Promise<DeviceSpec> {
-    // 并行读取：厂商、品牌、机型、系统版本、SDK、屏幕尺寸、密度
-    const [manufacturer, brand, model, androidVersion, sdk, wmSize, wmDensity] = await Promise.all([
+    // 并行读取：厂商、品牌、机型代号、销售名称、系统版本、SDK、屏幕尺寸、密度
+    const [manufacturer, brand, model, marketA, marketB, marketC, androidVersion, sdk, wmSize, wmDensity] =
+      await Promise.all([
       this.getProp(serial, "ro.product.manufacturer").catch(() => ""),
       this.getProp(serial, "ro.product.brand").catch(() => ""),
       this.getProp(serial, "ro.product.model").catch(() => ""),
+      this.getProp(serial, "ro.config.marketing_name").catch(() => ""),
+      this.getProp(serial, "ro.product.marketname").catch(() => ""),
+      this.getProp(serial, "ro.product.vendor.marketname").catch(() => ""),
       this.getProp(serial, "ro.build.version.release").catch(() => ""),
       this.getProp(serial, "ro.build.version.sdk").catch(() => "0"),
       this.exec(["-s", serial, "shell", "wm", "size"], { timeout: ADB_DEFAULT_TIMEOUT_MS })
@@ -276,6 +308,12 @@ export class AdbDriver {
     ]);
 
     const { width, height } = parseWmSize(wmSize);
+    const modelCode = model.trim();
+    // 销售名和机型代号相同时没有额外信息，留空，避免界面把代号当成型号
+    const marketName =
+      [marketA, marketB, marketC]
+        .map((item) => item.trim())
+        .find((item) => item !== "" && item.toLowerCase() !== modelCode.toLowerCase()) ?? "";
 
     return {
       width,
@@ -286,6 +324,7 @@ export class AdbDriver {
       manufacturer,
       brand,
       model,
+      marketName,
       vendor: normalizeVendor(manufacturer, brand),
     };
   }
@@ -375,6 +414,40 @@ export class AdbDriver {
     );
   }
 
+  /**
+   * 把已经在后台的应用拉回前台，不强制停止。
+   *
+   * 点广告叉点偏时，手机会打开浏览器，IdolChamp 连同刚才的广告页还留在任务栈里。
+   * 强制停止会把这一页清掉，所以先按任务号把原来的页面抬上来。
+   * 读不到任务号时才走启动入口，那一步也不会先杀掉应用。
+   */
+  async bringAppToFront(serial: string, packageName: string): Promise<void> {
+    let taskId: string | null = null;
+    try {
+      const dumped = await this.exec(
+        ["-s", serial, "shell", "dumpsys", "activity", "activities"],
+        { timeout: ADB_DEFAULT_TIMEOUT_MS },
+      );
+      taskId = findHostTaskId(dumped.stdout, packageName);
+    } catch {
+      taskId = null;
+    }
+
+    if (taskId) {
+      try {
+        await this.exec(
+          ["-s", serial, "shell", "cmd", "activity", "move-task-to-front", taskId],
+          { timeout: ADB_DEFAULT_TIMEOUT_MS },
+        );
+        return;
+      } catch {
+        // 个别系统没有这条命令，下面改走启动入口
+      }
+    }
+
+    await this.launchApp(serial, packageName);
+  }
+
   /** 强制停止指定 App（最后的自救手段） */
   async forceStopApp(serial: string, packageName: string): Promise<void> {
     await this.exec(["-s", serial, "shell", "am", "force-stop", packageName], {
@@ -435,50 +508,63 @@ export class AdbDriver {
   /**
    * 抓取 UI 树原始 XML。
    * uiautomator dump 在页面持续动画时会报 "could not get idle state"，
-   * 这种情况下先用 --compressed 重试一次，仍失败则抛错由上层决定是否视觉兜底。
+   * 这时改用压缩模式再试两次。内容仍不是 XML 就抛错，由上层改看截图。
    */
   async dumpUiXml(serial: string): Promise<string> {
-    const remotePath = "/sdcard/wanya_ui.xml";
+    // 每次用不同文件名，避免和另一次抓取写到同一个路径
+    const remotePath = `/sdcard/wanya_ui_${Date.now()}_${dumpSerial}.xml`;
+    dumpSerial += 1;
+    let lastHead = "";
 
-    const tryDump = async (compressed: boolean): Promise<void> => {
-      const args = ["-s", serial, "shell", "uiautomator", "dump"];
-      if (compressed) {
-        args.push("--compressed");
-      }
-      args.push(remotePath);
-      await this.exec(args, { timeout: ADB_DUMP_TIMEOUT_MS });
-    };
-
-    let dumped = false;
     try {
-      await tryDump(false);
-      dumped = true;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        // 首页轮播会让第一次 dump 写不出 XML，压缩模式对动画更宽容
+        const wrote = await this.writeUiDump(serial, remotePath, attempt > 0);
+        if (!wrote && attempt < 2) {
+          await waitMs(400);
+          continue;
+        }
+
+        let xml = "";
+        try {
+          xml = await this.execText(["-s", serial, "exec-out", "cat", remotePath], ADB_DUMP_TIMEOUT_MS);
+        } catch {
+          xml = "";
+        }
+
+        const head = xml.trimStart().slice(0, 80);
+        if (head.startsWith("<?xml") || head.includes("<hierarchy")) {
+          return xml;
+        }
+        lastHead = head;
+        await waitMs(400);
+      }
+    } finally {
+      this.exec(["-s", serial, "shell", "rm", "-f", remotePath], { timeout: 10_000 }).catch(() => {});
+    }
+
+    throw new AdbError({
+      message: "uiautomator dump 返回内容异常，可能页面正在播放受保护内容",
+      command: "shell uiautomator dump",
+      serial,
+      code: -1,
+      stderr: lastHead,
+    });
+  }
+
+  /** 把界面树写到手机上的指定文件。失败时返回 false，由调用方再试 */
+  private async writeUiDump(serial: string, remotePath: string, compressed: boolean): Promise<boolean> {
+    const args = ["-s", serial, "shell", "uiautomator", "dump"];
+    if (compressed) {
+      args.push("--compressed");
+    }
+    args.push(remotePath);
+    try {
+      await this.exec(args, { timeout: ADB_DUMP_TIMEOUT_MS });
+      return true;
     } catch {
-      // 首次失败时用压缩模式重试，压缩模式对动画页面更宽容
+      return false;
     }
-    if (!dumped) {
-      await tryDump(true);
-    }
-
-    // 直接 exec-out cat 取回内容，避免 pull 产生额外文件
-    const xml = await this.execText(["-s", serial, "exec-out", "cat", remotePath], ADB_DUMP_TIMEOUT_MS);
-
-    // 清理手机端临时文件
-    this.exec(["-s", serial, "shell", "rm", "-f", remotePath], { timeout: 10_000 }).catch(() => {});
-
-    // 兜底校验：正常 XML 一定以 <?xml 或 <hierarchy 开头
-    const head = xml.trimStart().slice(0, 40);
-    if (!head.startsWith("<?xml") && !head.includes("<hierarchy")) {
-      throw new AdbError({
-        message: "uiautomator dump 返回内容异常，可能页面正在播放受保护内容",
-        command: "shell uiautomator dump",
-        serial,
-        code: -1,
-        stderr: head,
-      });
-    }
-
-    return xml;
   }
 
   /**
@@ -539,6 +625,57 @@ export class AdbDriver {
     await this.exec(["-s", serial, "shell", "input", "keyevent", "4"], {
       timeout: ADB_DEFAULT_TIMEOUT_MS,
     });
+  }
+
+  /**
+   * 向当前焦点输入框输入文本。
+   *
+   * ══ 安全约束（重要） ══
+   *
+   * 只允许「纯数字」。原因：
+   * 1. adb shell input text 的文本会进入 shell 命令，
+   *    若允许任意字符，理论上存在命令注入风险；
+   * 2. 本项目里唯一需要输入文字的场景是「捐赠数量」，
+   *    它本来就是纯数字。限制成数字既满足需求，又消除风险。
+   *
+   * 调用方必须先确认输入框已聚焦（通常是先 tap 一次）。
+   *
+   * @param serial 设备序列号
+   * @param text 要输入的文本（仅数字）
+   */
+  async inputText(serial: string, text: string): Promise<void> {
+    if (!/^\d+$/.test(text)) {
+      throw new Error(`输入内容必须是纯数字，收到「${text}」`);
+    }
+    await this.exec(["-s", serial, "shell", "input", "text", text], {
+      timeout: ADB_DEFAULT_TIMEOUT_MS,
+    });
+  }
+
+  /**
+   * 清空当前焦点输入框。
+   *
+   * 实现方式：先移到行尾（KEYCODE_MOVE_END = 123），
+   * 再连续发送 DEL（KEYCODE_DEL = 67）。
+   *
+   * 为什么用按键而不是「全选+删除」：
+   * 全选需要长按或组合键，在不同 App 的输入框上行为不一致；
+   * 而「移到行尾 + 连按删除」在原生 EditText 上稳定有效。
+   *
+   * @param serial 设备序列号
+   * @param maxChars 最多删除多少个字符（防止无限循环）
+   */
+  async clearText(serial: string, maxChars = 12): Promise<void> {
+    // 先移到行尾，保证从最后一个字符开始删
+    await this.exec(["-s", serial, "shell", "input", "keyevent", "123"], {
+      timeout: ADB_DEFAULT_TIMEOUT_MS,
+    });
+    // 逐字删除
+    for (let i = 0; i < maxChars; i += 1) {
+      await this.exec(["-s", serial, "shell", "input", "keyevent", "67"], {
+        timeout: ADB_DEFAULT_TIMEOUT_MS,
+      });
+    }
   }
 
   /**

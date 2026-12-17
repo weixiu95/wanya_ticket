@@ -1,74 +1,125 @@
 /**
- * 设计令牌与全局样式。
+ * wanyaAuto 全局样式表
  *
- * 不引入任何 UI 组件库，原因：
- * 1. 体积可控（本项目要打成 exe 分发）；
- * 2. 避免组件库版本升级带来的样式绑架；
- * 3. 界面元素不多，手写 CSS 完全够用且更贴合「小白友好」的目标。
+ * ═══════════════════════════════════════════════════════════════════════════
+ * 设计基准（按产品规范严格执行）
  *
- * 主题通过 CSS 变量切换，跟随系统深色/浅色偏好。
+ * 1. 色彩：奶油白 / 暖米色 / 香槟色为主基调（85%+），
+ *    焦糖色作为强调色（≤10%），暖褐色作为次级点缀（≤5%）。
+ *    严禁大面积使用紫色、蓝色、渐变紫（此前版本违反此条，已彻底移除）。
+ *
+ * 2. 背景：奶油底 + 暖褐色光晕层叠（模拟阳光透过树叶的柔和明暗），
+ *    叠加细颗粒纸纹，拒绝纯色死板填充。
+ *
+ * 3. 卡片：半透明暖白，无阴影，仅靠极细暖色描边与透明度区分层级。
+ *
+ * 4. 按钮：12–16px 圆角。主按钮暖褐色底 + 奶油字；
+ *    次按钮透明底 + 细边框。禁用高饱和渐变。
+ *
+ * 5. 字体层级：主文字暖黑褐色，次级文字暖灰色。行高 1.4–1.6。
+ *
+ * 6. 动效：入场动画错开 100–200ms，缓动 cubic-bezier(0.25,0.46,0.45,0.94)，
+ *    时长 400–600ms；悬停 200ms。过渡追求「慢而柔和」，不做弹跳。
+ *
+ * 7. 间距：全部 8 的倍数。桌面端页面内边距 24–40px。
+ *
+ * 8. 禁止使用纯黑（#000）与纯白（#fff）。
+ * ═══════════════════════════════════════════════════════════════════════════
  */
 
 /* -------------------------------------------------------------------------- */
-/*                                  设计令牌                                   */
+/*                                 1. 设计令牌                                 */
 /* -------------------------------------------------------------------------- */
 
 :root {
-  /* 背景层次：从最底层到最上层卡片 */
-  --bg-base: #f5f6f8;
-  --bg-surface: #ffffff;
-  --bg-subtle: #fafbfc;
-  --bg-inset: #f0f2f5;
+  /* ---- 基础色：奶油白 / 暖米色 / 香槟 ---- */
+  /* 主背景底色，比纯白更暖，长时间看不刺眼 */
+  --cream-base: #f7f3ec;
+  /* 稍深一档的暖米，用于次级面 */
+  --cream-mid: #f0e9de;
+  /* 香槟色，用于分隔线与内嵌区块 */
+  --champagne: #e8dcc8;
+  /* 更浅的奶白，用于卡片高光面 */
+  --cream-light: #fbf8f3;
 
-  /* 文字层次 */
-  --text-primary: #1a1d23;
-  --text-secondary: #5a6270;
-  --text-tertiary: #8b94a3;
+  /* ---- 强调色：焦糖 / 暖褐 ---- */
+  /* 焦糖：唯一的高亮色，用于主按钮、当前项、进度条 */
+  --caramel: #b5824a;
+  --caramel-deep: #9a6b38;
+  --caramel-soft: rgba(181, 130, 74, 0.1);
 
-  /* 边框与分割线 */
-  --border-default: #e2e6eb;
-  --border-strong: #cdd4dd;
+  /* 暖褐：次级强调，用于图标描边、标签底色 */
+  --warm-brown: #6f5a45;
+  --warm-brown-soft: rgba(111, 90, 69, 0.08);
 
-  /* 语义色：正常 / 提醒 / 危险 / 主操作 */
-  --color-success: #16a34a;
-  --color-success-bg: #eafaf0;
-  --color-warning: #d97706;
-  --color-warning-bg: #fff8eb;
-  --color-danger: #dc2626;
-  --color-danger-bg: #fef2f2;
-  --color-info: #2563eb;
-  --color-info-bg: #eff5ff;
-  --color-primary: #2f6bff;
-  --color-primary-hover: #1f56e0;
-  --color-primary-active: #1846c0;
+  /* ---- 文字：暖黑褐 / 暖灰 ---- */
+  /* 不用纯黑，用带暖调的深褐黑，与整体色温统一 */
+  --text-primary: #2e2822;
+  --text-secondary: #6b6056;
+  --text-tertiary: #96897b;
 
-  /* 圆角 */
-  --radius-sm: 6px;
-  --radius-md: 10px;
-  --radius-lg: 14px;
+  /* ---- 描边：极细暖色 ---- */
+  --border-hairline: rgba(111, 90, 69, 0.12);
+  --border-soft: rgba(111, 90, 69, 0.18);
+  --border-strong: rgba(111, 90, 69, 0.28);
+
+  /* ---- 语义色（保持暖调，不引入冷色）---- */
+  --color-success: #6b8e5a;
+  --color-success-bg: rgba(107, 142, 90, 0.1);
+  --color-warning: #b5824a;
+  --color-warning-bg: rgba(181, 130, 74, 0.1);
+  --color-danger: #a85a4a;
+  --color-danger-bg: rgba(168, 90, 74, 0.1);
+  --color-info: #7a6a58;
+  --color-info-bg: rgba(122, 106, 88, 0.08);
+
+  /* ---- 卡片：半透明暖白，不用阴影 ---- */
+  --card-bg: rgba(255, 252, 248, 0.72);
+  --card-bg-hover: rgba(255, 252, 248, 0.88);
+  --card-border: rgba(232, 220, 200, 0.9);
+
+  /**
+   * 兼容别名（修掉 4 处「引用了不存在的变量」的静默失效）。
+   *
+   * 这几个名字是早期版本留下的，TaskPanel / DebugPanel 里仍在引用。
+   * 变量未定义时 CSS 会整体丢弃该条声明，表现为：
+   * - 技能选中项的边框与底色完全消失，看不出哪个被选中
+   * - 调试面板的内嵌区块没有背景，与卡片糊在一起
+   *
+   * 这里把它们映射到现有的暖色令牌，而不是删掉引用处：
+   * 保留别名可以让老代码继续工作，同时统一到同一套配色。
+   */
+  --color-primary: var(--caramel);
+  --border-default: var(--border-soft);
+  --bg-surface: rgba(255, 252, 248, 0.6);
+  --bg-inset: var(--cream-mid);
+
+  /* ---- 圆角：统一 12–16px ---- */
+  --radius-sm: 10px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 20px;
   --radius-pill: 999px;
 
-  /* 阴影 */
-  --shadow-sm: 0 1px 2px rgba(16, 24, 40, 0.05);
-  --shadow-md: 0 4px 12px rgba(16, 24, 40, 0.08);
-  --shadow-lg: 0 12px 32px rgba(16, 24, 40, 0.12);
-
-  /* 间距节奏，统一用 4 的倍数 */
+  /* ---- 间距：严格 8 的倍数 ---- */
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
   --space-4: 16px;
-  --space-5: 20px;
-  --space-6: 24px;
-  --space-8: 32px;
-  --space-10: 40px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-7: 40px;
+  --space-8: 48px;
+  --space-9: 64px;
+  --space-10: 80px;
 
-  /* 字体：优先系统中文字体，保证中文渲染清晰 */
-  --font-sans: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", -apple-system,
-    BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-mono: "Cascadia Mono", "Consolas", "Courier New", monospace;
+  /* ---- 字体 ---- */
+  --font-sans: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB",
+    -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-serif: "Songti SC", "Source Han Serif SC", "Noto Serif SC", "SimSun", Georgia, serif;
+  --font-mono: "Cascadia Mono", Consolas, "Courier New", monospace;
 
-  /* 字号 */
+  /* 字号阶梯 */
   --text-xs: 12px;
   --text-sm: 13px;
   --text-base: 14px;
@@ -76,40 +127,16 @@
   --text-lg: 18px;
   --text-xl: 22px;
   --text-2xl: 28px;
-}
 
-/* 深色主题：跟随系统。仅覆盖颜色类令牌，布局不变 */
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg-base: #131519;
-    --bg-surface: #1b1e24;
-    --bg-subtle: #21252c;
-    --bg-inset: #0f1114;
-
-    --text-primary: #eef1f6;
-    --text-secondary: #a3acbb;
-    --text-tertiary: #6f7887;
-
-    --border-default: #2b3039;
-    --border-strong: #3a4150;
-
-    --color-success: #34d399;
-    --color-success-bg: #10291f;
-    --color-warning: #fbbf24;
-    --color-warning-bg: #2a2110;
-    --color-danger: #f87171;
-    --color-danger-bg: #2c1618;
-    --color-info: #60a5fa;
-    --color-info-bg: #14233b;
-
-    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
-    --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.35);
-    --shadow-lg: 0 12px 32px rgba(0, 0, 0, 0.45);
-  }
+  /* ---- 动效：慢而柔和，不弹跳 ---- */
+  --ease-standard: cubic-bezier(0.25, 0.46, 0.45, 0.94);
+  --duration-enter: 520ms;
+  --duration-hover: 200ms;
+  --duration-slow: 600ms;
 }
 
 /* -------------------------------------------------------------------------- */
-/*                                  基础重置                                   */
+/*                                 2. 基础重置                                 */
 /* -------------------------------------------------------------------------- */
 
 * {
@@ -124,18 +151,18 @@ body,
 }
 
 body {
-  background: var(--bg-base);
+  /* 主背景用奶油底，由 .app-shell 叠加光晕与纸纹 */
+  background: var(--cream-base);
   color: var(--text-primary);
   font-family: var(--font-sans);
   font-size: var(--text-base);
   line-height: 1.6;
-  /* 关闭默认橡皮筋滚动，桌面应用不需要 */
   overscroll-behavior: none;
-  /* 禁止用户误选中界面文字，但保留日志区域的选中能力 */
   user-select: none;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
-/* 允许在需要复制内容的区域选中文字 */
 .selectable {
   user-select: text;
 }
@@ -148,117 +175,622 @@ button {
 
 button:disabled {
   cursor: not-allowed;
-  opacity: 0.55;
+  opacity: 0.45;
+}
+
+/* 焦点样式用焦糖色细描边，不用系统默认的蓝色 */
+:focus-visible {
+  outline: 2px solid var(--caramel);
+  outline-offset: 3px;
 }
 
 /* -------------------------------------------------------------------------- */
-/*                                  布局骨架                                   */
+/*                            3. 应用外壳与背景层                              */
 /* -------------------------------------------------------------------------- */
 
+/*
+ * 背景构成：
+ *
+ * 第 1 层（.app-shell）：奶油底色，照片没铺满时兜底。不放线性渐变，
+ *   避免过渡边在画面中间切出横条。
+ *
+ * 第 2 层（.app-shell-photo）：清晰原图。
+ * 第 3 层（::before）：预烘焙虚化图，径向蒙版让中心只透一点、四周完全虚化。
+ * 第 4 层（::after）：径向蒙版，中心浅、四周压暗。不是一整层均匀半透明。
+ *
+ * 虚化画在 bg-blur.jpg 里，运行时不再用 filter: blur()，避免整屏每帧重算。
+ */
 .app-shell {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100%;
+  min-height: 100%;
+  overflow: hidden;
+  /* 纯色兜底。蒙版和虚化都放在 .app-shell-photo 上，这里不再叠渐变。 */
+  background-color: var(--cream-base);
+}
+
+/**
+ * 背景照片层：清晰原图。
+ * 虚化在 ::before，明暗蒙版在 ::after。两层都是径向的，中心和四周不一样。
+ */
+.app-shell-photo {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-repeat: no-repeat;
+  background-position: center 34%;
+  background-size: cover;
+}
+
+/**
+ * 虚化层。图来自 bg-blur.jpg（离线高斯模糊），这里只负责「哪里虚、哪里清」。
+ *
+ * 蒙版中心留 0.22，所以中间也有一点虚，不是只有四角糊、中间像刀切。
+ * 往外逐步加到完全不透明，边缘是实打实的虚化。
+ * 椭圆而不是正圆：窗口是横的，正圆会让上下先糊完、左右还很清。
+ */
+.app-shell-photo::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image: var(--bg-blur-image);
+  background-repeat: no-repeat;
+  background-position: center 34%;
+  background-size: cover;
+  mask-image: radial-gradient(
+    ellipse 80% 72% at 50% 42%,
+    rgba(0, 0, 0, 0.22) 0%,
+    rgba(0, 0, 0, 0.38) 36%,
+    rgba(0, 0, 0, 0.78) 68%,
+    rgba(0, 0, 0, 1) 100%
+  );
+  -webkit-mask-image: radial-gradient(
+    ellipse 80% 72% at 50% 42%,
+    rgba(0, 0, 0, 0.22) 0%,
+    rgba(0, 0, 0, 0.38) 36%,
+    rgba(0, 0, 0, 0.78) 68%,
+    rgba(0, 0, 0, 1) 100%
+  );
+}
+
+/**
+ * 明暗蒙版。中心一层很浅的暖白，四周压成暖褐。
+ * 中心和边缘的透明度差一截，避免整张图盖上一层同样深的颜色。
+ */
+.app-shell-photo::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(
+    ellipse 72% 66% at 50% 40%,
+    rgba(255, 250, 244, 0.16) 0%,
+    rgba(120, 96, 72, 0.08) 34%,
+    rgba(48, 36, 26, 0.28) 70%,
+    rgba(28, 20, 14, 0.46) 100%
+  );
+}
+
+/**
+ * 内容层浮在背景层之上。
+ *
+ * ⚠️ 这里必须用「显式列出内容元素」而不是 `.app-shell > *`。
+ *
+ * 踩过的坑（同一个根因坑了两次）：
+ * `.app-shell > *` 与 `.app-shell > :not(.app-shell-photo)` 的特异性都是 0,2,0，
+ * 高于 `.update-backdrop` / `.modal-backdrop` 的 0,1,0。
+ * 于是浮层的 `position: fixed` 被强行改写成 `relative`，
+ * `inset: 0` 随之失效，元素退回正常文档流：
+ * - 背景图那次表现为「背景层高度塌缩为 0，照片完全不可见」
+ * - 更新弹窗这次表现为「弹窗掉到页面下方 181px，不居中」
+ *
+ * 现在只对三个真正的内容容器生效，浮层不再被误伤。
+ */
+.top-bar,
+.main-scroll,
+.page-footer {
+  position: relative;
+  z-index: 1;
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                4. 顶部栏                                    */
+/* -------------------------------------------------------------------------- */
+
+.top-bar {
+  display: flex;
+  align-items: center;
+  /**
+   * ⚠️ 必须是 flex-end，不能用 space-between。
+   *
+   * 之前「按钮跑到左上角」的根因就在这里：
+   * 品牌区移除后，top-bar 里只剩 nav 一个子元素，
+   * 而 space-between 在单子元素时会把该元素推到**起始端（左）**。
+   * 改为 flex-end 后无论有几个子元素，导航都稳定靠右。
+   */
+  justify-content: flex-end;
+  gap: var(--space-4);
+  /**
+   * 上内边距 40px。
+   *
+   * 右上角「文档 / 配置专区」要紧贴标题栏会显得顶在窗口上沿。
+   * 只加大上内边距，把这两个按钮整体下移一截，左右间距保持不变。
+   */
+  padding: 40px var(--space-5) var(--space-3);
+  flex-shrink: 0;
+  position: relative;
+}
+
+/**
+ * 导航容器。
+ *
+ * ══ 这里用 margin-left: auto 而不是只靠父容器的 justify-content ══
+ *
+ * 只写 justify-content: flex-end 在「父容器有多个子元素」时会出问题：
+ * 它把整组元素推到右边，导航就不再是屏幕最右端那块。
+ *
+ * margin-left: auto 是更可靠的写法：无论前面有多少兄弟元素，
+ * 这一块始终被推到剩余空间的尽头，也就是紧贴右侧。
+ * 两种方式同时使用，确保按钮永远在右上角。
+ */
+.top-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-left: auto;
+}
+
+/* ---- 品牌区样式已移除（TopBar 不再渲染品牌区，保留样式只会成为死代码）---- */
+
+/**
+ * 顶部圆角按钮。
+ *
+ * 白底 + **棕色文字**：用户在截图上标注「里面的文字用棕色」。
+ * 白底保证在暗角背景上清晰可辨，棕字与整体暖色调统一，
+ * 比黑字更贴合这套配色。
+ */
+.chip-button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(255, 255, 255, 0.55);
+  background: rgba(255, 255, 255, 0.9);
+  color: var(--warm-brown);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  transition:
+    background-color var(--duration-hover) var(--ease-standard),
+    border-color var(--duration-hover) var(--ease-standard),
+    color var(--duration-hover) var(--ease-standard);
+}
+
+.chip-button:hover {
+  background: #ffffff;
+  border-color: rgba(255, 255, 255, 0.8);
+  color: var(--caramel-deep);
+}
+
+/* 当前页面：纯白底 + 焦糖描边，用描边而非填充色标示位置 */
+.chip-button--active {
+  background: #ffffff;
+  border-color: rgba(181, 130, 74, 0.75);
+  color: var(--caramel-deep);
+}
+
+/*
+ * 已经在这一页时，悬停不再改成半透明焦糖底。
+ * 那层 16% 的底色会透出后面的照片，白胶囊一下子变成脏褐色。
+ * 停在当前页就保持白底，只把描边略加深。
+ */
+.chip-button--active:hover {
+  background: #ffffff;
+  border-color: var(--caramel);
+  color: var(--caramel-deep);
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                5. 主内容区                                  */
+/* -------------------------------------------------------------------------- */
+
+.main-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+/* 滚动条：细、暖色、几乎不打扰视觉 */
+.main-scroll::-webkit-scrollbar {
+  width: 10px;
+}
+
+.main-scroll::-webkit-scrollbar-thumb {
+  background: rgba(111, 90, 69, 0.16);
+  border-radius: var(--radius-pill);
+  border: 3px solid transparent;
+  background-clip: content-box;
+}
+
+.main-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(111, 90, 69, 0.26);
+  background-clip: content-box;
+}
+
+/* 页面容器 */
+.page {
+  width: 100%;
+  max-width: 980px;
+  margin: 0 auto;
+  padding: var(--space-5) var(--space-7) var(--space-8);
+}
+
+/**
+ * 非首页内容收成窗口宽度的 75%，水平居中。
+ * 铺满窗口时两侧照片几乎看不见，面板会显得又宽又满。
+ */
+.page:not(.page--home) {
+  display: flex;
+  flex-direction: column;
+  /* 子项默认拉满宽度；返回按钮自己用 align-self 收回内容宽度 */
+  align-items: stretch;
+  gap: var(--space-4);
+  width: 75%;
+  max-width: 75%;
+  margin-left: auto;
+  margin-right: auto;
+  height: auto;
+  padding: 12px 0 40px;
+}
+
+/**
+ * 白色内容面板 —— 已废弃，改为「透明容器 + 卡片区块」。
+ *
+ * ══ 为什么撤掉 ══
+ *
+ * 用户反馈：「这个白色面板效果不好，里面的字又小又看不清，还是不要了」。
+ *
+ * 问题出在结构：整块纯白面板 + 内部滚动，导致内容被压在一个固定高度的框里，
+ * 视觉上像「嵌进照片的一扇小窗」，而不是原本那种浮在背景上的卡片。
+ *
+ * 现在 .panel 只作为纵向排列容器（透明、无背景、无高度约束），
+ * 每个 .panel-section 单独渲染成一张卡片 —— 恢复原来的观感，
+ * 同时保留「按区块组织内容」的结构。
+ */
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  /* 容器本身完全透明，背景照片透出来 */
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  /* 不限制高度、不内滚动，回到整页滚动 */
+  height: auto;
+  min-height: 0;
+  overflow: visible;
+}
+
+/** 面板内的内容容器：只负责内边距与间距 */
+.panel-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: 0;
+}
+
+/**
+ * 面板内的区块 = 一张卡片。
+ *
+ * 半透明暖白 + 极细描边，与改造前的 .card 视觉一致。
+ * 这样文字落在浅底上，对比度足够，不会出现「字小又看不清」。
+ */
+.panel-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  /* 和「运行环境」那张卡片同一套：暖白底、细描边、标题下一条分隔线 */
+  padding: 0 0 var(--space-5);
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius-lg);
+  background: var(--card-bg);
   overflow: hidden;
 }
 
-/* 顶部栏 */
-.app-header {
+/*
+ * 专区卡片加实。首页图标可以透出照片，专区里的字不行。
+ * 0.72 会让麦田从字缝里透出来，这里统一到接近实色的暖白。
+ */
+.page:not(.page--home) .card,
+.page:not(.page--home) .panel-section {
+  background: rgba(255, 252, 248, 0.96);
+}
+
+/* 里面已经是一张 .card 时，外层不再套第二层底，也不再给它加内边距 */
+.page:not(.page--home) .panel-section:has(> .card),
+.panel-section:has(> .card) {
+  padding: 0;
+  border: none;
+  background: transparent;
+  overflow: visible;
+}
+
+.panel-section:has(> .card) > :not(.panel-section-title) {
+  padding-left: 0;
+  padding-right: 0;
+}
+
+.panel-section + .panel-section {
+  padding-top: 0;
+  border-top: none;
+}
+
+/** 区块标题，对应卡片头：左右分布，底部分隔线 */
+.panel-section-title {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-4);
-  padding: var(--space-4) var(--space-6);
-  background: var(--bg-surface);
-  border-bottom: 1px solid var(--border-default);
-  flex-shrink: 0;
+  gap: var(--space-3);
+  margin: 0;
+  padding: var(--space-4) var(--space-5);
+  border-bottom: 1px solid var(--border-hairline);
+  font-size: var(--text-base);
+  font-weight: 600;
+  color: var(--text-primary);
+  letter-spacing: 0.01em;
 }
 
-.app-brand {
+/** 标题以外的内容收进卡片身体，左右和标题对齐 */
+.panel-section > :not(.panel-section-title) {
+  padding-left: var(--space-5);
+  padding-right: var(--space-5);
+}
+
+/*
+ * 测试结果是一块有底色的条。
+ * 上面那条规则的内边距算在色块里面，底色仍然贴着卡片边。
+ * 改成外边距，色块才和上面的文字、按钮对齐，两边留出卡片底色。
+ */
+.panel-section > .hint {
+  margin-left: var(--space-5);
+  margin-right: var(--space-5);
+  padding: var(--space-4);
+}
+
+/** 面板内的页面标题区（返回按钮所在行） */
+.panel-head {
   display: flex;
   align-items: center;
   gap: var(--space-3);
-}
-
-.app-logo {
-  width: 34px;
-  height: 34px;
-  border-radius: var(--radius-md);
-  background: linear-gradient(135deg, var(--color-primary), #7c3aed);
-  color: #fff;
-  display: grid;
-  place-items: center;
-  font-weight: 700;
-  font-size: var(--text-md);
-  letter-spacing: -0.5px;
   flex-shrink: 0;
+  padding: 0;
 }
 
-/* 品牌图片 logo：与 .app-logo 同尺寸，圆角裁切避免方形生硬 */
-.app-logo-img {
-  width: 34px;
-  height: 34px;
-  border-radius: var(--radius-md);
-  object-fit: cover;
-  flex-shrink: 0;
-  /* 细边框让浅色图案在浅色背景上仍有轮廓 */
-  box-shadow: 0 0 0 1px var(--border-default);
+/*
+ * 首页：内容在内容区垂直居中。
+ * 减去顶部栏与页脚占高，让视觉中心落在内容区而非窗口几何中心。
+ */
+.page--home {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  max-width: 1080px;
+  min-height: calc(100vh - 168px);
+  padding-top: 0;
+  padding-bottom: var(--space-6);
 }
 
-.app-title {
+/* -------------------------------------------------------------------------- */
+/*                                 6. 首页 Hero                                */
+/* -------------------------------------------------------------------------- */
+
+.hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  /*
+   * 大标题和副标题一起上移一小段。
+   * relative + top 只改视觉位置，不收回原来占的高度，
+   * 下面那排圆形图标因此留在原处。
+   */
+  position: relative;
+  top: -30px;
+}
+
+/**
+ * 品牌标题图。
+ *
+ * ══ 两个调整 ══
+ *
+ * 1. **放大**：用户两次反馈「还是有点小」。
+ *    从 clamp(360px, 46vw, 620px) 提到 clamp(440px, 58vw, 780px)。
+ *
+ * 2. **改成白色**：原图是棕色位图（实测主色 R128 G96 B96），
+ *    在加深后的暗背景上对比度极低、看不清。图片本身无法改色，
+ *    因此用 `brightness(0) invert(1)` 把全部非透明像素转成纯白。
+ *    这个滤镜只作用于颜色、保留 alpha，所以字形边缘依旧干净。
+ *    再加一层淡投影，确保落在照片亮部时也不糊。
+ */
+.hero-logo {
+  display: block;
+  width: clamp(440px, 58vw, 780px);
+  height: auto;
+  filter: brightness(0) invert(1) drop-shadow(0 2px 12px rgba(46, 40, 34, 0.5));
+}
+
+/*
+ * 副标题贴近书法标题。
+ *
+ * 标题图 1400×543，字形几乎贴到底边（底部透明只有 8px）。
+ * 负 margin 在这里曾经不收距离，所以改用相对定位把文字往上挪，
+ * 再用同样的负 margin-bottom 把空出来的位置还回去，下面的图标不会被顶开。
+ */
+.hero-tagline {
+  position: relative;
+  top: -56px;
+  margin: 0 0 -56px;
+  font-family: var(--font-serif);
   font-size: var(--text-lg);
-  font-weight: 600;
-  margin: 0;
-  line-height: 1.3;
-}
-
-.app-subtitle {
-  font-size: var(--text-xs);
-  color: var(--text-tertiary);
-  margin: 0;
-}
-
-/* 主体：左侧内容 + 右侧状态栏 */
-.app-body {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 340px;
-  gap: var(--space-5);
-  padding: var(--space-6);
-  overflow-y: auto;
-  align-items: start;
-}
-
-@media (max-width: 1080px) {
-  .app-body {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-.app-main {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-5);
-  min-width: 0;
-}
-
-.app-side {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-5);
-  min-width: 0;
+  font-weight: 400;
+  line-height: 1.2;
+  color: rgba(255, 250, 244, 0.9);
+  letter-spacing: 0.18em;
+  /* 暗底浅字加一层极淡投影，防止落在照片亮部时糊掉 */
+  text-shadow: 0 1px 8px rgba(46, 40, 34, 0.5);
 }
 
 /* -------------------------------------------------------------------------- */
-/*                                    卡片                                     */
+/*                              7. 圆形 App 图标区                             */
 /* -------------------------------------------------------------------------- */
 
-.card {
-  background: var(--bg-surface);
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-sm);
+/*
+ * 三列等距居中。
+ * 用 flex + gap 而非 grid 1fr：图标按自身尺寸排列，间距由 gap 精确控制，
+ * 不会因为容器宽度变化被拉到屏幕两端。
+ */
+.desktop-grid {
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  gap: var(--space-8);
+  margin-top: var(--space-8);
+  width: 100%;
+}
+
+/* 单个入口：竖向排列，宽度由内容决定 */
+.app-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 176px;
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+
+/*
+ * 标题下方三个圆形图标：鼠标停上去时轻轻上浮并放大。
+ * 只动圆形图片本身，名字不跟着跳。
+ */
+
+/*
+ * 圆形图标容器
+ *
+ * 不用投影，改用「一圈暖白描边 + 极淡暖褐晕」：
+ * 在奶油底上，投影会显脏；细描边更贴合手账式的干净质感。
+ */
+.app-icon-wrap {
+  position: relative;
+  width: 132px;
+  height: 132px;
+  border-radius: 50%;
   overflow: hidden;
+  border: 1px solid rgba(255, 253, 249, 0.9);
+  box-shadow: 0 0 0 1px rgba(111, 90, 69, 0.08);
+  flex-shrink: 0;
+  transition: transform 220ms var(--ease-standard);
 }
+
+.app-tile:hover .app-icon-wrap {
+  transform: translateY(-8px) scale(1.08);
+}
+
+.app-tile:active .app-icon-wrap {
+  transform: translateY(-2px) scale(1.03);
+}
+.app-icon {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/*
+ * 未开发：只做轻微灰度，不再降透明度。
+ * 之前 saturate + opacity 会让圆形照片透出背景，看起来发灰发糊。
+ * 现在照片保持清晰，只带一点灰，用来和已上线的入口区分。
+ */
+.app-icon-wrap--disabled {
+  filter: grayscale(0.38);
+}
+
+/* 专区名（浮在背景照片上，因此用浅色） */
+.app-name {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin-top: var(--space-3);
+  font-size: var(--text-base);
+  font-weight: 500;
+  color: rgba(255, 250, 244, 0.94);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  /* 暗底浅字加投影，避免落在照片亮部时糊掉 */
+  text-shadow: 0 1px 8px rgba(46, 40, 34, 0.46);
+}
+
+/**
+ * 「开发中」小标签。
+ *
+ * 背景蒙层加深后，原来的暖褐底 + 暖灰字在暗底上几乎消失，
+ * 改为半透明暖白底 + 浅字，保持「不抢注意力」的同时可辨认。
+ */
+.app-name-tag {
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 250, 244, 0.16);
+  color: rgba(255, 250, 244, 0.82);
+  font-size: 10px;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-shadow: none;
+}
+
+/* 专区的功能说明 */
+.app-desc {
+  margin-top: var(--space-1);
+  font-size: var(--text-xs);
+  color: rgba(255, 250, 244, 0.72);
+  text-align: center;
+  line-height: 1.5;
+  text-shadow: 0 1px 6px rgba(46, 40, 34, 0.4);
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                  8. 卡片                                    */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * 卡片：半透明暖白 + 极细暖色描边，无阴影。
+ * 靠透明度而不是投影做层级，在奶油背景上更干净。
+ */
+.card {
+  background: var(--card-bg);
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  transition:
+    background-color var(--duration-hover) var(--ease-standard),
+    border-color var(--duration-hover) var(--ease-standard);
+}
+
+/* 任务卡片与配置专区卡片共用上面的 0.96 暖白，这里不再单独写一份 */
+
+/**
+ * 卡片悬停效果已移除。
+ *
+ * 用户明确要求「不要弄这种鼠标悬停上去的效果，不要再自我发挥了」。
+ * 之前的 .card:hover 会改变背景色与描边，鼠标扫过时整片界面会闪烁，
+ * 在一个信息密集的配置页里这是干扰而非帮助。
+ *
+ * 现在卡片是完全静态的，不再对鼠标位置做出反应。
+ */
 
 .card-header {
   display: flex;
@@ -266,16 +798,18 @@ button:disabled {
   justify-content: space-between;
   gap: var(--space-3);
   padding: var(--space-4) var(--space-5);
-  border-bottom: 1px solid var(--border-default);
+  border-bottom: 1px solid var(--border-hairline);
 }
 
 .card-title {
-  font-size: var(--text-md);
-  font-weight: 600;
-  margin: 0;
   display: flex;
   align-items: center;
   gap: var(--space-2);
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: 600;
+  color: var(--text-primary);
+  letter-spacing: 0.01em;
 }
 
 .card-body {
@@ -286,12 +820,8 @@ button:disabled {
   padding: var(--space-4);
 }
 
-.card-body--flush {
-  padding: 0;
-}
-
 /* -------------------------------------------------------------------------- */
-/*                                    按钮                                     */
+/*                                  9. 按钮                                    */
 /* -------------------------------------------------------------------------- */
 
 .btn {
@@ -299,70 +829,79 @@ button:disabled {
   align-items: center;
   justify-content: center;
   gap: var(--space-2);
-  padding: 9px var(--space-4);
+  padding: var(--space-2) var(--space-4);
   border-radius: var(--radius-md);
   border: 1px solid transparent;
   font-size: var(--text-base);
   font-weight: 500;
   line-height: 1.4;
-  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
   white-space: nowrap;
+  transition:
+    background-color var(--duration-hover) var(--ease-standard),
+    border-color var(--duration-hover) var(--ease-standard),
+    color var(--duration-hover) var(--ease-standard),
+    transform var(--duration-hover) var(--ease-standard);
 }
 
+/* 主按钮：暖褐底 + 奶油字，唯一的实色按钮 */
 .btn--primary {
-  background: var(--color-primary);
-  color: #fff;
+  background: var(--warm-brown);
+  color: #faf6f0;
 }
 
 .btn--primary:hover:not(:disabled) {
-  background: var(--color-primary-hover);
+  background: #5e4b39;
 }
 
 .btn--primary:active:not(:disabled) {
-  background: var(--color-primary-active);
+  transform: scale(0.985);
 }
 
+/* 次按钮：透明底 + 细边框 */
 .btn--secondary {
-  background: var(--bg-surface);
+  background: rgba(255, 252, 248, 0.6);
   color: var(--text-primary);
-  border-color: var(--border-strong);
+  border-color: var(--border-soft);
 }
 
 .btn--secondary:hover:not(:disabled) {
-  background: var(--bg-subtle);
+  background: var(--card-bg-hover);
+  border-color: var(--border-strong);
 }
 
+/* 幽灵按钮：无边框，悬停才显底色 */
 .btn--ghost {
   background: transparent;
   color: var(--text-secondary);
-  border-color: transparent;
 }
 
 .btn--ghost:hover:not(:disabled) {
-  background: var(--bg-inset);
+  background: var(--warm-brown-soft);
   color: var(--text-primary);
 }
 
+/* 危险操作：低饱和暖红，只用文字与浅底，不做红底白字 */
 .btn--danger {
   background: var(--color-danger-bg);
   color: var(--color-danger);
-  border-color: transparent;
+  border-color: rgba(168, 90, 74, 0.24);
 }
 
 .btn--danger:hover:not(:disabled) {
-  background: var(--color-danger);
-  color: #fff;
+  background: rgba(168, 90, 74, 0.18);
+  border-color: rgba(168, 90, 74, 0.4);
 }
 
 .btn--sm {
-  padding: 6px var(--space-3);
+  padding: var(--space-1) var(--space-3);
   font-size: var(--text-sm);
   border-radius: var(--radius-sm);
 }
 
 .btn--lg {
-  padding: 12px var(--space-6);
+  padding: var(--space-3) var(--space-6);
   font-size: var(--text-md);
+  border-radius: var(--radius-lg);
 }
 
 .btn--block {
@@ -370,18 +909,17 @@ button:disabled {
 }
 
 /* -------------------------------------------------------------------------- */
-/*                                  状态指示                                   */
+/*                                10. 状态徽标                                 */
 /* -------------------------------------------------------------------------- */
 
 .badge {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 3px 10px;
+  padding: 2px var(--space-2);
   border-radius: var(--radius-pill);
   font-size: var(--text-xs);
   font-weight: 500;
-  line-height: 1.6;
   white-space: nowrap;
 }
 
@@ -406,22 +944,21 @@ button:disabled {
 }
 
 .badge--neutral {
-  background: var(--bg-inset);
+  background: var(--warm-brown-soft);
   color: var(--text-secondary);
 }
 
-/* 状态圆点 */
 .dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   flex-shrink: 0;
   background: currentColor;
 }
 
-/* 呼吸动画：仅用于「已连接」，用 transform 保证性能 */
+/* 呼吸动画：只动透明度与缩放，幅度很小 */
 .dot--pulse {
-  animation: dot-pulse 2s ease-in-out infinite;
+  animation: dot-pulse 2.4s var(--ease-standard) infinite;
 }
 
 @keyframes dot-pulse {
@@ -431,20 +968,13 @@ button:disabled {
     opacity: 1;
   }
   50% {
-    transform: scale(1.35);
-    opacity: 0.65;
-  }
-}
-
-/* 尊重系统的减少动效偏好 */
-@media (prefers-reduced-motion: reduce) {
-  .dot--pulse {
-    animation: none;
+    transform: scale(1.25);
+    opacity: 0.62;
   }
 }
 
 /* -------------------------------------------------------------------------- */
-/*                                  提示条                                     */
+/*                                11. 提示条                                   */
 /* -------------------------------------------------------------------------- */
 
 .hint {
@@ -452,8 +982,8 @@ button:disabled {
   gap: var(--space-3);
   padding: var(--space-4);
   border-radius: var(--radius-md);
-  border: 1px solid transparent;
-  border-left-width: 3px;
+  border-left: 2px solid transparent;
+  background: rgba(255, 252, 248, 0.66);
 }
 
 .hint--info {
@@ -461,9 +991,52 @@ button:disabled {
   border-left-color: var(--color-info);
 }
 
+/* 连接成功：实底 + 清晰左边线，避免 10% 绿底透出照片后看不清 */
+.hint--success {
+  background: rgba(247, 243, 236, 0.98);
+  border: 1px solid rgba(107, 142, 90, 0.35);
+  border-left: 3px solid var(--color-success);
+}
+
+.hint--success .hint-icon,
+.hint--success .hint-title {
+  color: var(--color-success);
+  font-weight: 600;
+}
+
 .hint--warning {
   background: var(--color-warning-bg);
   border-left-color: var(--color-warning);
+}
+
+/*
+ * 专区页上的提示条是直接浮在背景照片上的。
+ * 原来用 10% 焦糖底，字是深色，会和人像糊在一起。
+ * 这里改成接近实色的暖白卡片，左边留一条焦糖边，字和按钮都落在浅底上。
+ */
+.page:not(.page--home) > .stack > .hint.hint--warning {
+  background: rgba(255, 252, 248, 0.96);
+  border: 1px solid rgba(181, 130, 74, 0.45);
+  border-left: 3px solid var(--caramel);
+}
+
+.page:not(.page--home) > .stack > .hint.hint--warning .hint-icon {
+  color: var(--caramel-deep);
+  font-weight: 700;
+}
+
+.page:not(.page--home) > .stack > .hint.hint--warning .hint-title {
+  color: var(--text-primary);
+}
+
+.page:not(.page--home) > .stack > .hint.hint--warning .hint-detail {
+  color: var(--text-secondary);
+}
+
+.page:not(.page--home) > .stack > .hint.hint--warning .btn--secondary {
+  background: #ffffff;
+  border-color: rgba(111, 90, 69, 0.28);
+  color: var(--warm-brown);
 }
 
 .hint--error {
@@ -472,9 +1045,9 @@ button:disabled {
 }
 
 .hint-icon {
-  font-size: 16px;
-  line-height: 1.4;
   flex-shrink: 0;
+  font-size: var(--text-base);
+  line-height: 1.6;
 }
 
 .hint-content {
@@ -483,26 +1056,29 @@ button:disabled {
 }
 
 .hint-title {
-  font-weight: 600;
-  font-size: var(--text-base);
   margin: 0 0 var(--space-1);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-primary);
 }
 
 .hint-detail {
+  margin: 0;
   font-size: var(--text-sm);
   color: var(--text-secondary);
-  margin: 0;
+  line-height: 1.7;
 }
 
 .hint-steps {
-  margin: var(--space-3) 0 0;
+  margin: var(--space-2) 0 0;
   padding-left: 18px;
   font-size: var(--text-sm);
   color: var(--text-secondary);
+  line-height: 1.8;
 }
 
 .hint-steps li {
-  margin-bottom: 5px;
+  margin-bottom: 2px;
 }
 
 .hint-steps li:last-child {
@@ -510,14 +1086,8 @@ button:disabled {
 }
 
 /* -------------------------------------------------------------------------- */
-/*                                 设备信息                                    */
+/*                                12. 设备信息                                 */
 /* -------------------------------------------------------------------------- */
-
-.device-card {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-4);
-}
 
 .device-headline {
   display: flex;
@@ -527,48 +1097,50 @@ button:disabled {
 }
 
 .device-model {
+  margin: 0;
   font-size: var(--text-lg);
   font-weight: 600;
-  margin: 0;
   line-height: 1.4;
 }
 
 .device-serial {
+  margin: var(--space-1) 0 0;
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   color: var(--text-tertiary);
-  margin: var(--space-1) 0 0;
 }
 
-/* 规格网格 */
+/* 规格网格：内嵌区块用香槟色，与卡片形成内外层次 */
 .spec-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
-  gap: var(--space-3);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-2);
   margin: 0;
 }
 
 .spec-item {
-  background: var(--bg-inset);
-  border-radius: var(--radius-sm);
   padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  /* 格子本身也加实，避免字压在照片上 */
+  background: rgba(243, 236, 224, 0.92);
 }
 
 .spec-label {
+  margin: 0 0 2px;
   font-size: var(--text-xs);
   color: var(--text-tertiary);
-  margin: 0 0 2px;
 }
 
 .spec-value {
+  margin: 0;
   font-size: var(--text-sm);
   font-weight: 500;
-  margin: 0;
-  word-break: break-all;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
 }
 
 /* -------------------------------------------------------------------------- */
-/*                                  空状态                                     */
+/*                                 13. 空状态                                  */
 /* -------------------------------------------------------------------------- */
 
 .empty-state {
@@ -577,62 +1149,64 @@ button:disabled {
   align-items: center;
   justify-content: center;
   gap: var(--space-3);
-  padding: var(--space-10) var(--space-6);
+  padding: var(--space-8) var(--space-5);
   text-align: center;
 }
 
 .empty-icon {
-  width: 56px;
-  height: 56px;
-  border-radius: 50%;
-  background: var(--bg-inset);
   display: grid;
   place-items: center;
-  font-size: 24px;
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  background: rgba(232, 220, 200, 0.6);
+  font-size: var(--text-xl);
   color: var(--text-tertiary);
 }
 
 .empty-title {
-  font-size: var(--text-md);
-  font-weight: 600;
   margin: 0;
+  font-size: var(--text-base);
+  font-weight: 600;
 }
 
 .empty-desc {
+  max-width: 420px;
+  margin: 0;
   font-size: var(--text-sm);
   color: var(--text-secondary);
-  margin: 0;
-  max-width: 420px;
+  line-height: 1.7;
 }
 
 /* -------------------------------------------------------------------------- */
-/*                                  厂商引导                                   */
+/*                               14. 机型引导                                  */
 /* -------------------------------------------------------------------------- */
 
 .tricky-point {
-  background: var(--color-warning-bg);
-  border-radius: var(--radius-md);
+  margin: 0 0 var(--space-4);
   padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  background: var(--color-warning-bg);
   font-size: var(--text-sm);
   color: var(--text-secondary);
-  margin: 0 0 var(--space-4);
+  line-height: 1.7;
 }
 
 .tricky-point strong {
-  color: var(--color-warning);
+  color: var(--caramel-deep);
 }
 
-/* 步骤列表：用时间轴样式呈现，比纯文字更容易照着做 */
+/* 分步引导：序号用焦糖色，连接线用发丝线 */
 .step-list {
-  list-style: none;
   margin: 0;
   padding: 0;
+  list-style: none;
   counter-reset: step;
 }
 
 .step-item {
   position: relative;
-  padding-left: 36px;
+  padding-left: var(--space-6);
   padding-bottom: var(--space-4);
   counter-increment: step;
 }
@@ -641,78 +1215,591 @@ button:disabled {
   padding-bottom: 0;
 }
 
-/* 左侧竖连接线 */
 .step-item:not(:last-child)::before {
   content: "";
   position: absolute;
-  left: 11px;
-  top: 26px;
-  bottom: 4px;
+  left: 10px;
+  top: 24px;
+  bottom: 2px;
   width: 1px;
-  background: var(--border-default);
+  background: var(--border-hairline);
 }
 
-/* 序号圆点 */
 .step-item::after {
   content: counter(step);
   position: absolute;
   left: 0;
   top: 1px;
-  width: 23px;
-  height: 23px;
-  border-radius: 50%;
-  background: var(--color-info-bg);
-  color: var(--color-info);
-  font-size: var(--text-xs);
-  font-weight: 600;
   display: grid;
   place-items: center;
+  width: 21px;
+  height: 21px;
+  border-radius: 50%;
+  background: var(--caramel-soft);
+  color: var(--caramel-deep);
+  font-size: 11px;
+  font-weight: 600;
 }
 
 .step-title {
-  font-size: var(--text-base);
-  font-weight: 600;
   margin: 0 0 var(--space-1);
+  font-size: var(--text-sm);
+  font-weight: 600;
   line-height: 1.5;
 }
 
 .step-detail {
+  margin: 0;
   font-size: var(--text-sm);
   color: var(--text-secondary);
-  margin: 0;
+  line-height: 1.7;
 }
 
 .step-tip {
-  font-size: var(--text-xs);
-  color: var(--text-tertiary);
   margin: var(--space-2) 0 0;
   padding-left: var(--space-3);
-  border-left: 2px solid var(--border-default);
+  border-left: 1px solid var(--border-hairline);
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+  line-height: 1.7;
 }
 
 /* -------------------------------------------------------------------------- */
-/*                                  截图预览                                   */
+/*                               15. 技能卡片                                  */
 /* -------------------------------------------------------------------------- */
 
-.screenshot-frame {
-  background: var(--bg-inset);
+/**
+ * 技能项。
+ *
+ * 用户明确要求「不要弄这种鼠标悬停上去的效果」，因此移除了 hover 规则。
+ * 现在选中态完全靠「边框色 + 左侧色条」表达，鼠标移动不会引起任何变化。
+ *
+ * 背景改用纯白：整块面板已经是 #fbf8f3，
+ * 若技能项还用半透明底，两者叠加会显得发灰、层次不清。
+ */
+.skill-item {
+  display: block;
+  width: 100%;
+  padding: var(--space-4);
+  text-align: left;
+  border: 1px solid var(--border-hairline);
   border-radius: var(--radius-md);
-  padding: var(--space-3);
+  background: #ffffff;
+  color: inherit;
+  cursor: pointer;
+  transition: border-color var(--duration-hover) var(--ease-standard);
+}
+
+/* 相邻技能项拉开间距，避免边框贴在一起看成一整块 */
+.skill-item + .skill-item {
+  margin-top: var(--space-3);
+}
+
+/* 选中态：加粗边框 + 左侧焦糖色竖条，一眼能看出选了哪个 */
+.skill-item--active {
+  border-color: var(--caramel);
+  box-shadow: inset 3px 0 0 var(--caramel);
+}
+
+.skill-item:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.skill-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-2);
+}
+
+.skill-item-name {
+  font-size: var(--text-base);
+  font-weight: 600;
+}
+
+.skill-item-desc {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  line-height: 1.6;
+}
+
+.skill-item-meta {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+}
+
+/* -------------------------------------------------------------------------- */
+/*                           15b. 从上往下的任务流程                            */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * 专区里的 6 个任务排成一条竖线。
+ * 当前步及它上面的连线用焦糖色，表示流程已经走到这里。
+ * 节点上不放包名。
+ */
+.flow-progress {
+  height: 6px;
+  margin-bottom: var(--space-4);
+  border-radius: var(--radius-pill);
+  background: rgba(232, 220, 200, 0.85);
+  overflow: hidden;
+}
+
+.flow-progress-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--caramel);
+  transition: width var(--duration-slow) var(--ease-standard);
+}
+
+.flow-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.flow-node {
+  display: flex;
+  align-items: stretch;
+  gap: var(--space-3);
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+}
+
+.flow-node:disabled {
+  opacity: 1;
+}
+
+.flow-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 28px;
+  flex-shrink: 0;
+}
+
+.flow-index {
   display: grid;
   place-items: center;
-  min-height: 200px;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 1px solid var(--border-soft);
+  background: var(--cream-mid);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  flex-shrink: 0;
 }
 
-.screenshot-image {
-  max-width: 100%;
-  max-height: 420px;
-  border-radius: var(--radius-sm);
-  box-shadow: var(--shadow-md);
+.flow-line {
+  width: 2px;
+  flex: 1;
+  min-height: 18px;
+  margin: 4px 0;
+  border-radius: var(--radius-pill);
+  background: var(--champagne);
+}
+
+.flow-node--done .flow-index,
+.flow-node--active .flow-index {
+  border-color: var(--caramel);
+  background: var(--caramel);
+  color: #faf6f0;
+}
+
+.flow-node--done .flow-line {
+  background: var(--caramel);
+}
+
+.flow-node--live .flow-index {
+  box-shadow: 0 0 0 4px var(--caramel-soft);
+}
+
+.flow-body {
+  flex: 1;
+  min-width: 0;
+  padding-bottom: var(--space-4);
+}
+
+.flow-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.flow-name {
+  font-size: var(--text-base);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.flow-desc {
   display: block;
+  margin-top: var(--space-1);
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  color: var(--text-secondary);
 }
 
 /* -------------------------------------------------------------------------- */
-/*                                  表格 / 列表                                */
+/*                                16. 进度条                                   */
+/* -------------------------------------------------------------------------- */
+
+.progress-track {
+  height: 4px;
+  margin-top: var(--space-3);
+  border-radius: var(--radius-pill);
+  background: rgba(232, 220, 200, 0.8);
+  overflow: hidden;
+}
+
+/* 进度填充用焦糖纯色，不做渐变 */
+.progress-bar {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--caramel);
+  transition: width var(--duration-slow) var(--ease-standard);
+}
+
+/* -------------------------------------------------------------------------- */
+/*                            16b. 任务时间线                                  */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * 视觉结构：
+ *   ┌ 头部：标题 + 进行中标记 ──────── 第 N / 共 M 次 ┐
+ *   ├ 总进度条（带轮次刻度）                        ┤
+ *   └ 纵向节点列表：圆点 + 连接线 + 标签 + 说明      ┘
+ *
+ * 配色严格复用设计令牌：已完成用焦糖、当前用焦糖+脉冲、未开始用香槟灰。
+ * 不引入新色值，保证与全站基调一致。
+ */
+
+.timeline {
+  margin-top: var(--space-4);
+  padding: var(--space-4);
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius-lg);
+  background: rgba(255, 252, 248, 0.56);
+}
+
+/* ---- 头部 ---- */
+
+.timeline-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-3);
+}
+
+.timeline-head-left {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.timeline-title {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+  letter-spacing: 0.02em;
+}
+
+/* 进行中：小圆点 + 文字，圆点带呼吸动画 */
+.timeline-live {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--caramel-soft);
+  color: var(--caramel-deep);
+  font-size: var(--text-xs);
+  font-weight: 500;
+}
+
+.timeline-live-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--caramel);
+  animation: timeline-breathe 1.6s var(--ease-standard) infinite;
+}
+
+@keyframes timeline-breathe {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.8);
+  }
+}
+
+/* 已中断：用危险色但保持低饱和 */
+.timeline-failed-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--color-danger-bg);
+  color: var(--color-danger);
+  font-size: var(--text-xs);
+  font-weight: 500;
+}
+
+/* 轮次计数：等宽字体，数字不跳动 */
+.timeline-rounds {
+  flex-shrink: 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--caramel-deep);
+}
+
+.timeline-rounds-sep {
+  font-weight: 400;
+  color: var(--text-tertiary);
+}
+
+/* ---- 总进度条 ---- */
+
+.timeline-progress {
+  position: relative;
+  height: 6px;
+  margin-bottom: var(--space-4);
+  border-radius: var(--radius-pill);
+  background: rgba(232, 220, 200, 0.85);
+  overflow: hidden;
+}
+
+.timeline-progress-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--caramel);
+  transition: width var(--duration-slow) var(--ease-standard);
+}
+
+/* 轮次刻度：细竖线，把进度条切成可数的格 */
+.timeline-progress-tick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(247, 243, 236, 0.9);
+  pointer-events: none;
+}
+
+.timeline-elapsed {
+  margin: -8px 0 var(--space-4);
+  text-align: right;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* 阶段提前结束的备注，留在进度条下面，不跟着下一步文案一起消失 */
+.timeline-note {
+  margin: -4px 0 var(--space-3);
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+/* ---- 节点列表 ---- */
+
+.timeline-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.timeline-step {
+  display: flex;
+  gap: var(--space-3);
+  /* 不用 margin-bottom，靠 line 自身延伸到下一节点，连接更连续 */
+}
+
+/* ---- 左侧轨道：圆点 + 连接线 ---- */
+
+.timeline-rail {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 18px;
+  flex-shrink: 0;
+}
+
+.timeline-node {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  background: var(--cream-light);
+  font-size: 10px;
+  line-height: 1;
+  flex-shrink: 0;
+  transition:
+    border-color var(--duration-hover) var(--ease-standard),
+    background-color var(--duration-hover) var(--ease-standard);
+}
+
+/* 连接线：从圆点下方延到下一个圆点，最后一个节点不画 */
+.timeline-line {
+  flex: 1;
+  width: 1.5px;
+  min-height: 26px;
+  background: var(--border-hairline);
+  transition: background-color var(--duration-hover) var(--ease-standard);
+}
+
+/* ---- 右侧文案 ---- */
+
+.timeline-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-bottom: var(--space-3);
+  min-width: 0;
+}
+
+.timeline-step:last-child .timeline-body {
+  padding-bottom: 0;
+}
+
+.timeline-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--text-secondary);
+  transition: color var(--duration-hover) var(--ease-standard);
+}
+
+.timeline-hint {
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+  line-height: 1.5;
+}
+
+/* ---- 状态：已完成 ---- */
+
+.timeline-step--done .timeline-node {
+  border-color: var(--caramel);
+  background: var(--caramel);
+}
+
+.timeline-check {
+  color: var(--cream-light);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.timeline-step--done .timeline-line {
+  background: rgba(181, 130, 74, 0.4);
+}
+
+.timeline-step--done .timeline-label {
+  color: var(--text-secondary);
+}
+
+/* ---- 状态：进行中 ---- */
+
+.timeline-step--active .timeline-node {
+  border-color: var(--caramel);
+  background: var(--cream-light);
+}
+
+.timeline-step--active .timeline-label {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.timeline-step--active .timeline-hint {
+  color: var(--text-secondary);
+}
+
+/* 进行中的圆点内芯：带脉冲扩散 */
+.timeline-pulse {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--caramel);
+  animation: timeline-pulse 1.8s var(--ease-standard) infinite;
+}
+
+@keyframes timeline-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    box-shadow: 0 0 0 0 rgba(181, 130, 74, 0.42);
+  }
+  50% {
+    opacity: 0.75;
+    box-shadow: 0 0 0 4px rgba(181, 130, 74, 0);
+  }
+}
+
+/* 「本轮」小标：只在循环体当前步骤出现 */
+.timeline-loop-tag {
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--caramel-soft);
+  color: var(--caramel-deep);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+}
+
+/* ---- 状态：失败 ---- */
+
+.timeline-step--failed .timeline-node {
+  border-color: var(--color-danger);
+  background: var(--color-danger-bg);
+}
+
+.timeline-cross {
+  color: var(--color-danger);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.timeline-step--failed .timeline-label {
+  color: var(--color-danger);
+  font-weight: 600;
+}
+
+/* ---- 状态：未开始（默认态已是最淡，此处只保证层级清晰）---- */
+
+.timeline-step--pending .timeline-label {
+  color: var(--text-tertiary);
+}
+
+.timeline-step--pending .timeline-hint {
+  color: rgba(150, 137, 123, 0.72);
+}
+
+/* -------------------------------------------------------------------------- */
+/*                               17. 元信息列表                                */
 /* -------------------------------------------------------------------------- */
 
 .meta-list {
@@ -731,96 +1818,697 @@ button:disabled {
 }
 
 .meta-key {
-  color: var(--text-tertiary);
   flex-shrink: 0;
+  color: var(--text-tertiary);
 }
 
 .meta-value {
-  color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: var(--text-xs);
+  color: var(--text-secondary);
   text-align: right;
   word-break: break-all;
 }
 
 /* -------------------------------------------------------------------------- */
-/*                                  技能卡片                                   */
+/*                                 18. 弹窗                                    */
 /* -------------------------------------------------------------------------- */
 
-/* 技能项：整块可点，用边框与底色区分选中态 */
-.skill-item {
-  display: block;
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: grid;
+  place-items: center;
+  padding: var(--space-5);
+  /* 遮罩用暖褐色而非纯黑，与整体色温一致 */
+  background: rgba(46, 40, 34, 0.32);
+  animation: fade-in var(--duration-hover) var(--ease-standard);
+}
+
+.modal {
   width: 100%;
-  text-align: left;
-  padding: var(--space-4);
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-md);
-  transition: border-color 0.15s ease, background-color 0.15s ease;
-  font-family: inherit;
-  color: inherit;
+  max-width: 400px;
+  padding: var(--space-6) var(--space-5) var(--space-5);
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--card-border);
+  background: #fbf8f3;
+  text-align: center;
+  animation: modal-in var(--duration-enter) var(--ease-standard);
 }
 
-.skill-item:hover:not(:disabled) {
-  border-color: var(--border-strong);
+.modal-icon {
+  margin-bottom: var(--space-3);
+  font-size: var(--text-2xl);
+  line-height: 1;
 }
 
-.skill-item-head {
+.modal-title {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-lg);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.modal-desc {
+  margin: 0 0 var(--space-5);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  line-height: 1.7;
+}
+
+/* -------------------------------------------------------------------------- */
+/*                            18b. 强制更新弹窗                                */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * 与普通 Modal 的区别（刻意做成两套样式而非复用）：
+ *
+ * 1. 遮罩更不透明：普通弹窗允许用户看到背景、暗示「可以关掉」；
+ *    强制更新要让用户明确知道「现在必须处理这件事」。
+ * 2. 尺寸更宽：需要容纳版本对比、更新说明、进度条三段信息，
+ *    400px 的普通弹窗宽度放不下。
+ * 3. 无关闭按钮、无遮罩点击关闭 —— 交互层面见 UpdateDialog.tsx。
+ */
+
+.update-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  /**
+   * 用 flex 而不是 grid + place-items 来做垂直居中。
+   *
+   * 改造前用 grid，实测弹窗视觉上偏下：grid 的行高由内容撑开，
+   * 而 .update-modal 的 padding 与内部留白让它的「视觉重心」低于几何中心。
+   * flex 配合 align-items: center 更容易预测，且 padding 不会参与行高计算。
+   */
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
-  margin-bottom: var(--space-2);
+  justify-content: center;
+  padding: var(--space-5);
+  /**
+   * 完全透明 + 无虚化。
+   *
+   * ══ 这里修掉了一个用户反复指出的问题 ══
+   *
+   * 之前有两层额外的视觉处理：
+   *   1. background: rgba(247,243,236,.42) —— 弹窗之上再叠一层暖白蒙版
+   *   2. backdrop-filter: blur(2px)       —— 把背后整个界面模糊掉
+   *
+   * 两者叠加的效果是：弹窗一出现，背后的界面既变白又变糊，
+   * 看起来像蒙了一层脏玻璃。用户明确说「这个虚化很丑」。
+   *
+   * 现在这一层只做一件事：覆盖全屏、拦截点击。
+   * 页面自己的蒙版和虚化在 .app-shell-photo 上，弹窗这里不再加第二层。
+   */
+  background: transparent;
+  animation: fade-in var(--duration-hover) var(--ease-standard);
 }
 
-.skill-item-name {
+.update-modal {
+  width: 100%;
+  max-width: 480px;
+  padding: var(--space-6);
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--card-border);
+  background: #fbf8f3;
+  /**
+   * 去掉蒙层后弹窗需要一点阴影来与背景分离。
+   * 这是全站唯一使用阴影的元素——因为它必须浮在照片之上，
+   * 而其它卡片都贴在奶油底上，靠描边就够。
+   */
+  box-shadow: 0 20px 56px rgba(46, 40, 34, 0.2);
+  text-align: center;
+  animation: modal-in var(--duration-enter) var(--ease-standard);
+}
+
+/* 图标：不同阶段不同底色，失败用危险色 */
+.update-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  margin-bottom: var(--space-3);
+  border-radius: 50%;
+  background: var(--caramel-soft);
+  color: var(--caramel-deep);
+  font-size: var(--text-xl);
+  font-weight: 700;
+  line-height: 1;
+}
+
+.update-icon--failed {
+  background: var(--color-danger-bg);
+  color: var(--color-danger);
+}
+
+/* 下载/校验/安装阶段：图标轻微起伏，暗示「正在进行」 */
+.update-icon--downloading,
+.update-icon--verifying,
+.update-icon--installing {
+  animation: update-bob 1.4s var(--ease-standard) infinite;
+}
+
+@keyframes update-bob {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(3px);
+  }
+}
+
+.update-title {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-lg);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-primary);
+}
+
+.update-desc {
+  margin: 0 0 var(--space-4);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  line-height: 1.7;
+}
+
+/* ---- 版本对比 ---- */
+
+.update-versions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--cream-mid);
+}
+
+.update-version-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.update-version-label {
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+}
+
+.update-version-value {
   font-size: var(--text-md);
   font-weight: 600;
 }
 
-.skill-item-desc {
-  font-size: var(--text-sm);
-  color: var(--text-secondary);
-  margin: 0 0 var(--space-2);
-  line-height: 1.5;
+.update-version-item--old .update-version-value {
+  color: var(--text-tertiary);
+  /* 旧版本加删除线，强化「要被替换掉」的语义 */
+  text-decoration: line-through;
+  text-decoration-color: rgba(150, 137, 123, 0.6);
 }
 
-.skill-item-meta {
-  font-family: var(--font-mono);
+.update-version-item--new .update-version-value {
+  color: var(--caramel-deep);
+}
+
+.update-version-arrow {
+  color: var(--text-tertiary);
+  font-size: var(--text-base);
+}
+
+/* ---- 更新说明 ---- */
+
+.update-notes {
+  max-height: 120px;
+  margin-bottom: var(--space-4);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: rgba(255, 252, 248, 0.7);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  line-height: 1.7;
+  text-align: left;
+  overflow-y: auto;
+  /* 说明由发布者填写，允许换行，但长串 URL 要能断行 */
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ---- 进度条 ---- */
+
+.update-progress {
+  margin-bottom: var(--space-4);
+}
+
+.update-progress-track {
+  height: 8px;
+  border-radius: var(--radius-pill);
+  background: rgba(232, 220, 200, 0.9);
+  overflow: hidden;
+}
+
+.update-progress-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--caramel);
+  transition: width var(--duration-slow) var(--ease-standard);
+}
+
+.update-progress-meta {
+  margin-top: var(--space-2);
   font-size: var(--text-xs);
   color: var(--text-tertiary);
-  margin: 0;
 }
 
-/* -------------------------------------------------------------------------- */
-/*                                  进度条                                     */
-/* -------------------------------------------------------------------------- */
+/* ---- 按钮区 ---- */
 
-/* 轨道：固定高度 + 圆角，作为进度条的底 */
-.progress-track {
-  height: 5px;
-  background: var(--bg-inset);
-  border-radius: var(--radius-pill);
-  overflow: hidden;
-  margin-top: var(--space-3);
+.update-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-2);
 }
 
-/* 填充：宽度由内联 style 控制，过渡让增长更柔和 */
-.progress-bar {
-  height: 100%;
-  background: var(--color-primary);
-  border-radius: var(--radius-pill);
-  transition: width 0.35s ease;
+.update-hint {
+  margin: var(--space-1) 0 0;
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
 }
 
-/* 尊重减少动效偏好 */
-@media (prefers-reduced-motion: reduce) {
-  .progress-bar {
-    transition: none;
+/**
+ * 弹窗里的次要文字链接（如「退出程序」）。
+ *
+ * ══ 为什么不用 btn--ghost ══
+ * 幽灵按钮的背景是 transparent，而 .update-actions 是 align-items: stretch，
+ * 结果它被拉成整行宽的透明块——视觉上就是弹窗底部一块「不知道是什么」的空白区域。
+ * 改用文字链接：高度只占一行文字，明确是次要操作，也不再浪费纵向空间。
+ */
+.update-link {
+  align-self: center;
+  padding: var(--space-1) var(--space-2);
+  border: none;
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: rgba(150, 137, 123, 0.4);
+  text-underline-offset: 3px;
+  transition: color var(--duration-hover) var(--ease-standard);
+}
+
+.update-link:hover {
+  color: var(--text-secondary);
+  text-decoration-color: currentColor;
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* 弹窗入场：上浮 + 微缩放，不做弹跳 */
+@keyframes modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
   }
 }
 
 /* -------------------------------------------------------------------------- */
-/*                                  工具类                                     */
+/*                            19. 页面与元素入场动效                            */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * 统一入场动画：淡入 + 上移。
+ * 时长 520ms、缓动 standard，追求「慢而柔和」。
+ */
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* 页面整体入场 */
+.page-enter {
+  animation: rise-in var(--duration-enter) var(--ease-standard) both;
+}
+
+/*
+ * 首页元素错开入场（100–200ms 间隔）。
+ *
+ * 标题最先出现，副标题紧随，三个图标依次浮现。
+ * 这种编排让视觉有引导顺序，而不是所有元素同时蹦出来。
+ */
+.hero-logo {
+  animation: rise-in var(--duration-enter) var(--ease-standard) both;
+}
+
+.hero-tagline {
+  animation: rise-in var(--duration-enter) var(--ease-standard) 120ms both;
+}
+
+.app-tile:nth-child(1) {
+  animation: rise-in var(--duration-enter) var(--ease-standard) 200ms both;
+}
+
+.app-tile:nth-child(2) {
+  animation: rise-in var(--duration-enter) var(--ease-standard) 320ms both;
+}
+
+.app-tile:nth-child(3) {
+  animation: rise-in var(--duration-enter) var(--ease-standard) 440ms both;
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                 20. 文档页                                  */
+/* -------------------------------------------------------------------------- */
+
+.doc-section {
+  margin-bottom: var(--space-6);
+}
+
+.doc-section:last-child {
+  margin-bottom: 0;
+}
+
+.doc-heading {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0 0 var(--space-3);
+  font-size: var(--text-base);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.doc-heading-num {
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--caramel-soft);
+  color: var(--caramel-deep);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.doc-text {
+  margin: 0 0 var(--space-3);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  line-height: 1.8;
+}
+
+.doc-list {
+  margin: 0;
+  padding-left: 20px;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  line-height: 1.9;
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                21. 测试专区                                 */
+/* -------------------------------------------------------------------------- */
+
+.test-banner {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  background: rgba(232, 220, 200, 0.42);
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  line-height: 1.7;
+}
+
+/* 表单行：标签固定宽，输入框自适应 */
+.field-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin-bottom: var(--space-3);
+}
+
+.field-label {
+  flex-shrink: 0;
+  width: 80px;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+/** 官方服务商的模型说明：上为当前模型名，下为一行提示 */
+.field-row--note {
+  align-items: flex-start;
+}
+
+.field-row--note .field-label {
+  padding-top: var(--space-2);
+}
+
+.field-stack {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.field-fixed {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  background: rgba(232, 220, 200, 0.55);
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+}
+
+.field-note {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+  line-height: 1.6;
+}
+
+.field-input {
+  flex: 1;
+  min-width: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-sm);
+  background: rgba(255, 252, 248, 0.7);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+  transition: border-color var(--duration-hover) var(--ease-standard);
+}
+
+.field-input:focus {
+  outline: none;
+  border-color: var(--caramel);
+}
+
+/*
+ * 下拉框不用系统自带箭头。
+ * Windows 的原生箭头会凸出圆角，被卡片裁切后看起来是坏的。
+ */
+select.field-input {
+  font-family: var(--font-sans);
+  appearance: none;
+  padding-right: 36px;
+  cursor: pointer;
+  background-color: var(--cream-light);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M2.2 4.4 L6 8.1 L9.8 4.4' fill='none' stroke='%236f5a45' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+  background-size: 12px 12px;
+}
+
+select.field-input::-ms-expand {
+  display: none;
+}
+
+/**
+ * 输入框 + 内联按钮的组合行。
+ *
+ * 用于「密钥」这类需要旁边放一个显示/隐藏按钮的字段：
+ * 输入框占满剩余宽度，按钮紧跟其后，视觉上属于同一行。
+ */
+.field-inline {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: 1;
+  min-width: 0;
+}
+
+.field-inline .field-input {
+  flex: 1;
+  min-width: 0;
+}
+
+/**
+ * 高级设置折叠区。
+ *
+ * 默认收起：绝大多数用户只需要「选服务商 + 粘密钥」两步，
+ * 接口地址与模型名已由预设填好。把这两项收起来能让表单看起来轻量得多，
+ * 需要改的人点开即可，不影响功能完整性。
+ */
+.field-advanced {
+  margin-top: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px dashed var(--border-hairline);
+}
+
+.field-advanced > summary {
+  padding: var(--space-1) 0;
+  font-size: var(--text-sm);
+  color: var(--text-tertiary);
+  cursor: pointer;
+  /* 去掉浏览器默认的三角形，改用自绘的 + 号，视觉更干净 */
+  list-style: none;
+  transition: color var(--duration-hover) var(--ease-standard);
+}
+
+.field-advanced > summary::-webkit-details-marker {
+  display: none;
+}
+
+.field-advanced > summary::before {
+  content: "+";
+  display: inline-block;
+  width: 14px;
+  margin-right: var(--space-1);
+  font-family: var(--font-mono);
+  color: var(--caramel);
+}
+
+.field-advanced[open] > summary::before {
+  content: "−";
+}
+
+.field-advanced > summary:hover {
+  color: var(--text-secondary);
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                 22. 页脚                                    */
+/* -------------------------------------------------------------------------- */
+
+.page-footer {
+  flex-shrink: 0;
+  padding: var(--space-5) var(--space-7);
+  text-align: center;
+  font-size: var(--text-xs);
+  /**
+   * 白色文字：用户在截图上标注「footer 的文字颜色改为白色」。
+   *
+   * 页脚直接落在暗角背景上，原来的暖灰（--text-tertiary）
+   * 在中间偏暗的区域几乎看不见。改白色并加淡投影，
+   * 保证在照片任何明暗区域都能读出来。
+   */
+  color: rgba(255, 250, 244, 0.82);
+  letter-spacing: 0.08em;
+  text-shadow: 0 1px 6px rgba(34, 25, 18, 0.5);
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                23. 返回链接                                 */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 返回按钮。
+ *
+ * 用户明确要求「返回按钮弄明显一点」。
+ *
+ * 原来是一行灰色文字（--text-tertiary），在照片背景上几乎看不见，
+ * 用户不知道能点、也不知道在哪。现在改成：
+ *   1. 白色胶囊底 + 细边，与右上角导航按钮同一套视觉语言
+ *   2. 棕色文字（与导航按钮一致）
+ *   3. 悬停时底色更实、整体右移一点点，给出可点击的反馈
+ *
+ * 注意这里保留悬停效果：用户反对的是「卡片扫过去就变色」这种大面积闪烁，
+ * 按钮的悬停反馈是必要的可点击性暗示，不属于他说的「自我发挥」。
+ */
+.back-link {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-shrink: 0;
+  /*
+   * 专区页是纵向 flex，子项默认会被拉成 100% 宽。
+   * 返回按钮一旦被拉满，就变成一条横贯内容区的白条，
+   * 而不是左上角一颗胶囊。这里按内容收缩，并靠左对齐。
+   */
+  align-self: flex-start;
+  width: fit-content;
+  max-width: 100%;
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid rgba(232, 220, 200, 0.95);
+  border-radius: var(--radius-pill);
+  background: #fbf8f3;
+  color: var(--warm-brown);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color var(--duration-hover) var(--ease-standard),
+    border-color var(--duration-hover) var(--ease-standard),
+    color var(--duration-hover) var(--ease-standard);
+}
+
+.back-link:hover {
+  background: #ffffff;
+  border-color: rgba(181, 130, 74, 0.5);
+  color: var(--caramel-deep);
+}
+
+/* -------------------------------------------------------------------------- */
+/*                               24. 调试面板                                  */
+/* -------------------------------------------------------------------------- */
+
+.screenshot-frame {
+  display: grid;
+  place-items: center;
+  min-height: 180px;
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  background: rgba(232, 220, 200, 0.34);
+}
+
+.screenshot-image {
+  display: block;
+  max-width: 100%;
+  max-height: 400px;
+  border-radius: var(--radius-sm);
+}
+
+/* -------------------------------------------------------------------------- */
+/*                                 25. 工具类                                  */
 /* -------------------------------------------------------------------------- */
 
 .stack {
@@ -879,19 +2567,81 @@ button:disabled {
   margin-bottom: 0;
 }
 
-/* 旋转动画：加载中使用 */
-.spin {
-  animation: spin 1s linear infinite;
+/* 设备卡片容器（组件内使用） */
+.device-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
 }
 
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
+/* -------------------------------------------------------------------------- */
+/*                                  26. 响应式                                 */
+/* -------------------------------------------------------------------------- */
+
+@media (max-width: 960px) {
+  .page {
+    padding: var(--space-4) var(--space-5) var(--space-7);
+  }
+
+  .top-bar {
+    padding: 32px var(--space-5) var(--space-3);
+  }
+
+  .desktop-grid {
+    gap: var(--space-6);
+    margin-top: var(--space-6);
+  }
+
+  .app-icon-wrap {
+    width: 112px;
+    height: 112px;
+  }
+
+  .hero-logo {
+    width: clamp(300px, 56vw, 480px);
+  }
+
+  .app-tile {
+    width: 152px;
+  }
+
+  .spec-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
+@media (max-width: 640px) {
+  .desktop-grid {
+    gap: var(--space-4);
+  }
+
+  .app-icon-wrap {
+    width: 92px;
+    height: 92px;
+  }
+
+  .app-tile {
+    width: 128px;
+  }
+
+  .hero-logo {
+    width: 280px;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/*                            27. 尊重减少动效偏好                              */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * 这不是可选项：部分用户对动效敏感，系统级关闭动效时必须遵守。
+ */
 @media (prefers-reduced-motion: reduce) {
-  .spin {
-    animation: none;
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
   }
 }

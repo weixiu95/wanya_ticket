@@ -187,7 +187,7 @@ export function DebugPanel(): React.JSX.Element {
                     const label = [node.text, node.desc].filter(Boolean).join(" / ");
                     return `[${node.index}] ${node.className.split(".").pop()} | ${label || "(无标签)"}${
                       node.resourceId ? ` | ${node.resourceId}` : ""
-                    } | ${node.clickable ? "可点" : "文本"}`;
+                    } | ${node.clickable ? "可点" : "不可点"}`;
                   })
                   .join("\n")}
               </div>

@@ -1,53 +1,55 @@
 /**
- * 从图片生成 Windows 应用图标（ICO）。
+ * 生成 Windows 应用图标（ICO）。
  *
- * 为什么不再用代码绘制图案：用户提供了品牌图片（双手比心），
- * 图标必须与品牌一致，不能再用程序生成的字母图形。
+ * 图标形态：圆形裁切 + 透明背景。
  *
- * 输入：img/logo.png（任意尺寸的方形图片）
- * 输出：build/icon.ico（多尺寸，供 electron-builder 打包与窗口图标使用）
+ * 为什么是圆形：方形照片直接做图标会得到一个生硬的色块，
+ * 而圆形更轻盈、更像品牌标识，也与任务栏里微信/QQ 等圆形图标风格一致。
+ * 透明背景保证在深色任务栏与浅色标题栏下都不出现白色边角。
  *
- * ICO 格式说明：
- *   6 字节文件头 + 每张图 16 字节目录项 + 各图数据区
- *   Windows Vista 之后允许目录项直接指向 PNG 数据（不必转 BMP），
- *   因此这里直接把缩放好的 PNG 塞进 ICO 容器。
+ * 流程：
+ *   1. 由 make-round-icon.mjs 先产出 build/icon-round.png（圆形+透明）
+ *   2. 本脚本把该图缩放成 7 种尺寸
+ *   3. 打包为 build/icon.ico
  *
- * 用法：node scripts/make-icon.mjs
+ * 如果圆形图不存在，本脚本会先生成它，保证独立可运行。
+ *
+ * ICO 结构：6 字节文件头 + 每张图 16 字节目录项 + 各图 PNG 数据。
+ * Windows Vista 之后允许目录项直接指向 PNG，无需转 BMP。
  */
 
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync } from "node:fs";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const sourcePng = join(projectRoot, "img", "logo.png");
+const roundPng = join(projectRoot, "build", "icon-round.png");
 const outDir = join(projectRoot, "build");
 const outFile = join(outDir, "icon.ico");
 
-/** 需要的尺寸。Windows 在不同位置取不同尺寸，缺一个就会模糊 */
+/** 需要的尺寸。Windows 在不同场景取不同尺寸，缺一个就会模糊 */
 const SIZES = [16, 24, 32, 48, 64, 128, 256];
 
 /**
- * 用 .NET 的 System.Drawing 缩放图片。
+ * 用 .NET 缩放 PNG，保留 alpha 通道。
  *
- * 为什么调用 PowerShell 而不是纯 Node：
- * Node 没有内置图像解码能力，而项目规则不允许为此引入新依赖（sharp/jimp）。
- * Windows 自带 .NET，调用它零成本且质量可靠。
- *
- * @param {string} input 源图路径
- * @param {string} output 输出路径
- * @param {number} size 目标边长
+ * @param {string} input 源图
+ * @param {string} output 目标
+ * @param {number} size 边长
  */
-function resizeWithDotNet(input, output, size) {
+function resizePng(input, output, size) {
   const script = `
+$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 $src = [System.Drawing.Image]::FromFile('${input.replace(/'/g, "''")}')
-$bmp = New-Object System.Drawing.Bitmap(${size}, ${size})
+$bmp = New-Object System.Drawing.Bitmap(${size}, ${size}, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
 $g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
 $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
 $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-$g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+$g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+$g.Clear([System.Drawing.Color]::Transparent)
 $g.DrawImage($src, 0, 0, ${size}, ${size})
 $g.Dispose()
 $bmp.Save('${output.replace(/'/g, "''")}', [System.Drawing.Imaging.ImageFormat]::Png)
@@ -62,14 +64,13 @@ $src.Dispose()
 /**
  * 把多张 PNG 打包为 ICO。
  *
- * @param {Array<{size: number, data: Buffer}>} images 按尺寸升序的图片
- * @returns {Buffer} ICO 文件字节
+ * @param {Array<{size: number, data: Buffer}>} images
+ * @returns {Buffer}
  */
 function buildIco(images) {
-  // 文件头：保留(2) + 类型(2, 1=图标) + 数量(2)
   const header = Buffer.alloc(6);
-  header.writeUInt16LE(0, 0);
-  header.writeUInt16LE(1, 2);
+  header.writeUInt16LE(0, 0); // 保留
+  header.writeUInt16LE(1, 2); // 类型 1 = 图标
   header.writeUInt16LE(images.length, 4);
 
   const entries = [];
@@ -77,15 +78,15 @@ function buildIco(images) {
 
   for (const { size, data } of images) {
     const entry = Buffer.alloc(16);
-    // ICO 特殊约定：宽高为 256 时该字节写 0
+    // ICO 约定：宽高为 256 时该字节写 0
     entry[0] = size >= 256 ? 0 : size;
     entry[1] = size >= 256 ? 0 : size;
     entry[2] = 0; // 调色板颜色数
     entry[3] = 0; // 保留
     entry.writeUInt16LE(1, 4); // 颜色平面
-    entry.writeUInt16LE(32, 6); // 每像素位数
-    entry.writeUInt32LE(data.length, 8); // 数据长度
-    entry.writeUInt32LE(dataOffset, 12); // 数据偏移
+    entry.writeUInt16LE(32, 6); // 位深（含 alpha）
+    entry.writeUInt32LE(data.length, 8);
+    entry.writeUInt32LE(dataOffset, 12);
     entries.push(entry);
     dataOffset += data.length;
   }
@@ -94,41 +95,39 @@ function buildIco(images) {
 }
 
 function main() {
-  if (!existsSync(sourcePng)) {
-    console.error(`[FAIL] 未找到源图: ${sourcePng}`);
-    console.error("       请把品牌图片放到 img/logo.png");
-    process.exit(1);
-  }
-
   mkdirSync(outDir, { recursive: true });
 
-  // 源图必须是正方形，否则缩放会变形
-  // 这里不做校验，直接按正方形处理（调用方保证）
+  // 圆形底图不存在时先生成，保证本脚本可独立运行
+  if (!existsSync(roundPng)) {
+    console.log("[INFO] 圆形底图不存在，先生成…");
+    execFileSync(process.execPath, [join(projectRoot, "scripts", "make-round-icon.mjs")], {
+      stdio: "inherit",
+    });
+  }
 
+  const tmpFiles = [];
   const images = [];
+
   for (const size of SIZES) {
-    const tmpPng = join(outDir, `icon-${size}.png`);
-    resizeWithDotNet(sourcePng, tmpPng, size);
-    images.push({ size, data: readFileSync(tmpPng) });
+    const tmp = join(outDir, `.tmp-icon-${size}.png`);
+    resizePng(roundPng, tmp, size);
+    images.push({ size, data: readFileSync(tmp) });
+    tmpFiles.push(tmp);
   }
 
   const ico = buildIco(images);
   writeFileSync(outFile, ico);
 
-  // 清理中间文件与历史遗留的预览图，保持仓库干净
-  for (const size of SIZES) {
+  // 清理中间产物，保持仓库干净（无痕交付）
+  for (const tmp of tmpFiles) {
     try {
-      const tmp = join(outDir, `icon-${size}.png`);
-      if (existsSync(tmp)) {
-        // 用 rmSync 需要额外导入，这里通过 PowerShell 删除更简单
-        execFileSync("powershell.exe", ["-NoProfile", "-Command", `Remove-Item -LiteralPath '${tmp.replace(/'/g, "''")}' -Force`], { stdio: "ignore" });
-      }
+      rmSync(tmp, { force: true });
     } catch {
       // 清理失败不影响结果
     }
   }
 
-  console.log(`[DONE] 图标已生成: ${outFile}`);
+  console.log(`[DONE] 圆形图标已生成: ${outFile}`);
   console.log(`       尺寸: ${SIZES.join(", ")}`);
   console.log(`       总大小: ${(ico.length / 1024).toFixed(1)} KB`);
 }

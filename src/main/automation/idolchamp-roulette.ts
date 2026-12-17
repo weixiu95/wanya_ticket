@@ -26,9 +26,10 @@
 import type { UiNode } from "../../shared/api";
 import type { AdbDriver } from "../device/adb";
 import type { Logger } from "../core/logger";
-import { AdHandler } from "./ad-handler";
-import { parseUiNodes, nodeCenter } from "./ad-handler";
-import { VoteGuard } from "../safety/vote-guard";
+import { AdHandler, type AdOutcome } from "./ad-handler";
+import { parseUiNodes, nodeCenter, adStillOpen } from "./ad-handler";
+import { dismissAdCooldown, dismissNoMoreAds, NO_MORE_ADS_NOTICE } from "./ad-cooldown";
+import { VoteGuard, type TapPurpose } from "../safety/vote-guard";
 
 /* -------------------------------------------------------------------------- */
 /*                                  常量定义                                   */
@@ -103,8 +104,41 @@ export interface RouletteSkillDeps {
   dumpUiXml: () => Promise<string>;
   /** 拟人化等待，返回 false 表示被中止 */
   humanPause: (ms?: number) => Promise<boolean>;
+  /**
+   * 拟人化点击：点击前延迟 → 点击 → 点击后延迟。
+   *
+   * 封装成原子方法的理由（这是修掉的一个真实缺陷）：
+   * 改造前 7 个点击点里 3 个完全没有延迟、4 个只有「点击后」延迟，
+   * beforeAction() 从未被调用，导致用户要求的
+   * 「点击前 1–6 秒随机延迟」与「每 8–15 次走神停顿」都不存在。
+   * 封装后任何新增点击都自动带上完整序列，不会再漏。
+   *
+   * @returns false 表示被用户中止，调用方应停止任务
+   */
+  humanTap: (x: number, y: number, purpose: TapPurpose) => Promise<boolean>;
   /** 是否已被要求停止 */
   isStopped: () => boolean;
+  /**
+   * AI 决策兜底（可选）。
+   *
+   * 由任务执行器注入，内部封装了「读配置 → 调模型 → 护栏校验」全套逻辑。
+   * 未配置大模型时不传，广告处理器会走纯规则路径。
+   */
+  aiDecide?: (
+    intent: "close-ad" | "claim-reward" | "dismiss-popup",
+    nodes: UiNode[],
+  ) => Promise<{ x: number; y: number } | null>;
+  /** 看广告顶部和底部的裁剪图 */
+  aiLook?: (
+    topPng: Buffer,
+    bottomPng: Buffer,
+  ) => Promise<{
+    region: "top" | "bottom";
+    kind: "close" | "play" | "countdown";
+    x: number;
+    y: number;
+    reason: string;
+  } | null>;
   /** 进度回调 */
   onProgress?: (event: RouletteProgress) => void;
 }
@@ -131,6 +165,8 @@ export interface RouletteResult {
   aborted: boolean;
   /** 失败原因（若有） */
   errorMessage?: string;
+  /** 广告已经看完，任务提前结束，不算失败 */
+  notice?: string;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -153,10 +189,33 @@ interface BlueBlob {
  * @param png 截图 PNG 数据
  * @returns 按横坐标升序的蓝色簇
  */
-export function scanTaskIcons(png: Buffer): BlueBlob[] {
+/**
+ * 扫描结果：蓝色簇 + 图像尺寸。
+ *
+ * 返回宽度是必要的：pickRouletteBlob 需要判断「簇是否横向居中」，
+ * 而「居中」必须相对于真实屏幕宽度。之前用硬编码 1236，
+ * 换分辨率不同的手机就会误判。
+ */
+export interface ScanResult {
+  /** 按横坐标升序的蓝色簇 */
+  blobs: BlueBlob[];
+  /** 截图宽度（像素） */
+  width: number;
+}
+
+/**
+ * 在截图中扫描蓝色任务图标。
+ *
+ * 为什么需要像素定位：首页有轮播动画，`uiautomator dump` 会一直报
+ * "could not get idle state"，连续重试 6 次全部失败。因此首页元素
+ * 只能靠截图分析定位。
+ *
+ * @param png 截图 PNG 数据
+ */
+export function scanTaskIcons(png: Buffer): ScanResult {
   const img = decodePngRgba(png);
   if (!img) {
-    return [];
+    return { blobs: [], width: 0 };
   }
 
   const { width, height, data } = img;
@@ -224,7 +283,7 @@ export function scanTaskIcons(png: Buffer): BlueBlob[] {
   }
   flush(width);
 
-  return blobs.sort((a, b) => a.cx - b.cx);
+  return { blobs: blobs.sort((a, b) => a.cx - b.cx), width };
 }
 
 /**
@@ -232,16 +291,48 @@ export function scanTaskIcons(png: Buffer): BlueBlob[] {
  *
  * 依据实测布局：今日任務区横向三张等宽卡片，
  * 顺序固定为 出勤（左） / 輪盤（中） / 玩遊戲（右）。
- * 因此取横坐标居中的那个最稳妥，不依赖图标本身的图形特征。
+ *
+ * ══ 这里修了一个会点错按钮的 bug ══
+ * 原实现在「只找到 1 个簇」时直接返回它，理由是「只有一个那就是轮盘」。
+ * 但实测日志里出现过 `blobCount: 1, x: 189`——189 是左侧「出勤」的位置，
+ * 程序于是点了出勤卡片，永远打不开轮盘页。
+ *
+ * 现在改为：
+ * - 恰好 3 个 → 取中间（最可靠）
+ * - 2 个 → 取右边那个（左边已被识别为其他卡片）
+ * - 只有 1 个 → 只有在它横向居中时才认为是轮盘，否则放弃
+ *   （宁可失败也不点错，因为点错会打开别的页面，后续全部错乱）
  */
-export function pickRouletteBlob(blobs: BlueBlob[]): BlueBlob | null {
+export function pickRouletteBlob(
+  blobs: BlueBlob[],
+  screenWidth = 1236,
+): BlueBlob | null {
   if (blobs.length === 0) {
     return null;
   }
-  if (blobs.length === 1) {
-    return blobs[0] ?? null;
+
+  // 三个图标：中间那个是轮盘
+  if (blobs.length >= 3) {
+    return blobs[Math.floor(blobs.length / 2)] ?? null;
   }
-  return blobs[Math.floor(blobs.length / 2)] ?? null;
+
+  // 两个图标：说明左侧有一张卡片没被识别，此时右侧那个更可能是轮盘
+  if (blobs.length === 2) {
+    return blobs[1] ?? null;
+  }
+
+  // 只有一个图标：必须确认它居中，否则很可能是「出勤」或「玩遊戲」
+  const only = blobs[0];
+  if (!only) {
+    return null;
+  }
+  const centerX = screenWidth / 2;
+  // 允许 ±12% 屏幕宽度的偏差
+  const tolerance = screenWidth * 0.12;
+  if (Math.abs(only.cx - centerX) <= tolerance) {
+    return only;
+  }
+  return null;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -372,6 +463,9 @@ function decodePngRgba(buf: Buffer): { width: number; height: number; data: Uint
 export class RouletteSkill {
   private readonly deps: RouletteSkillDeps;
 
+  /** 连续跳过的异常广告。满 3 支就停，避免一直重启 */
+  private skippedAds = 0;
+
   /** 本次结果 */
   private result: RouletteResult = {
     completed: 0,
@@ -420,8 +514,18 @@ export class RouletteSkill {
 
       const ok = await this.doOneSpin(spin, maxSpins);
 
+      if (this.result.notice) {
+        logger.info("roulette", this.result.notice, { spin, completed: this.result.completed });
+        break;
+      }
+
+      if (ok === "skip") {
+        continue;
+      }
+
       if (ok) {
         consecutiveFailures = 0;
+        this.result.errorMessage = undefined;
       } else {
         consecutiveFailures += 1;
         logger.warn("roulette", "本次轮盘未完成", { spin, consecutiveFailures });
@@ -463,10 +567,29 @@ export class RouletteSkill {
     this.deps.onProgress?.({ stage, current, total, message });
   }
 
-  /** 抓取并解析 UI 树 */
+  /**
+   * 抓取并解析 UI 树。
+   *
+   * 必须吞掉异常并返回空数组，而不是让它冒泡：
+   * IdolChamp 首页有轮播动画，`uiautomator dump` 会稳定报
+   * "could not get idle state"，dumpUiXml 因此抛 AdbError。
+   * 之前没有捕获，导致整个任务被这一个异常杀死——
+   * 日志里「任务执行异常 AdbError: uiautomator dump 返回内容异常」
+   * 就是这么来的。
+   *
+   * 返回空数组后，调用方可以走降级路径（像素定位），
+   * 而不是让用户看到「任务失败」。
+   */
   private async getNodes(): Promise<UiNode[]> {
-    const xml = await this.deps.dumpUiXml();
-    return xml ? parseUiNodes(xml) : [];
+    try {
+      const xml = await this.deps.dumpUiXml();
+      return xml ? parseUiNodes(xml) : [];
+    } catch (error) {
+      this.deps.logger.warn("roulette", "UI 树抓取失败，走降级路径", {
+        reason: error instanceof Error ? error.message.slice(0, 80) : String(error),
+      });
+      return [];
+    }
   }
 
   /** 按 id 后缀查找节点 */
@@ -497,7 +620,7 @@ export class RouletteSkill {
     if (mute) {
       const c = nodeCenter(mute);
       this.deps.logger.info("roulette", "关闭活动弹窗（今天不再显示）");
-      await this.deps.driver.tap(this.deps.serial, c.x, c.y, "dismiss-popup");
+      await this.deps.humanTap(c.x, c.y, "dismiss-popup");
       await this.deps.humanPause(1_500);
       return;
     }
@@ -506,7 +629,7 @@ export class RouletteSkill {
     if (close) {
       const c = nodeCenter(close);
       this.deps.logger.info("roulette", "关闭活动弹窗");
-      await this.deps.driver.tap(this.deps.serial, c.x, c.y, "dismiss-popup");
+      await this.deps.humanTap(c.x, c.y, "dismiss-popup");
       await this.deps.humanPause(1_500);
     }
   }
@@ -539,22 +662,26 @@ export class RouletteSkill {
     // 截图定位轮盘图标
     this.deps.logger.info("roulette", "截图定位轮盘图标");
     const shot = await this.deps.screenshot();
-    const blobs = scanTaskIcons(shot);
-    const target = pickRouletteBlob(blobs);
+    const scan = scanTaskIcons(shot);
+    // 传入真实屏幕宽度，让「是否居中」的判断适配不同分辨率
+    const target = pickRouletteBlob(scan.blobs, scan.width || 1236);
 
     if (!target) {
-      this.deps.logger.error("roulette", "未能定位轮盘图标", { blobCount: blobs.length });
+      this.deps.logger.error("roulette", "未能定位轮盘图标", {
+        blobCount: scan.blobs.length,
+        blobs: scan.blobs.map((b) => `${b.cx},${b.cy}`),
+        screenWidth: scan.width,
+      });
       return false;
     }
 
     this.deps.logger.info("roulette", "定位到轮盘图标", {
       x: target.cx,
       y: target.cy,
-      blobCount: blobs.length,
+      blobCount: scan.blobs.length,
     });
 
-    await this.deps.humanPause();
-    await this.deps.driver.tap(this.deps.serial, target.cx, target.cy, "open-earn-entry");
+    await this.deps.humanTap(target.cx, target.cy, "open-earn-entry");
 
     // 等待轮盘弹窗出现（最多约 10 秒）
     for (let i = 0; i < 5; i += 1) {
@@ -579,49 +706,102 @@ export class RouletteSkill {
    *
    * @returns true 表示完成（无论是否读到奖励数值）
    */
-  private async doOneSpin(spin: number, total: number): Promise<boolean> {
-    const { logger, humanPause, isStopped, driver, serial } = this.deps;
+  private async doOneSpin(
+    spin: number,
+    total: number,
+    resumed = false,
+    cooldownTries = 0,
+  ): Promise<boolean | "skip"> {
+    const { logger, humanPause } = this.deps;
 
     // 1. 找「觀看廣告並玩輪盤」按钮
     const nodes = await this.getNodes();
     const joinBtn = RouletteSkill.findById(nodes, IDS.rouletteJoin);
 
     if (!joinBtn) {
-      logger.warn("roulette", "未找到观看广告按钮，次数可能已用完");
+      const limited = await this.clearNoMoreAds(nodes, spin, total);
+      if (limited === "aborted") {
+        return false;
+      }
+      if (limited === "exhausted") {
+        this.result.notice = NO_MORE_ADS_NOTICE;
+        return false;
+      }
+      const blocked = await this.clearCooldown(nodes, spin, total);
+      if (blocked === "aborted") {
+        return false;
+      }
+      if (blocked === "waited") {
+        if (cooldownTries >= 3) {
+          this.result.errorMessage = "连续观看一直被拦住，轮盘先停";
+          return false;
+        }
+        return this.doOneSpin(spin, total, resumed, cooldownTries + 1);
+      }
+      if (adStillOpen(nodes)) {
+        // 上一支广告还没关。再关一次，不要把「还开着」连算三次失败
+        if (!resumed) {
+          logger.warn("roulette", "广告还开着，继续关这一支");
+          const outcome = await this.runAd(spin, total);
+          if (outcome === "closed") {
+            return this.doOneSpin(spin, total, true);
+          }
+        }
+        logger.warn("roulette", "观看广告按钮不在，但广告关闭页还开着");
+        this.result.errorMessage = "广告关闭页还在，没有回到轮盘";
+        return false;
+      }
+      logger.info("roulette", "未找到观看广告按钮，广告已经看完");
+      this.result.notice = "已无广告可看，该任务提前完成";
       return false;
     }
 
     const jc = nodeCenter(joinBtn);
     logger.info("roulette", "点击观看广告按钮", { spin, x: jc.x, y: jc.y });
 
-    await humanPause();
-    await driver.tap(serial, jc.x, jc.y, "watch-ad");
+    await this.deps.humanTap(jc.x, jc.y, "watch-ad");
 
-    // 2. 等广告 Activity 启动
-    await humanPause(3_000);
+    // 2. 先看弹窗。额度用完就结束本阶段；要再等几秒就等完重试。两种都还没进入广告。
+    await humanPause(1_500);
+    const afterTap = await this.getNodes();
+    const limited = await this.clearNoMoreAds(afterTap, spin, total);
+    if (limited === "aborted") {
+      return false;
+    }
+    if (limited === "exhausted") {
+      this.result.notice = NO_MORE_ADS_NOTICE;
+      return false;
+    }
+    const blocked = await this.clearCooldown(afterTap, spin, total);
+    if (blocked === "aborted") {
+      return false;
+    }
+    if (blocked === "waited") {
+      if (cooldownTries >= 3) {
+        this.result.errorMessage = "连续观看一直被拦住，轮盘先停";
+        return false;
+      }
+      return this.doOneSpin(spin, total, resumed, cooldownTries + 1);
+    }
+
+    await humanPause(1_500);
 
     // 3. 交给广告处理器（内部处理视频/答题/小游戏/下载四种类型）
-    this.emit("ad", spin, total, "处理广告");
-    const adHandler = new AdHandler({
-      driver,
-      serial,
-      logger,
-      dumpUiXml: this.deps.dumpUiXml,
-      humanPause,
-      isStopped,
-    });
-
-    const adOutcome = await adHandler.handle();
-    const adStats = adHandler.getStats();
-
-    logger.info("roulette", "广告处理结果", {
-      spin,
-      outcome: adOutcome,
-      ...adStats,
-    });
+    const adOutcome = await this.runAd(spin, total);
 
     if (adOutcome === "aborted") {
       return false;
+    }
+    if (adOutcome === "exhausted") {
+      this.result.notice = NO_MORE_ADS_NOTICE;
+      return false;
+    }
+    if (adOutcome === "cooldown") {
+      if (cooldownTries >= 3) {
+        this.result.errorMessage = "连续观看一直被拦住，轮盘先停";
+        return false;
+      }
+      return this.doOneSpin(spin, total, resumed, cooldownTries + 1);
     }
 
     /**
@@ -632,6 +812,21 @@ export class RouletteSkill {
     if (adOutcome === "timeout") {
       logger.warn("roulette", "广告未能关闭，本次轮盘放弃", { spin });
       return false;
+    }
+
+    if (adOutcome === "skipped") {
+      this.skippedAds += 1;
+      logger.warn("roulette", "这支广告没有关闭入口，已重启应用，重新打开轮盘", {
+        spin,
+        skipped: this.skippedAds,
+      });
+      if (this.skippedAds >= 3) {
+        this.result.errorMessage = "连续 3 支广告找不到关闭按钮，已停止";
+        return false;
+      }
+      await this.dismissStartupPopup();
+      const opened = await this.openRoulette();
+      return opened ? "skip" : false;
     }
 
     // 4. 等转盘动画与奖励弹窗
@@ -648,6 +843,71 @@ export class RouletteSkill {
 
     this.result.completed += 1;
     return true;
+  }
+
+  /**
+   * 把当前这一支广告交给广告处理器。
+   *
+   * 轮盘自己不关广告。广告还停在画面上时，也走这里再关一次。
+   */
+  /**
+   * 「今天没有更多广告」弹窗。点确认后结束轮盘这一阶段，后面的任务继续。
+   */
+  private async clearNoMoreAds(
+    nodes: UiNode[],
+    spin: number,
+    total: number,
+  ): Promise<"none" | "exhausted" | "aborted"> {
+    return dismissNoMoreAds(nodes, {
+      humanTap: this.deps.humanTap,
+      humanPause: this.deps.humanPause,
+      isStopped: this.deps.isStopped,
+      logger: this.deps.logger,
+      onStatus: (message) => this.emit("ad", spin, total, message),
+    });
+  }
+
+  /**
+   * 连续观看的冷却弹窗。点确认并等提示上的秒数，不把这一下当成进了广告。
+   */
+  private async clearCooldown(
+    nodes: UiNode[],
+    spin: number,
+    total: number,
+  ): Promise<"none" | "waited" | "aborted"> {
+    return dismissAdCooldown(nodes, {
+      humanTap: this.deps.humanTap,
+      humanPause: this.deps.humanPause,
+      isStopped: this.deps.isStopped,
+      logger: this.deps.logger,
+      onStatus: (message) => this.emit("ad", spin, total, message),
+    });
+  }
+
+  private async runAd(spin: number, total: number): Promise<AdOutcome> {
+    const { logger, driver, serial, humanPause, isStopped } = this.deps;
+    this.emit("ad", spin, total, "处理广告");
+    const adHandler = new AdHandler({
+      driver,
+      serial,
+      logger,
+      dumpUiXml: this.deps.dumpUiXml,
+      humanPause,
+      isStopped,
+      humanTap: this.deps.humanTap,
+      // 只有配置了大模型时才传入，未配置则走纯规则路径
+      ...(this.deps.aiDecide ? { aiDecide: this.deps.aiDecide } : {}),
+      ...(this.deps.aiLook ? { aiLook: this.deps.aiLook } : {}),
+      onStatus: (message) => this.emit("ad", spin, total, message),
+    });
+
+    const adOutcome = await adHandler.handle();
+    logger.info("roulette", "广告处理结果", {
+      spin,
+      outcome: adOutcome,
+      ...adHandler.getStats(),
+    });
+    return adOutcome;
   }
 
   /**
@@ -695,15 +955,14 @@ export class RouletteSkill {
     if (confirmBtn) {
       const c = nodeCenter(confirmBtn);
       this.deps.logger.info("roulette", "确认领取奖励", { hearts });
-      await this.deps.humanPause();
-      await this.deps.driver.tap(this.deps.serial, c.x, c.y, "claim-reward");
+      await this.deps.humanTap(c.x, c.y, "claim-reward");
       await this.deps.humanPause(1_500);
     } else {
       // 没有确定按钮时尝试关闭 X
       const closeX = RouletteSkill.findById(nodes, IDS.rouletteClose);
       if (closeX) {
         const c = nodeCenter(closeX);
-        await this.deps.driver.tap(this.deps.serial, c.x, c.y, "dismiss-popup");
+        await this.deps.humanTap(c.x, c.y, "dismiss-popup");
         await this.deps.humanPause(1_200);
       }
     }
@@ -729,8 +988,7 @@ export class RouletteSkill {
 
     const c = nodeCenter(closeBtn);
     this.deps.logger.info("roulette", "关闭轮盘页面");
-    await this.deps.humanPause();
-    await this.deps.driver.tap(this.deps.serial, c.x, c.y, "dismiss-popup");
+    await this.deps.humanTap(c.x, c.y, "dismiss-popup");
   }
 }
 

@@ -5,9 +5,9 @@
  * 均匀分布本身就是一个统计指纹——真人不会每次都精确落在 1~6 秒的均匀区间里。
  *
  * 这里做了四层拟人化：
- * 1. 高斯分布延迟：均值 3 秒、标准差 1.2 秒，裁剪到 [1, 6] 秒。
- *    大部分操作落在 2~4 秒，偶尔快偶尔慢，分布形状接近真人。
- * 2. 「走神」停顿：每 8~15 次动作后插入一次 8~25 秒的长停顿。
+ * 1. 高斯分布延迟：均值 1.75 秒、标准差 0.6 秒，裁剪到 [0.5, 3] 秒。
+ *    绝大多数操作更快，仍保留自然波动。
+ * 2. 「走神」停顿：每 8~15 次动作后插入一次 6~15 秒的长停顿。
  *    真人不可能连续一小时保持精确节奏。
  * 3. 坐标抖动：在元素 bounds 内围绕质心做高斯抖动，不打几何中心。
  * 4. 按压时长随机：60~140ms，机械点击通常固定为 0ms 或固定值。
@@ -18,6 +18,10 @@ import {
   HUMAN_DELAY_MEAN_MS,
   HUMAN_DELAY_MIN_MS,
   HUMAN_DELAY_SD_MS,
+  HUMAN_IDLE_ACTION_MAX,
+  HUMAN_IDLE_ACTION_MIN,
+  HUMAN_IDLE_MAX_MS,
+  HUMAN_IDLE_MIN_MS,
   HUMAN_TAP_PRESS_MAX_MS,
   HUMAN_TAP_PRESS_MIN_MS,
 } from "../../shared/constants";
@@ -42,7 +46,7 @@ function uniformInt(min: number, max: number): number {
 
 /**
  * 生成一次拟人化延迟时长（毫秒）。
- * 高斯裁剪到 [1000, 6000]，实测约 95% 落在这个区间内。
+ * 高斯裁剪到 [500, 3000]，确保每次普通等待符合用户设定。
  */
 export function humanDelayMs(): number {
   const value = gaussian(HUMAN_DELAY_MEAN_MS, HUMAN_DELAY_SD_MS);
@@ -143,7 +147,7 @@ export class HumanPacer {
   private actionCount = 0;
 
   /** 下一次插入走神停顿的动作序号 */
-  private nextIdleAt = uniformInt(8, 15);
+  private nextIdleAt = uniformInt(HUMAN_IDLE_ACTION_MIN, HUMAN_IDLE_ACTION_MAX);
 
   /** 可中断休眠器 */
   private readonly sleeper = new InterruptibleSleeper();
@@ -157,9 +161,9 @@ export class HumanPacer {
 
     // 到达预设次数时执行一次长停顿，模拟人放下手机的间隙
     if (this.actionCount >= this.nextIdleAt) {
-      const idleMs = uniformInt(8_000, 25_000);
+      const idleMs = uniformInt(HUMAN_IDLE_MIN_MS, HUMAN_IDLE_MAX_MS);
       // 重新抽取下一次走神的位置，保证间隔不固定
-      this.nextIdleAt = this.actionCount + uniformInt(8, 15);
+      this.nextIdleAt = this.actionCount + uniformInt(HUMAN_IDLE_ACTION_MIN, HUMAN_IDLE_ACTION_MAX);
       const ok = await this.sleeper.sleep(idleMs);
       if (!ok) {
         return false;
@@ -185,7 +189,7 @@ export class HumanPacer {
   /** 重置节奏状态，新一轮任务开始时调用 */
   reset(): void {
     this.actionCount = 0;
-    this.nextIdleAt = uniformInt(8, 15);
+    this.nextIdleAt = uniformInt(HUMAN_IDLE_ACTION_MIN, HUMAN_IDLE_ACTION_MAX);
     this.sleeper.reset();
   }
 

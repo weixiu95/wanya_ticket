@@ -1,20 +1,24 @@
 /**
- * 设备状态卡片。
+ * 已连接手机的规格。
  *
- * 展示设备型号、连接状态、屏幕规格与前台应用，
- * 并根据状态给出对应的操作按钮（重启服务 / 关闭冲突程序）。
+ * 外层配置页已经写了「手机连接状态」和连接徽标，这里只放几行规格。
+ * 机型用销售名称（如「荣耀Magic9」），不展示出厂代号、序列号和前台包名。
  */
 
-import type { DeviceInfo } from "../../shared/types";
+import type { DeviceInfo, VendorKey } from "../../shared/types";
 
-/** 状态到中文文案与徽标样式的映射 */
-const STATE_META: Record<DeviceInfo["state"], { label: string; badge: string }> = {
-  device: { label: "已连接", badge: "badge--success" },
-  unauthorized: { label: "未授权", badge: "badge--warning" },
-  offline: { label: "连接异常", badge: "badge--warning" },
-  bootloader: { label: "刷机模式", badge: "badge--danger" },
-  recovery: { label: "恢复模式", badge: "badge--danger" },
-  unknown: { label: "未知状态", badge: "badge--neutral" },
+/** 厂商枚举对应的中文称呼，用于手机没提供销售名称时的标题 */
+const VENDOR_LABEL: Record<VendorKey, string> = {
+  xiaomi: "小米",
+  huawei: "华为",
+  oppo: "OPPO",
+  vivo: "vivo",
+  samsung: "三星",
+  honor: "荣耀",
+  oneplus: "一加",
+  realme: "realme",
+  meizu: "魅族",
+  other: "",
 };
 
 interface DeviceCardProps {
@@ -35,75 +39,67 @@ function formatScreen(device: DeviceInfo): string {
   return `${width} × ${height} (${density} dpi)`;
 }
 
-/** 渲染单台设备卡片 */
-export function DeviceCard({ device, busy, onRestartAdb }: DeviceCardProps): React.JSX.Element {
-  const meta = STATE_META[device.state] ?? STATE_META.unknown;
-  const isReady = device.state === "device";
+/**
+ * 给人看的手机名称。
+ * 优先用系统里的销售名称；没有时用厂商中文名，不拿机型代号充数。
+ */
+function phoneTitle(device: DeviceInfo): string | null {
+  const marketName = device.spec?.marketName?.trim() ?? "";
+  if (marketName) {
+    return marketName;
+  }
+  const vendor = device.spec?.vendor;
+  if (vendor && vendor !== "other") {
+    return `${VENDOR_LABEL[vendor]}手机`;
+  }
+  const brand = device.spec?.brand?.trim() ?? "";
+  return brand || null;
+}
 
-  // 型号缺失时用序列号兜底，保证标题区不出现空白
-  const title = device.spec?.model || device.spec?.brand || "安卓设备";
+/** 一格规格：上为名称，下为内容，四格横排 */
+function SpecTile({ label, value }: { label: string; value: string }): React.JSX.Element {
+  return (
+    <div className="spec-item">
+      <p className="spec-label">{label}</p>
+      <p className="spec-value">{value}</p>
+    </div>
+  );
+}
+
+/** 渲染已连接手机的规格。型号、系统、分辨率、厂商排成一排 */
+export function DeviceCard({ device, busy, onRestartAdb }: DeviceCardProps): React.JSX.Element {
+  const title = phoneTitle(device);
+  const needsFix = device.state === "offline" || device.state === "unknown";
+
+  if (!device.spec) {
+    return (
+      <p className="text-sm text-muted mb-0">
+        {device.state === "unauthorized"
+          ? "手机已连上但还没授权，请在手机上点「允许」后再刷新。"
+          : "暂时读不到设备信息，请检查连接状态。"}
+      </p>
+    );
+  }
 
   return (
-    <div className="card">
-      <div className="card-header">
-        <h3 className="card-title">
-          <span className={`dot ${isReady ? "dot--pulse" : ""}`} aria-hidden="true" />
-          手机连接状态
-        </h3>
-        <span className={`badge ${meta.badge}`}>{meta.label}</span>
+    <div className="device-card">
+      <div className="spec-grid">
+        <SpecTile label="手机型号" value={title || "—"} />
+        <SpecTile label="系统版本" value={`Android ${device.spec.androidVersion}`} />
+        <SpecTile label="屏幕分辨率" value={formatScreen(device)} />
+        <SpecTile label="厂商" value={device.spec.manufacturer || "—"} />
       </div>
-
-      <div className="card-body">
-        <div className="device-card">
-          <div className="device-headline">
-            <div>
-              <p className="device-model">{title}</p>
-              <p className="device-serial selectable">{device.serial}</p>
-            </div>
-            {/* 仅在连接异常时提供「一键修复」，正常状态不干扰用户 */}
-            {(device.state === "offline" || device.state === "unknown") && (
-              <button
-                type="button"
-                className="btn btn--secondary btn--sm"
-                onClick={onRestartAdb}
-                disabled={busy}
-              >
-                一键修复
-              </button>
-            )}
-          </div>
-
-          {device.spec ? (
-            <dl className="spec-grid">
-              <div className="spec-item">
-                <p className="spec-label">系统版本</p>
-                <p className="spec-value">Android {device.spec.androidVersion}</p>
-              </div>
-              <div className="spec-item">
-                <p className="spec-label">屏幕分辨率</p>
-                <p className="spec-value">{formatScreen(device)}</p>
-              </div>
-              <div className="spec-item">
-                <p className="spec-label">厂商</p>
-                <p className="spec-value">{device.spec.manufacturer || "—"}</p>
-              </div>
-              <div className="spec-item">
-                <p className="spec-label">当前前台应用</p>
-                {/* 前台包名很长，用 title 提供完整信息 */}
-                <p className="spec-value" title={device.foregroundPackage ?? undefined}>
-                  {device.foregroundPackage ?? "未知"}
-                </p>
-              </div>
-            </dl>
-          ) : (
-            <p className="text-sm text-muted mb-0">
-              {device.state === "unauthorized"
-                ? "手机已连上但还没授权，请在手机上点「允许」后再刷新。"
-                : "暂时读不到设备信息，请检查连接状态。"}
-            </p>
-          )}
-        </div>
-      </div>
+      {needsFix && (
+        <button
+          type="button"
+          className="btn btn--secondary btn--sm"
+          onClick={onRestartAdb}
+          disabled={busy}
+          style={{ marginTop: "var(--space-3)" }}
+        >
+          一键修复
+        </button>
+      )}
     </div>
   );
 }

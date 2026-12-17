@@ -25,6 +25,7 @@
  */
 
 import type { UiNode } from "../../shared/api";
+import { hanIncludes } from "../text/han";
 
 /* -------------------------------------------------------------------------- */
 /*                              点击用途白名单                                 */
@@ -221,6 +222,47 @@ export type GuardDecision =
 export type GuardContext = "app" | "ad";
 
 /* -------------------------------------------------------------------------- */
+/*                            广告场景允许的 id 模式                            */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 广告场景下允许点击的 resource-id 模式。
+ *
+ * ══ 这条规则修复了一个让广告永远关不掉的死结 ══
+ *
+ * 广告 SDK（AppLovin / Fyber）渲染在宿主 App 的进程内，
+ * 因此广告元素的 id **天然带宿主包名前缀**：
+ *
+ *   com.nwz.ichampclient:id/ia_clickable_close_button   ← Fyber 关闭按钮
+ *
+ * 旧逻辑看到「包名前缀不是 android」就断定「这是 App 自己的控件」，
+ * 于是把广告元素强行拉回白名单校验；而白名单里不可能列全所有广告 SDK
+ * 的关闭按钮 id，结果**每一次点击关闭按钮都被护栏拒绝**。
+ * 表现就是：广告找到了、也点了，但日志里没有任何失败提示，
+ * 程序只是静静等到 5 分钟超时。
+ *
+ * 修正思路：白名单按「语义」而不是按「归属」判断。
+ * 关闭 / 跳过 / 忽略类控件在任何场景下都不可能消耗用户的票，
+ * 因此这些 id 在广告场景下直接放行；投票黑名单仍然最先执行，
+ * 优先级高于本清单，红线不受影响。
+ */
+const AD_SAFE_ID_PATTERNS: RegExp[] = [
+  /close/i,
+  /skip/i,
+  /dismiss/i,
+  /(^|[_\-.])x$/, 
+];
+
+/**
+ * 判断节点是否属于「广告内可安全点击的控件」。
+ *
+ * 只认关闭/跳过/忽略语义，绝不包含任何可能触发业务动作的词。
+ */
+function isAdSafeControl(resourceId: string): boolean {
+  return AD_SAFE_ID_PATTERNS.some((pattern) => pattern.test(resourceId));
+}
+
+/* -------------------------------------------------------------------------- */
 /*                                   护栏                                      */
 /* -------------------------------------------------------------------------- */
 
@@ -251,7 +293,7 @@ export class VoteGuard {
     const textBlob = [node.text, node.desc].filter(Boolean).join(" ").toLowerCase();
 
     for (const keyword of VOTE_BLACKLIST) {
-      if (textBlob.includes(keyword.toLowerCase())) {
+      if (hanIncludes(textBlob, keyword)) {
         return {
           allowed: false,
           reason: `元素文字命中投票关键词「${keyword}」`,
@@ -283,6 +325,26 @@ export class VoteGuard {
      * 否则「ad 场景」就成了绕过白名单的后门。
      */
     if (context === "ad") {
+      /**
+       * 广告场景放行规则（按优先级）：
+       *
+       * 1. 关闭 / 跳过 / 忽略类控件 → 无条件放行。
+       *    这类动作的语义就是「关掉广告」，不可能消耗用户的票，
+       *    且它们的 id 必然带宿主包名前缀（广告 SDK 跑在 App 进程里），
+       *    若强行拉回白名单校验会把所有广告关闭按钮全部拒绝。
+       *
+       * 2. 无包名前缀的元素（纯广告内容）→ 放行。
+       *    这是原本就正确的逻辑，保持不变。
+       *
+       * 3. 其它带包名前缀的元素 → 仍按白名单校验。
+       *    这是防止「ad 场景」变成绕过白名单后门的关键约束：
+       *    像 `id/tvJoin` 这种 App 业务控件若出现在广告场景，
+       *    依然必须命中白名单才允许点击。
+       */
+      if (isAdSafeControl(node.resourceId)) {
+        return { allowed: true, purpose: "dismiss-ad" };
+      }
+
       /**
        * 判断是否为本 App 自己的控件。
        *
@@ -327,7 +389,7 @@ export class VoteGuard {
     // 用途描述本身不得含投票语义
     const lower = purpose.toLowerCase();
     for (const keyword of VOTE_BLACKLIST) {
-      if (lower.includes(keyword.toLowerCase())) {
+      if (hanIncludes(lower, keyword)) {
         return {
           allowed: false,
           reason: `坐标点击用途含投票关键词「${keyword}」`,
@@ -358,7 +420,7 @@ export class VoteGuard {
     for (const node of nodes) {
       const blob = [node.text, node.desc].filter(Boolean).join(" ").toLowerCase();
       for (const keyword of VOTE_BLACKLIST) {
-        if (blob.includes(keyword.toLowerCase())) {
+        if (hanIncludes(blob, keyword)) {
           return { voting: true, evidence: `屏幕元素「${node.text || node.desc}」含「${keyword}」` };
         }
       }

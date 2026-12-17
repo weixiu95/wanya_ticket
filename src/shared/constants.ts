@@ -54,14 +54,59 @@ export const DEVICE_POLL_INTERVAL_MS = 1_500;
 /** 设备离线后自动重连的最大尝试次数 */
 export const DEVICE_RECONNECT_MAX_ATTEMPTS = 3;
 
-/** 拟人化点击前延迟区间（毫秒），对应需求中的 1–6 秒 */
-export const HUMAN_DELAY_MIN_MS = 1_000;
-export const HUMAN_DELAY_MAX_MS = 6_000;
+/** 普通动作等待区间（毫秒）：按用户要求随机在 0.5–3 秒内 */
+export const HUMAN_DELAY_MIN_MS = 500;
+export const HUMAN_DELAY_MAX_MS = 3_000;
 
-/** 拟人化延迟的高斯分布参数：均值与标准差 */
-export const HUMAN_DELAY_MEAN_MS = 3_000;
-export const HUMAN_DELAY_SD_MS = 1_200;
+/** 普通动作等待的高斯参数：均值 1.75 秒、标准差 0.6 秒 */
+export const HUMAN_DELAY_MEAN_MS = 1_750;
+export const HUMAN_DELAY_SD_MS = 600;
+
+/** 连续动作数达到随机阈值后插入的长停顿范围 */
+export const HUMAN_IDLE_MIN_MS = 6_000;
+export const HUMAN_IDLE_MAX_MS = 15_000;
+export const HUMAN_IDLE_ACTION_MIN = 8;
+export const HUMAN_IDLE_ACTION_MAX = 15;
 
 /** 按压时长区间（毫秒），真人在 60–140ms 之间 */
 export const HUMAN_TAP_PRESS_MIN_MS = 60;
 export const HUMAN_TAP_PRESS_MAX_MS = 140;
+
+/* -------------------------------------------------------------------------- */
+/*                                更新源配置                                    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 远程版本清单地址。
+ *
+ * 指向托管在自有域名上的 latest.json，内容形如：
+ *   { "version": "1.0.2", "url": "https://.../wanyaAuto.exe",
+ *     "sha256": "...", "notes": "...", "fallbackUrl": "https://github.com/..." }
+ *
+ * 为什么留空字符串而不是填一个假的地址：
+ * 空的语义是「未配置更新源」→ 更新服务进入 disabled 阶段、界面不显示任何更新 UI。
+ * 若填假地址，每次启动都会真的发一次网络请求、超时 8 秒后静默失败，
+ * 既浪费用户时间又会在日志里刷一堆无意义的告警。
+ *
+ * 上线前把这里改成真实地址即可，其余代码无需改动。
+ */
+/**
+ * 远程版本清单地址（GitHub Releases）。
+ *
+ * 用 `releases/latest/download/` 这个固定路径，好处是不需要为每个版本改代码：
+ * 发布新 Release 后该 URL 永远指向最新版本，客户端无需知道具体版本号。
+ *
+ * 发布时需要在 Release 里上传两个附件：
+ *   latest.json     ← 由 npm run manifest 生成
+ *   wanyaAuto.exe   ← electron-builder 产出
+ *
+ * ⚠ 国内访问 GitHub 可能较慢或不稳定。若用户反馈更新失败，
+ * 可把此地址换到自有域名（只需改这一个常量）：
+ *   https://你的域名/wanyaAuto/latest.json
+ * 下载地址与兜底地址都在 latest.json 内，因此换域名无需改代码。
+ */
+export const UPDATE_MANIFEST_URL =
+  "https://github.com/weixiu95/wanya_ticket/releases/latest/download/latest.json";
+
+/** 更新失败时引导用户手动下载的默认地址（清单未提供 fallbackUrl 时使用） */
+export const UPDATE_FALLBACK_URL = "https://github.com/weixiu95/wanya_ticket/releases";

@@ -50,6 +50,8 @@ export interface UseTaskRunResult {
   progress: TaskProgress | null;
   /** 上次运行结果 */
   lastResult: RunResult | null;
+  /** 进度条下的备注，例如今天没有更多广告 */
+  remarks: string[];
   /** 错误信息 */
   error: string | null;
   /** 启动任务 */
@@ -100,6 +102,7 @@ export function useTaskRun(): UseTaskRunResult {
   const [state, setState] = useState<TaskState>("idle");
   const [progress, setProgress] = useState<TaskProgress | null>(null);
   const [lastResult, setLastResult] = useState<RunResult | null>(null);
+  const [remarks, setRemarks] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   // 组件是否已卸载，防止异步回调在卸载后 setState
@@ -146,6 +149,7 @@ export function useTaskRun(): UseTaskRunResult {
           setState("running");
           setProgress(null);
           setLastResult(null);
+          setRemarks([]);
           setError(null);
           break;
 
@@ -156,6 +160,10 @@ export function useTaskRun(): UseTaskRunResult {
             total: event.total,
             message: event.message,
           });
+          // 阶段结束后进度文案会被下一步盖住，备注要留在进度条下面
+          if (event.message.includes("没有更多广告")) {
+            setRemarks((prev) => (prev.includes(event.message) ? prev : [...prev, event.message]));
+          }
           break;
 
         case "stopping":
@@ -170,6 +178,7 @@ export function useTaskRun(): UseTaskRunResult {
             heartsGained: event.heartsGained,
             aborted: event.aborted,
             errorMessage: event.errorMessage,
+            notice: event.notice,
           });
           if (event.errorMessage) {
             setError(event.errorMessage);
@@ -189,6 +198,7 @@ export function useTaskRun(): UseTaskRunResult {
   const selectSkill = useCallback((skillId: string) => {
     setSelectedSkillId(skillId);
     setLastResult(null);
+    setRemarks([]);
     setError(null);
   }, []);
 
@@ -240,6 +250,7 @@ export function useTaskRun(): UseTaskRunResult {
     setError(null);
     setLastResult(null);
     setProgress(null);
+    setRemarks([]);
   }, []);
 
   return {
@@ -251,6 +262,7 @@ export function useTaskRun(): UseTaskRunResult {
     setMaxSpins,
     state,
     progress,
+    remarks,
     lastResult,
     error,
     start,

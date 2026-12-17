@@ -13,19 +13,37 @@
  */
 
 import { app, BrowserWindow, dialog, nativeTheme } from "electron";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
-import { APP_DISPLAY_NAME, APP_INTERNAL_NAME, ADB_SERVER_PORT } from "../shared/constants";
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { PAYLOAD_VERSION_ARG } from "../shared/update";
+import {
+  APP_DISPLAY_NAME,
+  APP_INTERNAL_NAME,
+  ADB_SERVER_PORT,
+} from "../shared/constants";
+import { resolveManifestUrl, resolvePayloadArgVersion } from "./core/update-origin";
 import { resolveAppVersion } from "./core/app-meta";
 import { TaskRunner } from "./automation/task-runner";
 import { closeDatabase, initDatabase } from "./core/db";
 import { getDevServerUrl, isTrustedDevOrigin } from "./core/dev-origin";
 import { buildErrorPageUrl } from "./core/error-page";
 import { initLogger, getLogger } from "./core/logger";
+import type { Logger } from "./core/logger";
 import { resolveAppPaths, type AppPaths } from "./core/paths";
 import { findProcessesByExecutable, killProcess } from "./core/process-scan";
 import { DeviceService } from "./device/device-service";
 import { EXIT_CODE, registerIpcHandlers } from "./ipc/handlers";
+import { UpdateService } from "./update/update-service";
+import { AiConfigStore } from "./ai/config-store";
+import {
+  guardRepeatedBootFailure,
+  markBootAttempt,
+  markBootSuccess,
+  guardPayloadSwitch,
+  clearSwitchRecord,
+} from "./update/boot-guard";
+import { IPC_EVENT } from "../shared/ipc";
 
 /**
  * 清理上次残留的 adb 服务。
@@ -86,6 +104,9 @@ let mainWindow: BrowserWindow | null = null;
 
 /** 设备服务引用，退出时需要释放 */
 let deviceService: DeviceService | null = null;
+
+/** 更新服务引用，主进程生命周期内单例 */
+let updater: UpdateService | null = null;
 
 /** 全局路径，退出流程中要用 */
 let appPaths: AppPaths | null = null;
@@ -174,10 +195,17 @@ function createMainWindow(): BrowserWindow {
   const windowIcon = resolveWindowIcon();
 
   const win = new BrowserWindow({
-    width: 1_100,
-    height: 760,
-    minWidth: 960,
-    minHeight: 640,
+    /*
+     * 窗口尺寸。
+     *
+     * 1100x760 对于「标题 + 三个大圆形图标」的布局偏挤，
+     * 图标会被压得贴在一起，失去桌面那种开阔感。
+     * 改为 1280x860 后，三列图标有充足间距，视觉舒展。
+     */
+    width: 1_280,
+    height: 860,
+    minWidth: 1_040,
+    minHeight: 700,
     show: false,
     autoHideMenuBar: true,
     backgroundColor: nativeTheme.shouldUseDarkColors ? "#141519" : "#f5f6f8",
@@ -196,8 +224,19 @@ function createMainWindow(): BrowserWindow {
   });
 
   // 首屏加载完成后再显示，避免用户看到白屏闪烁
+  /**
+   * 首屏加载完成后再显示，避免用户看到白屏闪烁。
+   *
+   * 同时在这里标记「启动成功」：能走到「窗口已渲染并显示」这一步，
+   * 说明主进程初始化、IPC 注册、界面加载都通过了，
+   * 可以确信这个版本是能用的。清除启动标记后，
+   * 下次启动就不会被崩溃断路器误判为失败。
+   */
   win.once("ready-to-show", () => {
     win.show();
+    if (appPaths) {
+      markBootSuccess(appPaths.userData);
+    }
   });
 
   /**
@@ -277,6 +316,59 @@ function createMainWindow(): BrowserWindow {
 }
 
 /**
+ * 重启到指定载荷，并在完成后退出当前进程。
+ *
+ * @param exePath 新载荷的绝对路径
+ * @param version 该载荷的版本号（通过命令行参数传给新进程）
+ * @param logger 日志器
+ */
+function relaunchToPayload(exePath: string, version: string, logger: Logger): void {
+  logger.info("update", "准备重启到新载荷", { exePath, version });
+
+  /**
+   * 守候脚本：等父进程消失 → 启动新载荷并带上身份参数。
+   *
+   * 为什么用命令行参数 `--wanya-payload=<ver>` 而不是环境变量：
+   * portable exe 是 NSIS 自解压启动器，它不继承父进程环境变量，
+   * 实测会导致版本号丢失 → 新进程误判版本 → 无限重启（每 18 秒一轮）。
+   * 命令行参数能被启动器原样转发，是可靠的传递方式。
+   */
+  const script = [
+    `$parentPid = ${process.pid}`,
+    "$waited = 0",
+    "while ($waited -lt 300) {",
+    "  $alive = Get-Process -Id $parentPid -ErrorAction SilentlyContinue",
+    "  if (-not $alive) { break }",
+    "  Start-Sleep -Milliseconds 200",
+    "  $waited += 1",
+    "}",
+    // 再多等一拍，确保文件句柄与单实例锁都已释放
+    "Start-Sleep -Milliseconds 400",
+    // 关键：用 -ArgumentList 传身份参数（注意 PowerShell 里逗号是数组分隔）
+    `Start-Process -FilePath '${exePath.replace(/'/g, "''")}' ` +
+      `-ArgumentList '${PAYLOAD_VERSION_ARG}${version}' ` +
+      `-WorkingDirectory '${dirname(exePath).replace(/'/g, "''")}'`,
+  ].join("\n");
+
+  try {
+    const encoded = Buffer.from(script, "utf16le").toString("base64");
+    const helper = spawn(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+      { detached: true, stdio: "ignore", windowsHide: true },
+    );
+    helper.unref();
+  } catch (error) {
+    logger.error("update", "启动重启辅助进程失败", { exePath }, error);
+  }
+
+  // 当前进程退出；辅助进程会等我们消失后再拉起新载荷
+  setTimeout(() => {
+    app.exit(EXIT_CODE.NORMAL);
+  }, 200);
+}
+
+/**
  * 应用启动主流程。
  * 所有初始化都包在 try 里，任何一步失败都要给用户一个可读的弹窗，
  * 而不是静默退出——小白用户看到程序没反应只会以为坏了。
@@ -302,17 +394,194 @@ async function bootstrap(): Promise<void> {
   appPaths = resolveAppPaths();
   const logger = initLogger(appPaths.logs, isDev);
 
-  // 版本号从 package.json 读取，而不是 app.getVersion()——
-  // 后者在部分运行形态下会错误地返回 Electron 自身版本
-  const appVersion = resolveAppVersion();
+  /**
+   * 版本号的两个来源。
+   *
+   * `packageVersion`：package.json 里写的版本，反映「这个包自称是什么版本」。
+   * `appVersion`：实际生效的版本，优先取更新器注入的环境变量
+   *               （WANYA_PAYLOAD_VERSION），因为它才是「我是从哪个载荷来的」的权威答案。
+   *
+   * 为什么必须区分（修掉的无限重启缺陷）：
+   * portable exe 会自解压到 %TEMP%\wanyaAuto-<ver>\ 再运行，
+   * 因此新进程无法从 execPath 反推载荷版本。若清单谎报版本
+   * （声称 9.9.9 而载荷实际是 1.0.1），只读 package.json 会让新进程
+   * 始终认为自己还是旧版，从而反复触发更新 → 反复重启。
+   */
+  const packageVersion = resolveAppVersion();
+  /**
+   * 判断本次启动是否以「载荷」身份运行。
+   *
+   * ══ 这是切断无限重启的关键 ══
+   *
+   * 真机实测的循环（日志每 18 秒一轮）：
+   *   19:39:09 version=1.0.1 → 切换到 9.9.9
+   *   19:39:27 version=1.0.1 → 切换到 9.9.9
+   *   ...
+   *
+   * 根因：壳与载荷是同一个二进制，载荷启动后也会执行「检查并切换到别的载荷」
+   * 的逻辑。若清单版本与载荷实际版本不一致，它就永远认为「还有新版要切换」。
+   *
+   * 一旦确认自己就是载荷（带 --wanya-payload 参数），就明确禁止再切换载荷：
+   * 它已经是最终形态，再切只会自我循环。版本号也以此参数为准，
+   * 不再依赖可能写错的清单。
+   */
+  const payloadVersion = resolvePayloadArgVersion();
+  const isPayload = payloadVersion !== null;
+  const appVersion = payloadVersion ?? packageVersion;
 
   logger.info("app", "应用启动", {
     version: appVersion,
+    packageVersion,
+    isPayload,
     electron: process.versions.electron,
     platform: process.platform,
     arch: process.arch,
     isDev,
   });
+
+  /* --------------------- 2.1 崩溃断路器：防止无限重启 --------------------- */
+  /**
+   * ══ 这个机制解决什么 ══
+   *
+   * 更新链路里有两个可能把用户卡死的场景：
+   *   1. 新载荷本身启动即崩（漏打包资源、依赖缺失）
+   *   2. 版本号判定出错导致「装上 → 重启 → 又认为要更新 → 再重启」
+   *
+   * 两种情况的表现都是「程序反复自己重启，用户永远打不开」。
+   * 用户不会去看日志，只会认为软件坏了然后删掉它。
+   *
+   * 对策：在用户数据目录记一个「本次启动尝试」的标记文件。
+   * - 启动时就写入，正常进入主界面后清除
+   * - 下次启动若发现标记还在，说明上次没走到「正常启动完成」
+   * - 连续失败达到阈值就回滚到上一版本（若有），并把标记清空
+   */
+  const bootGuard = guardRepeatedBootFailure(appPaths.userData, logger);
+  if (bootGuard.rollbackTriggered) {
+    // 断路器已触发回滚：记一条醒目日志，让用户反馈问题时能定位
+    logger.error("update", "检测到连续启动失败，已自动回滚到上一版本", {
+      failedVersion: bootGuard.failedVersion,
+      rolledBackTo: bootGuard.rolledBackTo,
+    });
+    /**
+     * 回滚成功后必须重启，让程序以回滚后的版本重新走一遍启动流程。
+     *
+     * 为什么不继续往下走：本次进程加载的仍是那个「启动失败」的旧版本代码
+     * （进程已运行，无法切换），继续初始化只会再次失败。
+     * 直接退出并重启，新进程读 active.json 就会拉起回滚后的版本。
+     */
+    if (bootGuard.rolledBackTo) {
+      app.relaunch();
+      app.exit(EXIT_CODE.NORMAL);
+      return;
+    }
+  }
+
+  // 记录本次启动尝试；正常进入主界面后会被清除
+  markBootAttempt(appPaths.userData, appVersion);
+
+  /* ---------------- 2.5 更新服务：优先切换到已安装的新载荷 ---------------- */
+  /**
+   * 这一段必须放在创建窗口之前，理由有二：
+   *
+   * 1. 若上次更新已下载安装完成、但用户当时没等重启就关了程序，
+   *    本次启动就应该直接拉起新版本，而不是先跑一遍旧版本再弹更新窗。
+   * 2. 切换载荷要「启动新进程 → 自己退出」，此时还没有任何窗口与设备连接，
+   *    退出成本最低，不会留下半开的界面或占用的 adb 端口。
+   */
+  updater = new UpdateService({
+    manifestUrl: resolveManifestUrl(),
+    currentVersion: appVersion,
+    currentExePath: process.execPath,
+    userDataDir: appPaths.userData,
+    logger,
+    // 状态变化时广播给界面；窗口可能还没创建，broadcast 内部会做空判断
+    onStateChange: (state) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) {
+          win.webContents.send(IPC_EVENT.UPDATE_STATE, state);
+        }
+      }
+    },
+    /**
+     * 启动新载荷并退出当前进程。
+     *
+     * 具体为什么需要辅助进程（单实例锁冲突、portable 临时目录冲突），
+     * 详见 relaunchToPayload 的注释。
+     */
+    relaunch: (exePath, version) => {
+      relaunchToPayload(exePath, version, logger);
+    },
+  });
+
+  /**
+   * 局部常量引用更新服务。
+   *
+   * 为什么不能直接用模块级的 `updater`：它是 `UpdateService | null`，
+   * 而 TypeScript 在跨函数调用后会重置对模块级变量的类型收窄，
+   * 导致下面每处使用都要写非空断言。用局部常量既消除断言，也让作用域更清晰。
+   */
+  const updateService = updater;
+
+  /**
+   * 检测并切换已安装的新载荷。
+   *
+   * ══ 关键：以载荷身份运行时绝不切换 ══
+   *
+   * 壳与载荷是同一个二进制。若载荷启动后也执行切换逻辑，
+   * 而清单版本与载荷实际版本不一致，就会形成永不收敛的循环
+   * （真机实测每 18 秒一轮，用户永远打不开程序）。
+   *
+   * 因此这里明确判断：带 --wanya-payload 参数启动 = 我已是最终形态，
+   * 只需安静地跑起来，不再参与任何载荷切换。
+   */
+  if (isPayload) {
+    logger.info("update", "以载荷身份运行，跳过载荷切换", { version: appVersion });
+    // 载荷正常启动后清掉切换计数，避免影响下一次真正的更新
+    clearSwitchRecord(appPaths.userData);
+  } else if (bootGuard.blockPayloadSwitch) {
+    /**
+     * 断路器判定「同一版本反复启动失败」，必须禁止一切载荷切换。
+     *
+     * 这是切断无限重启的最后一道闸门：即使 active.json 里仍写着某个版本，
+     * 也不再尝试拉起它，直接跑当前二进制，保证用户能打开程序。
+     */
+    logger.error("update", "启动断路器已禁止载荷切换，本机直接运行当前版本", {
+      failedVersion: bootGuard.failedVersion,
+    });
+  } else {
+    const pending = updateService.resolvePendingPayload();
+    if (pending) {
+      /**
+       * 切换前先过断路器：同一目标版本反复切换无效时拒绝执行。
+       *
+       * 这一层不依赖任何版本推断，对「坏清单、环境变量失效、文件损坏」
+       * 等任何原因造成的循环都有效——只要循环存在，就一定会被次数上限截断。
+       */
+      const switchGuard = guardPayloadSwitch(appPaths.userData, pending.version, logger);
+      if (!switchGuard.allowed) {
+        logger.error("update", "拒绝切换载荷，避免无限重启", {
+          target: pending.version,
+          reason: switchGuard.reason,
+        });
+        // 继续往下走：不切换载荷，直接用当前二进制启动，保证程序可用
+      } else {
+        /**
+         * 已有待启用的新版本：交给辅助进程在本次退出后拉起它。
+         *
+         * 这里不能用 app.relaunch：
+         * 1. 它无法传自定义参数（需要用 --wanya-payload 告知载荷身份）
+         * 2. 单实例锁仍被本进程持有，直接启动会立即失败退出
+         */
+        logger.info("update", "检测到已安装的新版本，切换载荷", {
+          from: appVersion,
+          to: pending.version,
+          exePath: pending.exePath,
+        });
+        relaunchToPayload(pending.exePath, pending.version, logger);
+        return;
+      }
+    }
+  }
 
   /* ----------------------------- 3. 数据库 ------------------------------ */
   initDatabase(appPaths.dbFile);
@@ -334,7 +603,17 @@ async function bootstrap(): Promise<void> {
 
   /* ------------------------------ 6. IPC ------------------------------- */
   // 任务执行器：技能与界面之间的唯一连接点
-  const taskRunner = new TaskRunner(deviceService);
+  /**
+   * 大模型配置存储。
+   *
+   * 必须在创建 TaskRunner 之前建立：任务执行器需要它来读取密钥，
+   * 从而在规则失效时调用 AI 兜底。密钥用 DPAPI 加密后存在用户数据目录，
+   * 不经过渲染层的 localStorage。
+   */
+  const aiConfig = new AiConfigStore(appPaths.userData, logger);
+
+  // 任务执行器：技能与界面之间的唯一连接点
+  const taskRunner = new TaskRunner(deviceService, aiConfig);
 
   registerIpcHandlers({
     paths: appPaths,
@@ -342,6 +621,21 @@ async function bootstrap(): Promise<void> {
     runner: taskRunner,
     version: appVersion,
     isDev,
+    updater: updateService,
+    aiConfig,
+  });
+
+  /**
+   * 版本检查放在窗口创建之后异步执行。
+   *
+   * 为什么不 await：检查要发一次网络请求（最坏 8 秒超时）。
+   * 若在创建窗口前等待，用户会盯着空白桌面等——有网但服务器慢时体验极差。
+   * 先让界面立即可用，检查结果通过 UPDATE_STATE 事件推过来再弹窗。
+   */
+  void updateService.check().catch((error: unknown) => {
+    logger.warn("update", "版本检查异常", {
+      reason: error instanceof Error ? error.message.slice(0, 120) : String(error),
+    });
   });
 
   /* ------------------- 7. 清理残留 adb → 启动设备轮询 ------------------- */

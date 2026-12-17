@@ -1,0 +1,227 @@
+import type { UiNode } from "../../shared/api";
+import type { RgbaImage } from "./image-util";
+import { hanTest } from "../text/han";
+
+/** 倒计时还在时不能点跳过。只认角落里的短数字，例如 3、12、3s */
+const COUNTDOWN_TEXT = /^\d{1,3}\s*s?$/i;
+
+/** 「继续」只有出现在顶部或底部时才当跳过，画面中间的继续多半是游戏按钮 */
+const CONTINUE_TEXT = /^(?:继续|繼續|continue)$/i;
+
+const GAME_TEXT = /拖动|拖動|drag to move|joystick/i;
+
+/**
+ * 页面里有 WebView 时，控件树经常是空的或只有一个大网页。
+ * 这种页面不能靠节点点，要改看截图。
+ */
+export function treeHasWebView(nodes: UiNode[]): boolean {
+  return nodes.some((node) => /webview/i.test(node.className));
+}
+
+/**
+ * 网页广告经常只有一个大网页，没有「关闭」两个字。
+ * 这种页面不能当成已经回到轮盘。
+ * 轮盘自己也有网页，但上面有「觀看廣告」按钮，要排除掉。
+ */
+export function pageLooksLikeWebAd(nodes: UiNode[]): boolean {
+  if (!treeHasWebView(nodes)) {
+    return false;
+  }
+  const blob = nodes.map((node) => `${node.resourceId} ${node.text} ${node.desc}`).join("\n");
+  if (hanTest(/tvJoin|观看广告|tvReward|btnOk/, blob)) {
+    return false;
+  }
+  const labeled = nodes.filter((node) => {
+    const text = `${node.text}${node.desc}`.trim();
+    return text.length > 1 && node.y > 90;
+  });
+  return labeled.length <= 2;
+}
+
+function inEndBand(node: UiNode, height: number): boolean {
+  const centerY = node.y + node.height / 2;
+  const screen = height > 0 ? height : 2664;
+  return centerY < screen * 0.28 || centerY > screen * 0.72;
+}
+
+/** 角落里的倒计时文字。有它就先等，不要点 */
+export function findCountdownTextNode(nodes: UiNode[], screenHeight: number): UiNode | null {
+  for (const node of nodes) {
+    const label = `${node.text} ${node.desc}`.trim();
+    if (!COUNTDOWN_TEXT.test(label)) {
+      continue;
+    }
+    if (label.length > 6 || node.width * node.height > 80_000) {
+      continue;
+    }
+    if (inEndBand(node, screenHeight)) {
+      return node;
+    }
+  }
+  return null;
+}
+
+/** 顶部或底部写着「继续」的小按钮，可以当跳过 */
+export function findContinueNode(nodes: UiNode[], screenHeight: number): UiNode | null {
+  for (const node of nodes) {
+    const label = `${node.text} ${node.desc}`.trim();
+    if (!hanTest(CONTINUE_TEXT, label)) {
+      continue;
+    }
+    if (node.width * node.height > 180_000) {
+      continue;
+    }
+    if (inEndBand(node, screenHeight)) {
+      return node;
+    }
+  }
+  return null;
+}
+
+/**
+ * 像不像小游戏广告。
+ * 这种页面多轮都没有关闭入口时，不再去戳四个角，避免点到摇杆和安装。
+ */
+export function looksLikeMiniGame(nodes: UiNode[]): boolean {
+  const blob = nodes.map((node) => `${node.text} ${node.desc}`).join("\n");
+  return hanTest(GAME_TEXT, blob);
+}
+
+/**
+ * 保底点击的四个角。每一轮只准用其中一个。
+ * 比例靠近边缘，躲开画面中间的下载和游戏按钮。
+ */
+export function fallbackCorner(width: number, height: number, attempt: number): { x: number; y: number } {
+  const spots = [
+    { xRatio: 0.92, yRatio: 0.08 },
+    { xRatio: 0.08, yRatio: 0.08 },
+    { xRatio: 0.92, yRatio: 0.88 },
+    { xRatio: 0.08, yRatio: 0.88 },
+  ];
+  const spot = spots[Math.abs(attempt) % spots.length] ?? spots[0]!;
+  return {
+    x: Math.round(width * spot.xRatio),
+    y: Math.round(height * spot.yRatio),
+  };
+}
+
+/** 5×7 的数字和字母 s，用来认角落里的「3」「12s」 */
+const DIGIT_FONT: Record<string, string[]> = {
+  "0": ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
+  "1": ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
+  "2": ["01110", "10001", "00001", "00010", "00100", "01000", "11111"],
+  "3": ["01110", "10001", "00001", "00110", "00001", "10001", "01110"],
+  "4": ["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
+  "5": ["11111", "10000", "11110", "00001", "00001", "10001", "01110"],
+  "6": ["00110", "01000", "10000", "11110", "10001", "10001", "01110"],
+  "7": ["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
+  "8": ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
+  "9": ["01110", "10001", "10001", "01111", "00001", "00010", "01100"],
+  s: ["01111", "10000", "01000", "00110", "00001", "00001", "11110"],
+};
+
+function fontScore(bits: number[][], glyph: string): number {
+  const rows = DIGIT_FONT[glyph];
+  if (!rows) {
+    return 0;
+  }
+  let same = 0;
+  let total = 0;
+  for (let y = 0; y < 7; y += 1) {
+    for (let x = 0; x < 5; x += 1) {
+      const expected = rows[y]?.[x] === "1" ? 1 : 0;
+      const actual = bits[y]?.[x] ?? 0;
+      if (expected === actual) {
+        same += 1;
+      }
+      total += 1;
+    }
+  }
+  return total === 0 ? 0 : same / total;
+}
+
+/**
+ * 在一块角落图里读倒计时数字。
+ * 读到 3、12、3s 这种才算。读不出就交给模板和大模型。
+ */
+export function readCountdownDigits(image: RgbaImage): string | null {
+  const ink: boolean[][] = [];
+  for (let y = 0; y < image.height; y += 1) {
+    const row: boolean[] = [];
+    for (let x = 0; x < image.width; x += 1) {
+      const index = (y * image.width + x) * 4;
+      const light = (image.data[index] ?? 0) + (image.data[index + 1] ?? 0) + (image.data[index + 2] ?? 0);
+      row.push(light > 520);
+    }
+    ink.push(row);
+  }
+
+  const columns: number[] = [];
+  for (let x = 0; x < image.width; x += 1) {
+    let count = 0;
+    for (let y = 0; y < image.height; y += 1) {
+      if (ink[y]?.[x]) {
+        count += 1;
+      }
+    }
+    columns.push(count);
+  }
+
+  const glyphs: Array<{ start: number; end: number }> = [];
+  let start = -1;
+  for (let x = 0; x <= columns.length; x += 1) {
+    const filled = (columns[x] ?? 0) > 1;
+    if (filled && start < 0) {
+      start = x;
+    }
+    if (!filled && start >= 0) {
+      if (x - start >= 2) {
+        glyphs.push({ start, end: x });
+      }
+      start = -1;
+    }
+  }
+  if (glyphs.length === 0 || glyphs.length > 4) {
+    return null;
+  }
+
+  let text = "";
+  for (const glyph of glyphs) {
+    const top = ink.findIndex((row) => row.slice(glyph.start, glyph.end).some(Boolean));
+    let bottom = image.height - 1;
+    for (let y = image.height - 1; y >= 0; y -= 1) {
+      if (ink[y]?.slice(glyph.start, glyph.end).some(Boolean)) {
+        bottom = y;
+        break;
+      }
+    }
+    if (top < 0 || bottom - top < 4) {
+      return null;
+    }
+    const bits: number[][] = [];
+    for (let gy = 0; gy < 7; gy += 1) {
+      const row: number[] = [];
+      const sy = Math.min(bottom, top + Math.floor(((gy + 0.5) * (bottom - top + 1)) / 7));
+      for (let gx = 0; gx < 5; gx += 1) {
+        const sx = Math.min(glyph.end - 1, glyph.start + Math.floor(((gx + 0.5) * (glyph.end - glyph.start)) / 5));
+        row.push(ink[sy]?.[sx] ? 1 : 0);
+      }
+      bits.push(row);
+    }
+    let best = "";
+    let bestScore = 0;
+    for (const key of Object.keys(DIGIT_FONT)) {
+      const score = fontScore(bits, key);
+      if (score > bestScore) {
+        bestScore = score;
+        best = key;
+      }
+    }
+    if (bestScore < 0.72) {
+      return null;
+    }
+    text += best;
+  }
+
+  return COUNTDOWN_TEXT.test(text) ? text : null;
+}

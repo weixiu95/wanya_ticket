@@ -1,8 +1,8 @@
 /**
  * 拟人化动作模块的单元测试。
  *
- * 重点验证需求明确要求的「1–6 秒随机延迟」是否真的成立：
- * 1. 延迟必须落在 [1000, 6000] ms 闭区间内，一次都不能越界；
+ * 重点验证用户要求的「0.5–3 秒普通随机等待」是否真的成立：
+ * 1. 延迟必须落在 [500, 3000] ms 闭区间内，一次都不能越界；
  * 2. 不能是固定值——否则等于没随机；
  * 3. 分布必须集中在中间区间，而不是均匀分布（均匀分布本身是机器指纹）。
  *
@@ -10,7 +10,14 @@
  * 一旦点偏，自动化就会点到相邻元素，造成误操作。
  */
 
-import { HUMAN_DELAY_MAX_MS, HUMAN_DELAY_MIN_MS } from "../src/shared/constants";
+import {
+  HUMAN_DELAY_MAX_MS,
+  HUMAN_DELAY_MIN_MS,
+  HUMAN_IDLE_ACTION_MAX,
+  HUMAN_IDLE_ACTION_MIN,
+  HUMAN_IDLE_MAX_MS,
+  HUMAN_IDLE_MIN_MS,
+} from "../src/shared/constants";
 import {
   HumanPacer,
   InterruptibleSleeper,
@@ -31,7 +38,7 @@ const SAMPLE_SIZE = 1_000;
 
 const samples = Array.from({ length: SAMPLE_SIZE }, () => humanDelayMs());
 
-test("延迟采样全部落在 [1000, 6000] ms 区间内", () => {
+test("延迟采样全部落在 [500, 3000] ms 区间内", () => {
   const outOfRange = samples.filter(
     (value) => value < HUMAN_DELAY_MIN_MS || value > HUMAN_DELAY_MAX_MS,
   );
@@ -53,19 +60,19 @@ test("延迟不是固定值（存在明显波动）", () => {
   assert.ok(unique.size > 50, `不同取值只有 ${unique.size} 个，随机性不足`);
 });
 
-test("延迟均值落在 2.5~3.5 秒之间", () => {
+test("延迟均值落在 1.4~2.1 秒之间", () => {
   const mean = samples.reduce((sum, value) => sum + value, 0) / samples.length;
-  assert.ok(mean >= 2_500, `均值 ${Math.round(mean)}ms 偏低`);
-  assert.ok(mean <= 3_500, `均值 ${Math.round(mean)}ms 偏高`);
+  assert.ok(mean >= 1_400, `均值 ${Math.round(mean)}ms 偏低`);
+  assert.ok(mean <= 2_100, `均值 ${Math.round(mean)}ms 偏高`);
 });
 
 test("延迟分布集中在中间区间而非均匀分布", () => {
   /**
    * 判定方式：统计落在 [2000, 4000] ms 的样本比例。
-   * 均匀分布下该区间占比应为 40%（区间长度 2000 / 总长 5000）。
+   * 均匀分布下该区间占比约为 44%（区间长度 1100 / 总长 2500）。
    * 高斯分布下应显著高于 40%，这是「像真人」的关键特征。
    */
-  const inMiddle = samples.filter((value) => value >= 2_000 && value <= 4_000).length;
+  const inMiddle = samples.filter((value) => value >= 1_200 && value <= 2_300).length;
   const ratio = inMiddle / samples.length;
   assert.ok(
     ratio > 0.5,
@@ -192,6 +199,13 @@ test("节奏控制器可被中断且返回 false", async () => {
   const ok = await pacer.beforeAction();
 
   assert.equal(ok, false, "被中断的 beforeAction 应返回 false");
+});
+
+test("长停顿配置符合 8–15 次动作与 6–15 秒范围", () => {
+  assert.equal(HUMAN_IDLE_ACTION_MIN, 8);
+  assert.equal(HUMAN_IDLE_ACTION_MAX, 15);
+  assert.equal(HUMAN_IDLE_MIN_MS, 6_000);
+  assert.equal(HUMAN_IDLE_MAX_MS, 15_000);
 });
 
 test("节奏控制器记录动作次数", () => {

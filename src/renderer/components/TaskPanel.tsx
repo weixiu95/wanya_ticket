@@ -5,13 +5,13 @@
  *
  * 信息层级设计（对小白友好）：
  * 1. 未连接手机时整块禁用并说明原因，不让用户点了没反应；
- * 2. 运行中突出显示「正在做什么 + 第几次/共几次」，而不是只转圈；
+ * 2. 运行中用时间线展示「走到哪个节点 + 本轮第几次」，而不是只转圈；
  * 3. 结束后面板直接给出结果（完成几次、得多少心），不用去翻日志。
  */
 
 import { useEffect } from "react";
 import type { UseTaskRunResult } from "../hooks/useTaskRun";
-import { stageLabel } from "../hooks/useTaskRun";
+import { TaskTimeline } from "./TaskTimeline";
 
 interface TaskPanelProps {
   /** 任务运行状态与操作 */
@@ -24,6 +24,147 @@ interface TaskPanelProps {
   foregroundPackage: string | null;
   /** 目标 App 包名 */
   targetPackage: string;
+}
+
+/**
+ * 专区页从上往下的固定流程。
+ *
+ * 节点 ID 与主进程技能清单保持一致，缺项仍用文案显示并由运行前校验报错。
+ * 包名那一行不放进来，节点上只留名称和这一步在做什么。
+ */
+const FLOW_STEPS: Array<{
+  id: string;
+  name: string;
+  description: string;
+  estimatedTime: string;
+}> = [
+  {
+    id: "idolchamp.roulette",
+    name: "轮盘抽奖",
+    description: "看广告转轮盘，最多 10 次，随机获得粉色爱心",
+    estimatedTime: "约 8 分钟",
+  },
+  {
+    id: "idolchamp.star-ad",
+    name: "星星广告",
+    description: "首页右上角商店的「免费」里看视频，每看一个给一颗黄色星星",
+    estimatedTime: "约 5 分钟",
+  },
+  {
+    id: "idolchamp.donation",
+    name: "明星捐赠",
+    description: "首页滑到底，进第一个专区，按黄星数量填 5 的倍数并确认",
+    estimatedTime: "约 1 分钟",
+  },
+  {
+    id: "idolchamp.game-ticket",
+    name: "获取游戏券",
+    description: "手机操作尚未接入，当前会提示并跳过",
+    estimatedTime: "约 8 分钟",
+  },
+  {
+    id: "idolchamp.match-cards",
+    name: "小游戏：寻找相同卡片",
+    description: "手机操作尚未接入，当前会提示并跳过",
+    estimatedTime: "约 10 分钟",
+  },
+  {
+    id: "idolchamp.sit-down",
+    name: "小游戏：大家快坐好",
+    description: "手机操作尚未接入，当前会提示并跳过",
+    estimatedTime: "约 10 分钟",
+  },
+];
+
+/** 把接口技能并进固定顺序；接口里没有的步骤仍显示在时间线上 */
+function buildFlow(skills: UseTaskRunResult["skills"]): UseTaskRunResult["skills"] {
+  const byId = new Map(skills.map((skill) => [skill.id, skill]));
+  return FLOW_STEPS.map((step) => {
+    const remote = byId.get(step.id);
+    if (!remote) {
+      return {
+        id: step.id,
+        name: step.name,
+        description: step.description,
+        estimatedTime: step.estimatedTime,
+        appName: "IdolChamp",
+        packageName: "com.nwz.ichampclient",
+      };
+    }
+    return {
+      ...remote,
+      name: step.name,
+      description: step.description,
+      estimatedTime: step.estimatedTime,
+    };
+  });
+}
+
+/** 纵向流程：进度条 + 从上往下的编号节点 */
+function FlowTrack({
+  skills,
+  selectedId,
+  busy,
+  running,
+  onSelect,
+}: {
+  skills: UseTaskRunResult["skills"];
+  selectedId: string | null;
+  busy: boolean;
+  running: boolean;
+  onSelect: (skillId: string) => void;
+}): React.JSX.Element {
+  const steps = buildFlow(skills);
+  const activeIndex = Math.max(
+    0,
+    steps.findIndex((step) => step.id === selectedId),
+  );
+  const percent = Math.round(((activeIndex + 1) / steps.length) * 100);
+
+  return (
+    <div className="flow">
+      <div
+        className="flow-progress"
+        role="progressbar"
+        aria-valuemin={1}
+        aria-valuemax={steps.length}
+        aria-valuenow={activeIndex + 1}
+        aria-label={`当前第 ${activeIndex + 1} 步，共 ${steps.length} 步`}
+      >
+        <div className="flow-progress-fill" style={{ width: `${percent}%` }} />
+      </div>
+      <ol className="flow-list">
+        {steps.map((step, index) => {
+          const active = index === activeIndex;
+          const passed = index < activeIndex;
+          const stateClass = active ? "flow-node--active" : passed ? "flow-node--done" : "";
+          return (
+            <li key={step.id} className="flow-item">
+              <button
+                type="button"
+                className={`flow-node ${stateClass} ${running && active ? "flow-node--live" : ""}`}
+                onClick={() => onSelect(step.id)}
+                disabled={busy}
+                aria-pressed={active}
+              >
+                <span className="flow-rail" aria-hidden="true">
+                  <span className="flow-index">{index + 1}</span>
+                  {index < steps.length - 1 && <span className="flow-line" />}
+                </span>
+                <span className="flow-body">
+                  <span className="flow-head">
+                    <span className="flow-name">{step.name}</span>
+                    <span className="badge badge--neutral">{step.estimatedTime}</span>
+                  </span>
+                  <span className="flow-desc">{step.description}</span>
+                </span>
+              </button>
+            </li>
+          );
+        })}
+      </ol>
+    </div>
+  );
 }
 
 /** 运行中/停止中的统称，用于禁用输入控件 */
@@ -40,7 +181,8 @@ export function TaskPanel({
   targetPackage,
 }: TaskPanelProps): React.JSX.Element {
   const busy = isBusy(task.state);
-  const selected = task.skills.find((s) => s.id === task.selectedSkillId) ?? null;
+  const flowSteps = buildFlow(task.skills);
+  const selected = flowSteps.find((item) => item.id === task.selectedSkillId) ?? null;
 
   // 前台不是目标 App 时提醒用户，避免点了开始才发现程序在别的页面瞎点
   const inTargetApp = foregroundPackage === targetPackage;
@@ -89,38 +231,20 @@ export function TaskPanel({
         {/* 技能列表：当前只有一个，但仍按列表渲染，后续追加无需改结构 */}
         {!task.skillsLoaded && <p className="text-sm text-muted mb-0">正在加载技能…</p>}
 
-        {task.skillsLoaded && task.skills.length === 0 && (
-          <p className="text-sm text-muted mb-0">暂无可运行的技能。</p>
+        {task.skillsLoaded && (
+          <FlowTrack
+            skills={task.skills}
+            selectedId={task.selectedSkillId}
+            busy={busy}
+            running={busy}
+            onSelect={task.selectSkill}
+          />
         )}
-
-        {task.skills.map((skill) => {
-          const active = skill.id === task.selectedSkillId;
-          return (
-            <button
-              key={skill.id}
-              type="button"
-              className="skill-item"
-              onClick={() => task.selectSkill(skill.id)}
-              disabled={busy}
-              aria-pressed={active}
-              style={{
-                // 选中态用主色边框 + 浅底，未选中用默认边框
-                borderColor: active ? "var(--color-primary)" : "var(--border-default)",
-                background: active ? "var(--color-info-bg)" : "var(--bg-surface)",
-                cursor: busy ? "not-allowed" : "pointer",
-              }}
-            >
-              <div className="skill-item-head">
-                <span className="skill-item-name">{skill.name}</span>
-                <span className="badge badge--neutral">{skill.estimatedTime}</span>
-              </div>
-              <p className="skill-item-desc">{skill.description}</p>
-              <p className="skill-item-meta">
-                {skill.appName} · {skill.packageName}
-              </p>
-            </button>
-          );
-        })}
+        {selected && !busy && (
+          <p className="text-xs text-faint" style={{ margin: "var(--space-2) 0 0" }}>
+            如需自定义做任务，就点对应的节点，就会从这一步开始，后面的步骤会接着做。
+          </p>
+        )}
 
         {/* 次数选择 */}
         {selected && (
@@ -176,7 +300,7 @@ export function TaskPanel({
               disabled={!deviceReady || !selected || !serial}
               title={deviceReady ? "Ctrl+Enter 也可开始" : "请先连接手机"}
             >
-              开始运行
+              从这一步开始
             </button>
           ) : (
             <button
@@ -197,47 +321,29 @@ export function TaskPanel({
           )}
         </div>
 
-        {/* 运行进度：这是运行中用户最需要看到的信息 */}
-        {task.progress && (
-          <div
-            className="hint hint--info"
-            style={{ marginTop: "var(--space-4)" }}
-            role="status"
-            aria-live="polite"
-          >
+        {/* 任务时间线：始终显示，未开始时是流程预览，运行中实时高亮当前节点 */}
+        <TaskTimeline
+          state={task.state}
+          progress={task.progress}
+          plannedTotal={task.maxSpins}
+          failed={Boolean(task.lastResult?.errorMessage)}
+          skillId={task.selectedSkillId}
+          remarks={task.remarks}
+        />
+
+        {/* 错误提示 */}
+        {task.lastResult?.notice && !busy && (
+          <div className="hint hint--info" style={{ marginTop: "var(--space-4)" }}>
             <span className="hint-icon" aria-hidden="true">
-              {task.state === "stopping" ? "…" : "▶"}
+              ✓
             </span>
             <div className="hint-content">
-              <p className="hint-title">
-                {stageLabel(task.progress.stage)}
-                {task.progress.total > 0 && (
-                  <span className="text-muted" style={{ fontWeight: 400 }}>
-                    {" "}
-                    · 第 {task.progress.current} / 共 {task.progress.total} 次
-                  </span>
-                )}
-              </p>
-              <p className="hint-detail">{task.progress.message}</p>
-              {/* 进度条：用 width 百分比表示，比纯文字更直观 */}
-              {task.progress.total > 0 && (
-                <div className="progress-track" aria-hidden="true">
-                  <div
-                    className="progress-bar"
-                    style={{
-                      width: `${Math.min(
-                        100,
-                        Math.round((task.progress.current / task.progress.total) * 100),
-                      )}%`,
-                    }}
-                  />
-                </div>
-              )}
+              <p className="hint-title">提前完成</p>
+              <p className="hint-detail selectable">{task.lastResult.notice}</p>
             </div>
           </div>
         )}
 
-        {/* 错误提示 */}
         {task.error && (
           <div className="hint hint--error" style={{ marginTop: "var(--space-4)" }} role="alert">
             <span className="hint-icon" aria-hidden="true">
@@ -269,7 +375,7 @@ export function TaskPanel({
               </p>
               <p className="hint-detail">
                 {task.lastResult.completed === 0
-                  ? "这次没有完成任何一次抽奖，可查看下方日志了解原因。"
+                  ? "这次没有完成任何一次抽奖，可前往配置专区查看日志了解原因。"
                   : "详细过程可在日志目录中查看。"}
               </p>
             </div>

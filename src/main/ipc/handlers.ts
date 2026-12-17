@@ -19,6 +19,9 @@ import { getVendorGuide } from "../device/vendor-guides";
 import type { TaskRunner } from "../automation/task-runner";
 import { AVAILABLE_SKILLS } from "../automation/task-runner";
 import type { SkillDescriptor } from "../../shared/run";
+import type { UpdateService } from "../update/update-service";
+import { testAiConnection } from "../ai/connection-test";
+import type { AiConfigStore } from "../ai/config-store";
 
 /** 注册 IPC 所需的依赖 */
 export interface IpcContext {
@@ -32,6 +35,10 @@ export interface IpcContext {
   version: string;
   /** 是否为开发态 */
   isDev: boolean;
+  /** 更新服务；未配置更新源时为 null */
+  updater: UpdateService | null;
+  /** 大模型配置存储（密钥加密落盘） */
+  aiConfig: AiConfigStore;
   /** 系统设备管理器打开函数，便于测试替换 */
   openDeviceManager?: () => Promise<void>;
 }
@@ -250,6 +257,162 @@ export function registerIpcHandlers(context: IpcContext): void {
   // 请求停止
   safeHandle(IPC.RUN_STOP, () => {
     runner.requestStop();
+    return { ok: true };
+  });
+
+  /* --------------------------------- 更新 --------------------------------- */
+
+  /**
+   * 查询当前更新状态。
+   *
+   * 未配置更新源时必须返回 disabled 而不是抛错：
+   * 界面靠这个字段决定是否显示更新相关 UI，抛错会让整个界面报「加载失败」。
+   */
+  safeHandle(IPC.UPDATE_STATUS, () => {
+    const updater = context.updater;
+    if (!updater) {
+      return { phase: "disabled" as const, currentVersion: version };
+    }
+    return updater.getState();
+  });
+
+  safeHandle(IPC.UPDATE_CHECK, async () => {
+    const updater = context.updater;
+    if (!updater) {
+      return { hasUpdate: false };
+    }
+    const hasUpdate = await updater.check();
+    return { hasUpdate };
+  });
+
+  /**
+   * 开始下载并安装。
+   *
+   * 这里不 await 到完成：下载 120MB 可能要几分钟，
+   * 若阻塞 IPC 返回，界面就完全拿不到进度更新（进度是靠事件推送的，
+   * 但 invoke 长时间不返回会让前端误以为卡死）。
+   * 因此立即返回，真正的进度通过 UPDATE_STATE 事件持续推送。
+   */
+  safeHandle(IPC.UPDATE_DOWNLOAD, () => {
+    const updater = context.updater;
+    if (!updater) {
+      throw new Error("当前未配置更新源");
+    }
+    // 故意不 await：进度走事件通道
+    void updater.downloadAndInstall();
+    return { ok: true };
+  });
+
+  safeHandle(IPC.UPDATE_QUIT, () => {
+    context.updater?.cancel();
+    logger.info("ipc", "用户在强制更新弹窗中选择退出程序");
+    // 稍等一拍让日志落盘，再真正退出
+    setTimeout(() => {
+      process.exit(EXIT_CODE.NORMAL);
+    }, 150);
+  });
+
+  /* ------------------------------- 大模型 -------------------------------- */
+
+  /**
+   * 测试大模型接口连通性。
+   *
+   * 参数在这里统一校验，而不是只依赖界面的输入限制：
+   * 渲染层可能被注入脚本，参数必须当作不可信输入处理。
+   *
+   * 注意日志里只记地址与模型名，**绝不记录密钥**。
+   */
+  safeHandle(IPC.AI_TEST, async (_event, params: unknown) => {
+    const p = (params ?? {}) as {
+      baseUrl?: unknown;
+      model?: unknown;
+      apiKey?: unknown;
+    };
+
+    const baseUrl = typeof p.baseUrl === "string" ? p.baseUrl : "";
+    const model = typeof p.model === "string" ? p.model : "";
+    const apiKeyInput = typeof p.apiKey === "string" ? p.apiKey.trim() : "";
+
+    // 保存后界面会清空密钥框。留空时用已经加密保存的密钥，不再要求用户再贴一次
+    let apiKey = apiKeyInput;
+    if (apiKey === "") {
+      const existing = context.aiConfig.load();
+      if (existing) {
+        apiKey = existing.apiKey;
+      }
+    }
+
+    logger.info("ai", "测试大模型连通性", {
+      baseUrl: baseUrl.slice(0, 120),
+      model: model.slice(0, 80),
+      // 只记录是否有密钥、是否沿用已保存的，不记录内容
+      hasKey: apiKey !== "",
+      reusedKey: apiKeyInput === "" && apiKey !== "",
+    });
+
+    const result = await testAiConnection({ baseUrl, model, apiKey });
+
+    logger.info("ai", "连通性测试结果", { ok: result.ok });
+    return result;
+  });
+
+  /**
+   * 读取已保存的配置。
+   *
+   * 返回的是**脱敏结果**：只含服务商、地址、模型与「是否已配置」，
+   * 绝不回传明文密钥。界面用占位符表示已有密钥，
+   * 这样渲染层即使被注入脚本也偷不到密钥。
+   */
+  safeHandle(IPC.AI_GET_CONFIG, () => {
+    const store = context.aiConfig;
+    return store.describe();
+  });
+
+  /**
+   * 保存配置。
+   *
+   * 密钥在这里进入主进程后立即加密落盘，全程不写日志。
+   * 若用户只想修改模型名而把密钥栏留空，则沿用已保存的密钥 ——
+   * 否则每次改个模型都要重新粘贴一遍密钥，体验很差。
+   */
+  safeHandle(IPC.AI_SAVE_CONFIG, (_event, params: unknown) => {
+    const store = context.aiConfig;
+    const p = (params ?? {}) as {
+      provider?: unknown;
+      baseUrl?: unknown;
+      model?: unknown;
+      apiKey?: unknown;
+    };
+
+    const provider = typeof p.provider === "string" ? p.provider : "";
+    const baseUrl = typeof p.baseUrl === "string" ? p.baseUrl : "";
+    const model = typeof p.model === "string" ? p.model : "";
+    const apiKeyInput = typeof p.apiKey === "string" ? p.apiKey : "";
+
+    // 留空时沿用已保存的密钥
+    let apiKey = apiKeyInput.trim();
+    if (apiKey === "") {
+      const existing = store.load();
+      if (existing) {
+        apiKey = existing.apiKey;
+      }
+    }
+
+    const result = store.save({ provider, baseUrl, model, apiKey });
+    logger.info("ipc", "保存大模型配置", {
+      ok: result.ok,
+      provider,
+      model,
+      // 只记是否复用旧密钥，不记内容
+      reusedKey: apiKeyInput.trim() === "" && apiKey !== "",
+    });
+    return result;
+  });
+
+  /** 清除配置 */
+  safeHandle(IPC.AI_CLEAR_CONFIG, () => {
+    context.aiConfig.clear();
+    logger.info("ipc", "已清除大模型配置");
     return { ok: true };
   });
 }

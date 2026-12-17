@@ -1,41 +1,54 @@
 /**
- * 根组件。
+ * 根组件：页面路由与全局状态。
  *
- * 页面结构（M1 阶段目标：让用户自己把手机连上）：
- * ┌──────────────────────────────────────────────┐
- * │ 顶部栏：品牌 / 连接状态 / 重新检测            │
- * ├───────────────────────────┬──────────────────┤
- * │ 主区                      │ 侧栏             │
- * │  连接诊断提示（最重要）    │  运行环境        │
- * │  设备状态卡片              │  今日统计        │
- * │  按机型的设置引导          │                  │
- * │  设备调试（截图/节点）     │                  │
- * └───────────────────────────┴──────────────────┘
+ * 页面结构：
+ * ┌ 顶部栏（品牌 + 文档 / 配置专区）
+ * ├ 主内容（按 page 状态切换）
+ * │   home       首页：大标题 + 圆形 App 图标
+ * │   idolchamp  IdolChamp 专区：设备状态 + 任务运行
+ * │   docs       使用文档
+ * │   test-zone  配置专区（开发态完整 / 上线态极简）
+ * └ 页脚（© 年份 Developed for weixiu）
  *
- * 信息层级的设计原则：把「用户下一步要做什么」放最上面，
- * 把「排障用的技术信息」放最下面，避免小白用户被吓到。
+ * 为什么自己管路由而不用 react-router：
+ * 本程序只有 4 个平级页面，没有 URL 需求、没有深层嵌套、没有前进后退。
+ * 一个 useState 就够，装路由库反而多一层抽象和打包体积。
  */
 
 import { useCallback, useEffect, useState } from "react";
 import type { AppRuntimeInfo } from "../shared/types";
-import { AppHeader } from "./components/AppHeader";
-import { DebugPanel } from "./components/DebugPanel";
-import { DeviceCard } from "./components/DeviceCard";
-import { EnvPanel } from "./components/EnvPanel";
-import { HintList } from "./components/HintList";
-import { TaskPanel } from "./components/TaskPanel";
-import { VendorGuidePanel } from "./components/VendorGuidePanel";
+import bgUrl from "./assets/bg.jpg";
+import bgBlurUrl from "./assets/bg-blur.jpg";
+import type { AppEntry, PageKey } from "./app-entries";
+import { TopBar } from "./components/TopBar";
+import { Modal } from "./components/Modal";
+import { UpdateDialog } from "./components/UpdateDialog";
 import { useDiagnostics } from "./hooks/useDiagnostics";
 import { useTaskRun } from "./hooks/useTaskRun";
+import { useUpdate } from "./hooks/useUpdate";
+import { DocsPage } from "./pages/DocsPage";
+import { HomePage } from "./pages/HomePage";
+import { IdolChampPage } from "./pages/IdolChampPage";
+import { TestZonePage } from "./pages/TestZonePage";
+
+/** 页脚水印。年份动态取当前年，避免跨年后还要改代码 */
+function Footer(): React.JSX.Element {
+  const year = new Date().getFullYear();
+  return <footer className="page-footer">© {year} Developed for weixiu</footer>;
+}
 
 /** 根组件 */
 export function App(): React.JSX.Element {
-  const { report, busy, busyAction, error, refresh, restartAdb, killConflicting, clearError } =
-    useDiagnostics();
+  const diagnostics = useDiagnostics();
   const task = useTaskRun();
+  const update = useUpdate();
   const [appInfo, setAppInfo] = useState<AppRuntimeInfo | null>(null);
+  const [page, setPage] = useState<PageKey>("home");
 
-  // 应用环境信息只需读一次，后续不会变化
+  /** 未完成 App 的提示弹窗 */
+  const [pendingApp, setPendingApp] = useState<AppEntry | null>(null);
+
+  // 环境信息只读一次
   useEffect(() => {
     let cancelled = false;
     void window.wanya
@@ -46,7 +59,7 @@ export function App(): React.JSX.Element {
         }
       })
       .catch((err: unknown) => {
-        // 环境信息读取失败不影响主流程，仅记录
+        // 环境信息读取失败不影响主流程
         // eslint-disable-next-line no-console
         console.error("[renderer] 读取环境信息失败", err);
       });
@@ -55,224 +68,102 @@ export function App(): React.JSX.Element {
     };
   }, []);
 
-  /** 打开日志目录，失败时给出提示而不是静默 */
-  const handleOpenLogs = useCallback(async (): Promise<void> => {
-    try {
-      await window.wanya.shell.openLogDir();
-    } catch (err) {
-      // eslint-disable-next-line no-console
-      console.error("[renderer] 打开日志目录失败", err);
-    }
-  }, []);
-
-  /** 打开用户数据目录 */
-  const handleOpenUserData = useCallback(async (): Promise<void> => {
-    try {
-      await window.wanya.shell.openUserData();
-    } catch (err) {
-      // eslint-disable-next-line no-console
-      console.error("[renderer] 打开数据目录失败", err);
-    }
-  }, []);
-
-  // 取第一台可用设备用于展示；M1 阶段先支持单设备
-  const primaryDevice = report?.devices.find((item) => item.state === "device") ?? report?.devices[0];
-  const detectedVendor = primaryDevice?.spec?.vendor ?? null;
-
-  // 任务面板需要的信息：可运行设备序列号、是否就绪、当前前台
-  const readyDevice = report?.devices.find((item) => item.state === "device") ?? null;
-  const readySerial = readyDevice?.serial ?? null;
-  const deviceReady = readyDevice !== null;
-  const foregroundPackage = readyDevice?.foregroundPackage ?? null;
-  // 选中技能对应的目标包名，用于判断手机是否停在正确的 App
-  const selectedSkill = task.skills.find((s) => s.id === task.selectedSkillId) ?? null;
-  const targetPackage = selectedSkill?.packageName ?? "";
-
-  // 是否检测到需要处理的冲突进程，决定是否显示处理按钮
-  const hasConflict = (report?.conflictingAdbPids.length ?? 0) > 0;
-
   /**
-   * 从通用提示列表中剔除冲突类提示。
-   *
-   * 原因：冲突提示需要一个「一键关闭」按钮才有可操作性，
-   * 因此它由下方独立区块承载。若同时留在列表里，同一问题会出现两次，
-   * 反而让用户困惑。数据里仍保留该提示，便于日志与诊断包完整记录。
+   * 点击首页的 App 图标。
+   * 已开发的直接进入专区；未开发的弹提示，而不是禁用按钮——
+   * 禁用会让人以为是坏了，弹窗能明确传达「以后会有」。
    */
-  const visibleHints = (report?.hints ?? []).filter((hint) => hint.code !== "ADB_CONFLICT");
+  const handleOpenApp = useCallback((entry: AppEntry) => {
+    if (!entry.ready || !entry.page) {
+      setPendingApp(entry);
+      return;
+    }
+    setPage(entry.page);
+  }, []);
+
+  /** 页面切换时滚回顶部，符合「进入新页面」的预期 */
+  const navigate = useCallback((next: PageKey) => {
+    setPage(next);
+    // 主滚动容器在 .main-scroll，切换后回到顶部
+    requestAnimationFrame(() => {
+      document.querySelector(".main-scroll")?.scrollTo({ top: 0 });
+    });
+  }, []);
 
   return (
     <div className="app-shell">
-      <AppHeader
-        report={report}
-        busy={busy}
-        onRefresh={() => {
-          clearError();
-          void refresh();
+      {/*
+       * 背景照片层。
+       *
+       * 为什么用内联 backgroundImage 而不是 CSS 变量：
+       * 变量写法在某些渲染路径下取不到值（实测构建后画面不显示），
+       * 内联属性是最直接可靠的方式，且打包时 Vite 会自动处理资源路径。
+       */}
+      <div
+        className="app-shell-photo"
+        style={{
+          backgroundImage: `url(${bgUrl})`,
+          ["--bg-blur-image" as string]: `url(${bgBlurUrl})`,
         }}
-        onOpenLogs={handleOpenLogs}
+        aria-hidden="true"
       />
 
-      <div className="app-body">
-        {/* --------------------------------- 主区 --------------------------------- */}
-        <main className="app-main">
-          {/* 操作错误提示：放在最顶部，用户点完按钮立刻能看到 */}
-          {error && (
-            <div className="hint hint--error" role="alert">
-              <span className="hint-icon" aria-hidden="true">
-                ×
-              </span>
-              <div className="hint-content">
-                <p className="hint-title">操作没有成功</p>
-                <p className="hint-detail selectable">{error}</p>
-              </div>
-            </div>
-          )}
+      <TopBar currentPage={page} onNavigate={navigate} />
 
-          {/* 诊断引导：用户下一步该做什么 */}
-          {visibleHints.length > 0 && <HintList hints={visibleHints} />}
+      <main className="main-scroll">
+        {page === "home" && <HomePage onOpenApp={handleOpenApp} />}
 
-          {/* 冲突处理：只有真的检测到冲突才出现，避免无谓的按钮干扰 */}
-          {hasConflict && (
-            <div className="hint hint--warning">
-              <span className="hint-icon" aria-hidden="true">
-                !
-              </span>
-              <div className="hint-content">
-                <p className="hint-title">
-                  检测到 {report?.conflictingAdbPids.length} 个其它 adb 程序占用连接
-                </p>
-                <p className="hint-detail">
-                  其它手机助手或自动化工具正在使用 adb，会独占手机连接，导致本程序看不到设备。
-                </p>
-                <ol className="hint-steps">
-                  <li>点击下方按钮自动关闭这些冲突程序</li>
-                  <li>或手动退出其它手机助手类软件</li>
-                  <li>处理完成后点击「重新检测」</li>
-                </ol>
-                <div className="row" style={{ marginTop: "var(--space-3)" }}>
-                  <button
-                    type="button"
-                    className="btn btn--primary btn--sm"
-                    onClick={() => void killConflicting()}
-                    disabled={busy}
-                  >
-                    {busy && busyAction === "处理中" ? "处理中…" : "关闭冲突程序"}
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* 设备状态 */}
-          {primaryDevice ? (
-            <DeviceCard
-              device={primaryDevice}
-              busy={busy}
-              onRestartAdb={() => void restartAdb()}
-            />
-          ) : (
-            <div className="card">
-              <div className="card-header">
-                <h3 className="card-title">手机连接状态</h3>
-                <span className="badge badge--neutral">未连接</span>
-              </div>
-              <div className="empty-state" style={{ padding: "var(--space-8) var(--space-6)" }}>
-                <div className="empty-icon" aria-hidden="true">
-                  📱
-                </div>
-                <p className="empty-title">还没有连接手机</p>
-                <p className="empty-desc">
-                  用数据线把手机连到电脑，并在手机弹出的授权窗口里点「允许」。
-                  第一次用的话，请照着下面的设置步骤做一遍。
-                </p>
-              </div>
-            </div>
-          )}
-
-          {/* 任务运行区：用户的核心操作入口，放在设备状态之后 */}
-          <TaskPanel
+        {page === "idolchamp" && (
+          <IdolChampPage
+            report={diagnostics.report}
             task={task}
-            serial={readySerial}
-            deviceReady={deviceReady}
-            foregroundPackage={foregroundPackage}
-            targetPackage={targetPackage}
+            onBack={() => navigate("home")}
+            onOpenTestZone={() => navigate("test-zone")}
           />
+        )}
 
-          {/* 按机型的设置引导 */}
-          <VendorGuidePanel detectedVendor={detectedVendor} />
+        {page === "docs" && (
+          <DocsPage report={diagnostics.report} onBack={() => navigate("home")} />
+        )}
 
-          {/* 调试工具：放最后，普通用户不需要关心 */}
-          {primaryDevice && <DebugPanel />}
-        </main>
+        {page === "test-zone" && (
+          <TestZonePage
+            diagnostics={diagnostics}
+            appInfo={appInfo}
+            update={update}
+            onBack={() => navigate("home")}
+          />
+        )}
+      </main>
 
-        {/* --------------------------------- 侧栏 --------------------------------- */}
-        <aside className="app-side">
-          <EnvPanel info={appInfo} onOpenUserData={handleOpenUserData} />
+      <Footer />
 
-          {/* adb 健康状况：内部细节，但对排障很有用 */}
-          {report && (
-            <div className="card">
-              <div className="card-header">
-                <h3 className="card-title">连接服务</h3>
-                <span
-                  className={`badge ${
-                    report.server.running ? "badge--success" : "badge--danger"
-                  }`}
-                >
-                  {report.server.running ? "正常" : "异常"}
-                </span>
-              </div>
-              <div className="card-body card-body--tight">
-                <div className="meta-list">
-                  <div className="meta-row">
-                    <span className="meta-key">组件状态</span>
-                    <span className="meta-value">
-                      {report.server.available ? "已就绪" : "缺失"}
-                    </span>
-                  </div>
-                  <div className="meta-row">
-                    <span className="meta-key">服务端口</span>
-                    <span className="meta-value selectable">{report.server.port}</span>
-                  </div>
-                  {report.server.version && (
-                    <div className="meta-row">
-                      <span className="meta-key">adb 版本</span>
-                      <span className="meta-value selectable">{report.server.version}</span>
-                    </div>
-                  )}
-                  <div className="meta-row">
-                    <span className="meta-key">识别设备数</span>
-                    <span className="meta-value">{report.devices.length}</span>
-                  </div>
-                </div>
+      {/* 未开发 App 的提示 */}
+      <Modal
+        open={pendingApp !== null}
+        icon="✨"
+        title="开发中，敬请期待"
+        description={
+          pendingApp
+            ? `${pendingApp.name} 专区正在开发中。目前可以使用 IdolChamp 专区。`
+            : undefined
+        }
+        onClose={() => setPendingApp(null)}
+      />
 
-                {/* 服务异常时提供修复入口 */}
-                {!report.server.running && (
-                  <button
-                    type="button"
-                    className="btn btn--secondary btn--sm btn--block"
-                    style={{ marginTop: "var(--space-3)" }}
-                    onClick={() => void restartAdb()}
-                    disabled={busy}
-                  >
-                    {busy && busyAction === "重启服务中" ? "重启中…" : "重启连接服务"}
-                  </button>
-                )}
-
-                {/* adb 缺失属于严重问题，引导用户重新下载 */}
-                {!report.server.available && (
-                  <p
-                    className="text-xs"
-                    style={{ color: "var(--color-danger)", marginTop: "var(--space-2)" }}
-                  >
-                    程序文件不完整，请重新下载完整安装包。
-                  </p>
-                )}
-              </div>
-            </div>
-          )}
-        </aside>
-      </div>
+      {/*
+       * 强制更新弹窗。
+       *
+       * 挂在最外层而不是某个页面内部：更新必须无视当前页面，
+       * 无论用户停在首页、专区还是文档页，只要有新版就必须拦住。
+       */}
+      <UpdateDialog
+        state={update.state}
+        open={update.blocking}
+        onDownload={() => void update.startDownload()}
+        onQuit={() => void update.quit()}
+        onOpenFallback={() => void update.openFallback()}
+      />
     </div>
   );
 }

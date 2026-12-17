@@ -45,6 +45,24 @@ export const IPC = {
   RUN_STOP: "run:stop",
   /** 查询运行状态 */
   RUN_STATUS: "run:status",
+
+  /** 查询当前更新状态 */
+  UPDATE_STATUS: "update:status",
+  /** 主动重新检查版本 */
+  UPDATE_CHECK: "update:check",
+  /** 开始下载并安装更新 */
+  UPDATE_DOWNLOAD: "update:download",
+  /** 退出程序（强制更新弹窗的「退出」按钮） */
+  UPDATE_QUIT: "update:quit",
+
+  /** 测试大模型接口连通性 */
+  AI_TEST: "ai:test",
+  /** 读取已保存的大模型配置（密钥脱敏，不回传明文） */
+  AI_GET_CONFIG: "ai:get-config",
+  /** 保存大模型配置（密钥在主进程加密后落盘） */
+  AI_SAVE_CONFIG: "ai:save-config",
+  /** 清除已保存的大模型配置 */
+  AI_CLEAR_CONFIG: "ai:clear-config",
 } as const;
 
 /** 主进程主动推送给渲染层的事件通道 */
@@ -57,4 +75,6 @@ export const IPC_EVENT = {
   LOG_APPENDED: "event:log-appended",
   /** 任务运行进度 */
   RUN_PROGRESS: "event:run-progress",
+  /** 更新状态变化 */
+  UPDATE_STATE: "event:update-state",
 } as const;

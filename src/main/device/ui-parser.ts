@@ -14,6 +14,7 @@
 
 import { XMLParser } from "fast-xml-parser";
 import type { UiNode } from "../../shared/api";
+import { foldHan } from "../text/han";
 
 /** uiautomator XML 中一个节点的原始属性 */
 interface RawNode {
@@ -266,9 +267,12 @@ export function findNode(nodes: UiNode[], locator: Locator): UiNode | null {
   }
 }
 
-/** 文本归一化：去首尾空白、转小写、全角空格转半角 */
+/**
+ * 文本归一化：去首尾空白、转小写、全角空格转半角，并把繁体折成简体。
+ * 查找「确认」时，界面上的「確認」也能命中。
+ */
 function normalizeText(value: string): string {
-  return value.trim().toLowerCase().replace(/\u3000/g, " ");
+  return foldHan(value).trim().toLowerCase().replace(/\u3000/g, " ");
 }
 
 /**

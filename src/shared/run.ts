@@ -50,4 +50,6 @@ export type RunProgressEvent =
       heartsGained: number;
       aborted: boolean;
       errorMessage?: string;
+      /** 广告看完等原因提前结束，不算失败 */
+      notice?: string;
     };

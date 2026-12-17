@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>心動實驗室 · Heartbeat Lab — 设计基准</title>
+<style>
+  /*
+   * 设计基准参考页（Design Reference）
+   *
+   * 用途：把「完雅Auto」的视觉基调固定成一份可直接打开对照的样本。
+   * 调界面时先看这一页，颜色、圆角、间距、字重都从这里取，
+   * 避免各页面各写一套导致风格漂移。
+   *
+   * 打开方式：直接在浏览器双击本文件即可，无需构建、无需服务器。
+   */
+
+  /* ---------------- 设计令牌 ---------------- */
+  :root {
+    /* 主色：奶油 */
+    --cream-base: #f7f3ec;
+    --cream-light: #fbf8f3;
+    --cream-mid: #f0e9de;
+
+    /* 强调：焦糖 */
+    --caramel: #b5824a;
+    --caramel-deep: #9a6b38;
+    --caramel-soft: rgba(181, 130, 74, 0.1);
+
+    /* 次级：暖橙 */
+    --warm-orange: #c98a5a;
+    --warm-orange-soft: rgba(201, 138, 90, 0.12);
+
+    /* 点缀：玫瑰 */
+    --rose: #c07a72;
+    --rose-soft: rgba(192, 122, 114, 0.12);
+
+    /* 文字：暖黑褐 / 暖灰 */
+    --text-primary: #2e2822;
+    --text-secondary: #6b6056;
+    --text-tertiary: #96897b;
+
+    /* 描边 */
+    --border-hairline: rgba(111, 90, 69, 0.12);
+    --border-soft: rgba(111, 90, 69, 0.18);
+
+    /* 圆角 */
+    --radius-md: 12px;
+    --radius-lg: 16px;
+    --radius-pill: 999px;
+
+    /* 间距：8 的倍数 */
+    --space-1: 4px;
+    --space-2: 8px;
+    --space-3: 12px;
+    --space-4: 16px;
+    --space-5: 24px;
+    --space-6: 32px;
+
+    /* 字体 */
+    --font-sans: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC",
+      -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --font-serif: "Songti SC", "Source Han Serif SC", "Noto Serif SC", "SimSun", Georgia, serif;
+    --font-mono: "Cascadia Mono", Consolas, "Courier New", monospace;
+
+    /* 动效：慢而柔和，不弹跳 */
+    --ease-standard: cubic-bezier(0.25, 0.46, 0.45, 0.94);
+    --duration-hover: 200ms;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    padding: var(--space-6);
+    background-color: var(--cream-base);
+    /* 三层暖光叠加，模拟阳光透过树叶的柔和明暗 */
+    background-image:
+      radial-gradient(ellipse 46% 38% at 18% 12%, rgba(196, 165, 124, 0.2) 0%, rgba(196, 165, 124, 0) 100%),
+      radial-gradient(ellipse 52% 44% at 86% 88%, rgba(178, 142, 100, 0.14) 0%, rgba(178, 142, 100, 0) 100%),
+      linear-gradient(148deg, #f9f5ee 0%, #f4eee4 46%, #efe6d9 100%);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* ---------------- 卡片主体 ---------------- */
+  .lab-card {
+    max-width: 560px;
+    margin: 0 auto;
+    padding: var(--space-6);
+    border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-lg);
+    /* 半透明暖白，无阴影——靠描边与透明度区分层级 */
+    background: rgba(255, 252, 248, 0.72);
+    backdrop-filter: blur(8px);
+  }
+
+  /* ---------------- 标题区 ---------------- */
+  .lab-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--space-4);
+    padding-bottom: var(--space-4);
+    border-bottom: 1px solid var(--border-hairline);
+  }
+
+  .lab-titles { min-width: 0; }
+
+  .lab-title {
+    margin: 0;
+    font-family: var(--font-serif);
+    font-size: 22px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    color: var(--text-primary);
+  }
+
+  .lab-subtitle {
+    margin: var(--space-1) 0 0;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    letter-spacing: 0.04em;
+    color: var(--text-tertiary);
+  }
+
+  /* 四色标签 */
+  .lab-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    justify-content: flex-end;
+    flex-shrink: 0;
+  }
+
+  .tag {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px var(--space-2);
+    border-radius: var(--radius-pill);
+    border: 1px solid transparent;
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.04em;
+    white-space: nowrap;
+  }
+
+  .tag--cream {
+    background: rgba(232, 220, 200, 0.5);
+    border-color: rgba(181, 130, 74, 0.22);
+    color: var(--caramel-deep);
+  }
+
+  .tag--caramel {
+    background: var(--caramel-soft);
+    border-color: rgba(181, 130, 74, 0.32);
+    color: var(--caramel-deep);
+  }
+
+  .tag--orange {
+    background: var(--warm-orange-soft);
+    border-color: rgba(201, 138, 90, 0.32);
+    color: #a5643a;
+  }
+
+  .tag--rose {
+    background: var(--rose-soft);
+    border-color: rgba(192, 122, 114, 0.32);
+    color: #a45f58;
+  }
+
+  /* ---------------- 色板 ---------------- */
+  .swatches {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: var(--space-3);
+    margin-top: var(--space-4);
+  }
+
+  .swatch {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+  }
+
+  .swatch-chip {
+    height: 56px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-hairline);
+  }
+
+  .swatch-name {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  .swatch-value {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-tertiary);
+  }
+
+  /* ---------------- 规则说明 ---------------- */
+  .rules {
+    margin-top: var(--space-5);
+    padding-top: var(--space-4);
+    border-top: 1px solid var(--border-hairline);
+  }
+
+  .rules-title {
+    margin: 0 0 var(--space-3);
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    color: var(--text-tertiary);
+  }
+
+  .rules-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+
+  .rules-list li {
+    display: flex;
+    gap: var(--space-2);
+    font-size: 12px;
+    line-height: 1.7;
+    color: var(--text-secondary);
+  }
+
+  .rules-list li::before {
+    content: "—";
+    color: var(--caramel);
+    flex-shrink: 0;
+  }
+
+  /* 禁止项用玫瑰色标出 */
+  .forbid {
+    color: #a45f58;
+    font-weight: 500;
+  }
+
+  /* ---------------- 按钮样本 ---------------- */
+  .samples {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    margin-top: var(--space-4);
+  }
+
+  .btn {
+    padding: var(--space-2) var(--space-4);
+    border-radius: var(--radius-md);
+    border: 1px solid transparent;
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color var(--duration-hover) var(--ease-standard),
+      border-color var(--duration-hover) var(--ease-standard);
+  }
+
+  .btn--primary {
+    background: #6f5a45;
+    color: #fbf8f3;
+  }
+
+  .btn--primary:hover { background: #5c4a38; }
+
+  .btn--ghost {
+    background: transparent;
+    border-color: var(--border-soft);
+    color: var(--text-secondary);
+  }
+
+  .btn--ghost:hover {
+    background: rgba(255, 252, 248, 0.9);
+    border-color: rgba(111, 90, 69, 0.28);
+    color: var(--text-primary);
+  }
+
+  /* 尊重系统的减少动效偏好 */
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; animation: none !important; }
+  }
+</style>
+</head>
+<body>
+  <article class="lab-card">
+    <!-- 标题 + 四色标签 -->
+    <header class="lab-head">
+      <div class="lab-titles">
+        <h1 class="lab-title">心動實驗室</h1>
+        <p class="lab-subtitle">Heartbeat Lab · 設計基準</p>
+      </div>
+      <div class="lab-tags">
+        <span class="tag tag--cream">奶油</span>
+        <span class="tag tag--caramel">焦糖</span>
+        <span class="tag tag--orange">暖橙</span>
+        <span class="tag tag--rose">玫瑰</span>
+      </div>
+    </header>
+
+    <!-- 色板 -->
+    <div class="swatches">
+      <div class="swatch">
+        <div class="swatch-chip" style="background: var(--cream-base)"></div>
+        <span class="swatch-name">奶油底</span>
+        <span class="swatch-value">#f7f3ec</span>
+      </div>
+      <div class="swatch">
+        <div class="swatch-chip" style="background: var(--caramel)"></div>
+        <span class="swatch-name">焦糖</span>
+        <span class="swatch-value">#b5824a</span>
+      </div>
+      <div class="swatch">
+        <div class="swatch-chip" style="background: var(--warm-orange)"></div>
+        <span class="swatch-name">暖橙</span>
+        <span class="swatch-value">#c98a5a</span>
+      </div>
+      <div class="swatch">
+        <div class="swatch-chip" style="background: var(--rose)"></div>
+        <span class="swatch-name">玫瑰</span>
+        <span class="swatch-value">#c07a72</span>
+      </div>
+    </div>
+
+    <!-- 使用规则 -->
+    <section class="rules">
+      <h2 class="rules-title">使用規則</h2>
+      <ul class="rules-list">
+        <li>奶油系占画面 85% 以上，焦糖作唯一高亮色（≤10%），暖橙与玫瑰仅作点缀。</li>
+        <li>卡片用半透明暖白 + 极细暖色描边，<strong>不加阴影</strong>。</li>
+        <li>圆角统一 12–16px；按钮 12px，弹窗 16px，标签用胶囊形。</li>
+        <li>间距一律 8 的倍数；页面内边距 24–32px。</li>
+        <li class="forbid">禁止大面积紫、蓝、渐变紫；禁止纯黑 #000 与纯白 #fff。</li>
+      </ul>
+    </section>
+
+    <!-- 按钮样本 -->
+    <div class="samples">
+      <button type="button" class="btn btn--primary">主按钮 · 暖褐</button>
+      <button type="button" class="btn btn--ghost">次按钮 · 描边</button>
+    </div>
+  </article>
+</body>
+</html>

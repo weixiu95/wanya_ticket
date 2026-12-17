@@ -14,6 +14,7 @@ import type {
   VendorKey,
 } from "./types";
 import type { RunProgressEvent, RunState, SkillDescriptor } from "./run";
+import type { UpdateState } from "./update";
 
 /** 截图结果：不落盘，直接以 dataURL 交给界面预览 */
 export interface ScreenshotResult {
@@ -131,6 +132,65 @@ export interface WanyaApi {
     /** 用默认浏览器打开链接 */
     openExternal(url: string): Promise<void>;
   };
+
+  /** 更新相关 */
+  update: {
+    /** 查询当前更新状态 */
+    status(): Promise<UpdateState>;
+    /** 主动重新检查版本；返回是否发现新版本 */
+    check(): Promise<{ hasUpdate: boolean }>;
+    /** 开始下载并安装更新（成功后主进程会自动重启） */
+    download(): Promise<{ ok: boolean }>;
+    /** 退出程序（强制更新弹窗的「退出」按钮） */
+    quit(): Promise<void>;
+    /** 订阅更新状态变化，返回取消订阅函数 */
+    onState(listener: (state: UpdateState) => void): () => void;
+  };
+
+  /** 大模型相关 */
+  ai: {
+    /**
+     * 测试大模型接口连通性。
+     *
+     * 请求在主进程发出，原因见 main/ai/connection-test.ts 的注释：
+     * 渲染层受 CORS 限制，且密钥不应进入页面上下文。
+     */
+    testConnection(params: {
+      baseUrl: string;
+      model: string;
+      apiKey: string;
+    }): Promise<{ ok: boolean; message: string }>;
+
+    /**
+     * 读取已保存的配置（密钥脱敏）。
+     *
+     * 返回 configured=false 表示用户还没配置过，
+     * 此时自动化流程会退化为「只用内置规则」。
+     */
+    getConfig(): Promise<{
+      configured: boolean;
+      provider: string;
+      baseUrl: string;
+      model: string;
+    }>;
+
+    /**
+     * 保存配置。
+     *
+     * 密钥在主进程用 DPAPI 加密后落盘，不经过渲染层的持久化存储。
+     * apiKey 传空字符串表示「沿用已保存的密钥」，
+     * 这样用户只改模型名时不必重新粘贴密钥。
+     */
+    saveConfig(params: {
+      provider: string;
+      baseUrl: string;
+      model: string;
+      apiKey: string;
+    }): Promise<{ ok: boolean; reason?: string }>;
+
+    /** 清除已保存的配置 */
+    clearConfig(): Promise<{ ok: boolean }>;
+  };
 }
 
 /** 任务运行结果 */
@@ -143,4 +203,6 @@ export interface RunResult {
   aborted: boolean;
   /** 失败原因（若有） */
   errorMessage?: string;
+  /** 提前完成的说明，例如广告已经看完 */
+  notice?: string;
 }

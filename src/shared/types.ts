@@ -54,8 +54,13 @@ export interface DeviceSpec {
   manufacturer: string;
   /** 品牌，例如 "Redmi" */
   brand: string;
-  /** 机型，例如 "Redmi K60" */
+  /** 机型代号，例如 "MLY-AN00"。荣耀等品牌这里经常不是零售名 */
   model: string;
+  /**
+   * 销售名称，例如 "HONOR Magic6"。
+   * 手机没提供时为空字符串，界面不要拿机型代号冒充。
+   */
+  marketName: string;
   /** 归一到预设厂商枚举，便于匹配引导文案 */
   vendor: VendorKey;
 }
