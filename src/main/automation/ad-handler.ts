@@ -181,7 +181,7 @@ const TIMING = {
 
 /** 广告 Activity 名特征 */
 const AD_ACTIVITY_PATTERN =
-  /AppLovin|FullscreenActivity|Inneractive|Fyber|AdActivity|Interstitial|RewardedVideo/i;
+  /AppLovin|FullscreenActivity|FullScreenWebViewDisplay|unity3d\.ads|Inneractive|Fyber|AdActivity|Interstitial|RewardedVideo|AdPlayer/i;
 
 /** IdolChamp 包名。广告还在这个包里；跳去浏览器后包名会变 */
 export const HOST_PACKAGE = "com.nwz.ichampclient";

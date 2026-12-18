@@ -278,57 +278,7 @@ export interface VisionHit {
 }
 
 
-/** 捐赠流程限定的视觉目标，避免对整张截图做全量 OCR。 */
-export type DonationVisionTarget = "campaign" | "input" | "contribute" | "confirm" | "owned-stars";
-
-export interface DonationVisionHit {
-  target: DonationVisionTarget;
-  x: number;
-  y: number;
-  value?: number;
-  text: string;
-}
-
-/** 只识别明星捐赠当前阶段需要的少量关键词，并同时提示简繁写法。 */
-export async function locateDonationTarget(
-  config: AiConfig,
-  png: Buffer,
-  target: DonationVisionTarget,
-  logger: Logger,
-): Promise<DonationVisionHit | null> {
-  const hints: Record<DonationVisionTarget, string> = {
-    campaign: "第一张明星捐赠专区卡片（明星捐赠 / 明星捐贈，或卡片中的 Donation）",
-    input: "输入 Star CHAMSIM 输入框（輸入 Star CHAMSIM）",
-    contribute: "贡献按钮（贡献 / 貢獻），不是贡献者人数",
-    confirm: "仅当截图明确显示‘參與後不可回收您的CHAMSIM。您想參與集資嗎?’（或简体等价句）时，返回该弹窗的确认按钮（确认 / 確認），不能返回取消或页面上的其他按钮",
-    "owned-stars": "我的 CHAMSIM 行和旁边的黄色星星数量",
-  };
-  const prompt =
-    `这是 IdolChamp 明星捐赠截图，只找：${hints[target]}。` +
-    "界面可能是简体或繁体；明星捐赠=明星捐贈，贡献=貢獻，确认=確認。" +
-    "只输出 JSON：{\"found\":true,\"x\":0,\"y\":0,\"text\":\"短文字\",\"value\":数字}；找不到输出 {\"found\":false}。";
-  const result = await callVision(config, [
-    { type: "text", text: prompt },
-    { type: "image_url", image_url: { url: `data:image/png;base64,${png.toString("base64")}` } },
-  ], logger);
-  if (!result.ok) {
-    return null;
-  }
-  const parsed = extractJsonObject(result.content);
-  const x = Number(parsed?.x);
-  const y = Number(parsed?.y);
-  if (!parsed || parsed.found === false || !Number.isFinite(x) || !Number.isFinite(y)) {
-    return null;
-  }
-  const value = parsed.value === undefined ? undefined : Number(parsed.value);
-  return {
-    target,
-    x: Math.round(x),
-    y: Math.round(y),
-    ...(value !== undefined && Number.isFinite(value) ? { value: Math.floor(value) } : {}),
-    text: typeof parsed.text === "string" ? parsed.text.slice(0, 80) : "",
-  };
-}/**
+/**
  * 让模型只看广告的顶部和底部。
  * 找不到就返回空，调用方再重试一次，不要在这里循环。
  */

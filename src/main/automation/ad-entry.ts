@@ -1,0 +1,357 @@
+/**
+ * 广告入口等待与「广告不足」判定。
+ *
+ * 点了「觀看廣告並玩輪盤」/「看视频得星」之后，并不代表广告已经开始：
+ *
+ *   1. 受 VPN 节点或网络影响，会先出现短提示「正在尋找最佳廣告，請再等一下!」，
+ *      此时还没进入广告，必须继续等，不能切到「处理广告」阶段；
+ *   2. 如果一直找不到可播的广告，会弹出「抱歉。廣告不足。請在幾分鐘後再試一次。」，
+ *      说明根本没看上广告：点确认关掉弹窗，提示用户无广告、建议更换节点重试，
+ *      并终止整个流程（不能当成已看广告，更不能去领奖励）。
+ *
+ * 判定顺序：先看前台 Activity 是否已经是广告页（最快、最可靠），
+ * 没进入广告再看画面上的文字：有配置视觉模型时用截图识别（Toast 往往不在
+ * 控件树里），没配置时退回控件树文本匹配；两条路都没看到就继续等，直到超时
+ * 仍没进入广告，同样按无广告处理，绝不误判成已进入广告。
+ */
+
+import { nativeImage } from "electron";
+import type { UiNode } from "../../shared/api";
+import type { Logger } from "../core/logger";
+import type { TapPurpose } from "../safety/vote-guard";
+import type { AiConfig } from "../ai/config-store";
+import { callVision, extractJsonObject } from "../ai/llm-client";
+import { hanTest } from "../text/han";
+
+/** 无广告时给用户看的红字提示，也作为任务失败原因 */
+export const NO_ADS_ERROR_MESSAGE = "无广告，建议更换节点再重试";
+
+/**
+ * 广告页 Activity 特征（与 ad-handler 的 AD_ACTIVITY_PATTERN 保持一致）。
+ * 真机实测出现过的广告 Activity：
+ *   - com.fyber.inneractive.sdk.activities.InneractiveFullscreenAdActivity
+ *   - com.unity3d.ads.adplayer.FullScreenWebViewDisplay
+ * 以及 bigo / AppLovin 等带 close 控件的广告页。
+ */
+const AD_ACTIVITY_PATTERN =
+  /AppLovin|FullscreenActivity|FullScreenWebViewDisplay|unity3d\.ads|Inneractive|Fyber|AdActivity|Interstitial|RewardedVideo|AdPlayer/i;
+
+/** 「正在尋找最佳廣告，請再等一下!」——广告正在加载，还没进入广告 */
+const AD_SEARCHING_PATTERN = /正在[尋寻][找找]最佳[廣广]告|最佳[廣广]告.{0,4}請再等一下|最佳[廣广]告.{0,4}请再等一下/;
+
+/** 「抱歉。廣告不足。請在幾分鐘後再試一次。」——没有广告可看 */
+const AD_INSUFFICIENT_PATTERN = /[廣广]告不足/;
+
+/** 弹窗确认按钮的短文字 */
+const CONFIRM_PATTERN = /^(确认|確認|确定|確定|ok|confirm|知道了)$/i;
+
+/** 广告入口处画面文字识别结果 */
+export interface AdEntryHint {
+  /** searching 正在寻找广告；insufficient 广告不足弹窗 */
+  state: "searching" | "insufficient";
+  /** 广告不足弹窗上的确认按钮（控件树里找不到时为 null） */
+  confirm: UiNode | null;
+}
+
+/** 视觉模型对广告入口画面的分类结果 */
+export interface AdEntryScreen {
+  /** searching 正在找广告；insufficient 广告不足；other 其它（广告页/普通页面） */
+  state: "searching" | "insufficient" | "other";
+  /** 广告不足弹窗里确认按钮的中心坐标（0~1000 归一化），没找到为 null */
+  confirm: [number, number] | null;
+}
+
+/** 等待广告开始的依赖 */
+export interface AdStartDeps {
+  /** 是否已请求停止 */
+  isStopped: () => boolean;
+  /** 读取当前前台窗口描述（含 Activity 名） */
+  foregroundDescription: () => Promise<string>;
+  /** 读取控件树里的文本节点（不参与判断时可以不传） */
+  dumpNodes?: () => Promise<UiNode[]>;
+  /** 抓当前屏幕截图（视觉识别用） */
+  screenshot?: () => Promise<Buffer>;
+  /** 视觉模型分类当前画面（配置了模型时由任务执行器注入） */
+  aiClassify?: (png: Buffer) => Promise<AdEntryScreen | null>;
+  /** 拟人化点击（关掉广告不足弹窗） */
+  humanTap: (x: number, y: number, purpose: TapPurpose) => Promise<boolean>;
+  /** 等待，返回 false 表示被用户中止 */
+  humanPause: (ms?: number) => Promise<boolean>;
+  /** 日志器 */
+  logger: Logger;
+  /** 状态文案（仍停留在「点击观看广告」节点） */
+  onStatus?: (message: string) => void;
+  /** 最多等多久（毫秒）。默认 60 秒：广告加载慢时要给够时间直到弹出广告不足 */
+  maxWaitMs?: number;
+  /** 当前时间戳（毫秒），单测可注入假时钟；默认 Date.now */
+  now?: () => number;
+}
+
+/** 等待广告开始的结果 */
+export type AdStartResult =
+  | { state: "ad" }
+  | { state: "no-ads" }
+  | { state: "timeout" }
+  | { state: "aborted" };
+
+/** 前台窗口描述是不是广告 Activity */
+export function isAdActivityDescription(desc: string): boolean {
+  return AD_ACTIVITY_PATTERN.test(desc);
+}
+
+/** 在控件树里找弹窗确认按钮 */
+function findConfirm(nodes: UiNode[]): UiNode | null {
+  return (
+    nodes.find((node) => hanTest(CONFIRM_PATTERN, node.text.trim()) || hanTest(CONFIRM_PATTERN, node.desc.trim())) ??
+    nodes.find((node) => node.text.trim().length <= 6 && hanTest(/确认|确定/, node.text)) ??
+    null
+  );
+}
+
+/**
+ * 从控件树文本判断广告入口处是不是「正在找广告」或「广告不足」。
+ * 都不像就返回 null。
+ */
+export function readAdEntryHint(nodes: UiNode[]): AdEntryHint | null {
+  if (nodes.length === 0) {
+    return null;
+  }
+  const blob = nodes.map((node) => `${node.text} ${node.desc}`).join("\n");
+  if (hanTest(AD_INSUFFICIENT_PATTERN, blob)) {
+    return { state: "insufficient", confirm: findConfirm(nodes) };
+  }
+  if (hanTest(AD_SEARCHING_PATTERN, blob)) {
+    return { state: "searching", confirm: null };
+  }
+  return null;
+}
+
+/** 图片宽高（PNG 头），拿不到返回 null */
+function pngSize(png: Buffer): { width: number; height: number } | null {
+  if (png.length < 24) {
+    return null;
+  }
+  // PNG 固定签名 89 50 4E 47 0D 0A 1A 0A，IHDR 的宽高位于 16~23 字节
+  if (png.readUInt32BE(0) !== 0x89504e47) {
+    return null;
+  }
+  const width = png.readUInt32BE(16);
+  const height = png.readUInt32BE(20);
+  return width > 0 && height > 0 ? { width, height } : null;
+}
+
+/**
+ * 把整屏截图缩到 540 宽 JPEG 再交给视觉模型，和捐赠模块保持同样的压缩策略。
+ * 不在 Electron 环境（单测）时退回原 PNG。
+ */
+function prepareVisionImage(png: Buffer): { data: Buffer; mime: string } {
+  try {
+    const image = nativeImage.createFromBuffer(png);
+    if (!image.isEmpty()) {
+      const size = image.getSize();
+      const resized = size.width > 540 ? image.resize({ width: 540 }) : image;
+      const jpeg = resized.toJPEG(72);
+      if (jpeg.length > 0) {
+        return { data: jpeg, mime: "image/jpeg" };
+      }
+    }
+  } catch {
+    // 不在 Electron 环境时退回原图
+  }
+  return { data: png, mime: "image/png" };
+}
+
+const AD_ENTRY_SYSTEM_PROMPT = "你是手机界面识别助手，只根据给出的手机截图判断，只输出 JSON，不要输出解释。";
+
+const AD_ENTRY_PROMPT = `这是一张手机屏幕截图（广告加载阶段）。请判断画面上是否出现下面两种提示之一：
+A. 提示文字「正在尋找最佳廣告，請再等一下!」（简体或繁体、略有出入都算）：表示正在寻找广告，广告还没出现。
+B. 弹窗文字「抱歉。廣告不足。請在幾分鐘後再試一次。」：表示没有广告可看。
+如果出现 B，同时找出弹窗里「確認」按钮的中心坐标。
+只输出 JSON：{"state": "searching" | "insufficient" | "other", "confirm": [x, y] 或 null}
+坐标按 0~1000 归一化（图片左上角 (0,0)，右下角 (1000,1000)）。两者都没有时 state 填 "other"。`;
+
+/**
+ * 用视觉模型判断广告入口画面：是在找广告、广告不足弹窗，还是其它画面。
+ * 失败或解析不了返回 null，由调用方继续等待。
+ */
+export async function classifyAdEntryWithAi(
+  config: AiConfig,
+  png: Buffer,
+  logger: Logger,
+): Promise<AdEntryScreen | null> {
+  const image = prepareVisionImage(png);
+  const result = await callVision(
+    config,
+    [
+      { type: "text", text: AD_ENTRY_PROMPT },
+      {
+        type: "image_url",
+        image_url: { url: `data:${image.mime};base64,${image.data.toString("base64")}` },
+      },
+    ],
+    logger,
+    15_000,
+    AD_ENTRY_SYSTEM_PROMPT,
+    400,
+  );
+  if (!result.ok) {
+    return null;
+  }
+  const obj = extractJsonObject(result.content);
+  if (!obj) {
+    return null;
+  }
+  const rawState = typeof obj.state === "string" ? obj.state.trim().toLowerCase() : "";
+  const state: AdEntryScreen["state"] =
+    rawState === "searching" ? "searching" : rawState === "insufficient" ? "insufficient" : "other";
+  let confirm: [number, number] | null = null;
+  const rawConfirm = obj.confirm;
+  if (Array.isArray(rawConfirm) && rawConfirm.length === 2) {
+    const x = Number(rawConfirm[0]);
+    const y = Number(rawConfirm[1]);
+    if (Number.isFinite(x) && Number.isFinite(y) && x >= 0 && x <= 1000 && y >= 0 && y <= 1000) {
+      confirm = [x, y];
+    }
+  }
+  logger.debug("ad", "广告入口画面识别", { state, hasConfirm: Boolean(confirm) });
+  return { state, confirm };
+}
+
+/**
+ * 等待广告真正开始。
+ *
+ * - 前台 Activity 变成广告页 → ad；
+ * - 出现「正在尋找最佳廣告」→ 继续等，同时提示「正在寻找广告…」；
+ * - 出现「廣告不足」→ 点确认关掉弹窗 → no-ads；
+ * - 等待超时仍未进入广告 → timeout（调用方按无广告处理，绝不进入广告阶段）；
+ * - 用户中止 → aborted。
+ */
+export async function waitForAdStart(deps: AdStartDeps): Promise<AdStartResult> {
+  const { logger } = deps;
+  const now = deps.now ?? Date.now;
+  const startedAt = now();
+  const maxWaitMs = deps.maxWaitMs ?? 60_000;
+  let lastVisionAt = 0;
+  let sawSearching = false;
+  let ruleDumpUsable = Boolean(deps.dumpNodes);
+
+  const tapDialogConfirm = async (x: number, y: number, source: string): Promise<void> => {
+    logger.info("ad", "广告不足：点击弹窗确认关闭", { x, y, source });
+    await deps.humanTap(x, y, "dismiss-popup");
+    await deps.humanPause(600);
+  };
+
+  /** 最近一次视觉识别是否失败（中转超时/报错），失败时退回控件树判断 */
+  let visionFailed = false;
+  /** 上次控件树兜底判断的时间，避免每轮都抓（dump 在动画页很慢） */
+  let lastDumpAt = -10_000;
+
+  for (;;) {
+    if (deps.isStopped()) {
+      return { state: "aborted" };
+    }
+
+    // 1. 最快、最可靠的判断：前台已经是广告 Activity
+    const desc = await deps.foregroundDescription().catch(() => "");
+    if (isAdActivityDescription(desc)) {
+      logger.info("ad", "已进入广告页面", { elapsedMs: now() - startedAt });
+      return { state: "ad" };
+    }
+
+    const elapsed = now() - startedAt;
+
+    // 2. 视觉识别：Toast 提示一般不在控件树里，靠截图看
+    if (deps.aiClassify && deps.screenshot && elapsed - lastVisionAt >= 3_000) {
+      lastVisionAt = elapsed;
+      visionFailed = false;
+      let shot: Buffer | null = null;
+      try {
+        shot = await deps.screenshot();
+      } catch (error) {
+        logger.debug("ad", "广告入口截图失败", {
+          reason: error instanceof Error ? error.message.slice(0, 60) : String(error),
+        });
+      }
+      if (shot) {
+        const screen = await deps.aiClassify(shot).catch(() => null);
+        if (screen === null) {
+          visionFailed = true;
+        }
+        if (screen?.state === "insufficient") {
+          logger.info("ad", "画面出现广告不足弹窗", { elapsedMs: elapsed });
+          deps.onStatus?.("没有可播放的广告，正在关闭提示");
+          if (screen.confirm) {
+            const size = pngSize(shot);
+            if (size) {
+              const x = Math.round((screen.confirm[0] / 1000) * size.width);
+              const y = Math.round((screen.confirm[1] / 1000) * size.height);
+              await tapDialogConfirm(x, y, "vision");
+            }
+          } else if (deps.dumpNodes) {
+            // 视觉没给出确认按钮位置时，再从控件树里找一次
+            const nodes = await deps.dumpNodes().catch(() => []);
+            const confirm = findConfirm(nodes);
+            if (confirm) {
+              await tapDialogConfirm(
+                Math.round(confirm.x + confirm.width / 2),
+                Math.round(confirm.y + confirm.height / 2),
+                "ui",
+              );
+            }
+          }
+          return { state: "no-ads" };
+        }
+        if (screen?.state === "searching" && !sawSearching) {
+          sawSearching = true;
+          logger.info("ad", "画面提示正在寻找最佳广告，继续等待，还没进入广告", { elapsedMs: elapsed });
+          deps.onStatus?.("正在寻找广告，请稍等…");
+        }
+      }
+    }
+
+    // 3. 没配置视觉模型、或视觉调用失败（中转超时/报错）时，退回控件树文本判断。
+    //    广告不足弹窗是静态弹窗，控件树通常读得到；动画页面 dump 失败一次后就不再尝试。
+    if (
+      (!deps.aiClassify || !deps.screenshot || visionFailed) &&
+      ruleDumpUsable &&
+      deps.dumpNodes &&
+      elapsed - lastDumpAt >= 2_000
+    ) {
+      visionFailed = false;
+      lastDumpAt = elapsed;
+      const nodes = await deps.dumpNodes().catch(() => []);
+      if (nodes.length === 0) {
+        // 动画页面上 dump 会失败，不再反复尝试，后面靠 Activity 判断
+        ruleDumpUsable = false;
+      } else {
+        const hint = readAdEntryHint(nodes);
+        if (hint?.state === "insufficient") {
+          logger.info("ad", "控件树出现广告不足弹窗", { elapsedMs: elapsed });
+          deps.onStatus?.("没有可播放的广告，正在关闭提示");
+          if (hint.confirm) {
+            await tapDialogConfirm(
+              Math.round(hint.confirm.x + hint.confirm.width / 2),
+              Math.round(hint.confirm.y + hint.confirm.height / 2),
+              "ui",
+            );
+          }
+          return { state: "no-ads" };
+        }
+        if (hint?.state === "searching" && !sawSearching) {
+          sawSearching = true;
+          logger.info("ad", "控件树提示正在寻找广告，继续等待", { elapsedMs: elapsed });
+          deps.onStatus?.("正在寻找广告，请稍等…");
+        }
+      }
+    }
+
+    if (elapsed >= maxWaitMs) {
+      logger.warn("ad", "等待广告超时，仍未进入广告", { elapsedMs: elapsed, sawSearching });
+      return { state: "timeout" };
+    }
+
+    if (!(await deps.humanPause(800))) {
+      return { state: "aborted" };
+    }
+  }
+}

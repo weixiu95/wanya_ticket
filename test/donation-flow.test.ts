@@ -1,5 +1,11 @@
 /**
- * 明星捐赠：黄星取 5 的倍数，点第一张卡片，确认弹窗只点确认。
+ * 明星捐赠独立流程：文字归一、模型回复解析、框体过滤、控件树匹配与顶部差异。
+ *
+ * 这些用例都来自真机踩过的坑：
+ *   - 繁体界面「明星捐贈 / 貢獻 / 確認」必须能被简体关键字命中；
+ *   - 模型在目标不存在时会编造坐标，框体过滤 + 裁剪复核要能挡掉；
+ *   - 「貢獻者」不能当成「貢獻」按钮；
+ *   - 黄星数量按 5 的倍数向下取，不足 5 颗不捐。
  */
 
 import assert from "node:assert/strict";
@@ -7,15 +13,20 @@ import type { UiNode } from "../src/shared/api";
 import { createSuite } from "./helpers/assert";
 import type { RgbaImage } from "../src/main/automation/image-util";
 import {
-  findContributeButton,
-  findDonateConfirm,
-  findDonationHeader,
-  findFirstCampaign,
-  findPinkDonationCard,
-  readOwnedStars,
-  showsDonationAmount,
+  boxCenter,
+  boxHeight,
+  boxWidth,
+  contentBandDifference,
+  matchUiNodes,
+  normalizeText,
+  parseJsonLoose,
+  parseLocateHits,
+  parseNumberReply,
+  parseSemanticCenter,
+  parseYesReply,
+  textMatchScore,
   toDonationAmount,
-} from "../src/main/automation/donation-flow";
+} from "../src/main/automation/idolchamp-donation";
 
 const suite = createSuite("donation-flow.test.ts");
 const { test } = suite;
@@ -26,7 +37,7 @@ function node(
   y: number,
   width = 400,
   height = 80,
-  clickable = true,
+  overrides: Partial<UiNode> = {},
 ): UiNode {
   return {
     index: 0,
@@ -34,7 +45,7 @@ function node(
     desc: "",
     resourceId: "",
     className: "android.widget.TextView",
-    clickable,
+    clickable: true,
     selected: false,
     enabled: true,
     x,
@@ -42,6 +53,7 @@ function node(
     width,
     height,
     depth: 1,
+    ...overrides,
   };
 }
 
@@ -49,136 +61,145 @@ test("黄星按 5 的倍数向下取，不足 5 颗不捐", () => {
   assert.equal(toDonationAmount(6), 5);
   assert.equal(toDonationAmount(20), 20);
   assert.equal(toDonationAmount(23), 20);
+  assert.equal(toDonationAmount(5), 5);
   assert.equal(toDonationAmount(4), 0);
   assert.equal(toDonationAmount(0), 0);
+  assert.equal(toDonationAmount(Number.NaN), 0);
 });
 
-test("只读我的 CHAMSIM 旁边的黄星，不拿已募得的大数字", () => {
+test("简繁归一：明星捐贈 与 明星捐赠 归一后相同", () => {
+  assert.equal(normalizeText("明星捐贈"), "明星捐赠");
+  assert.equal(normalizeText(" 輸入 Star CHAMSIM "), "输入starchamsim");
+  assert.equal(normalizeText("參與後不可回收您的CHAMSIM。"), "参与后不可回收您的chamsim");
+  assert.equal(textMatchScore("明星捐贈", "明星捐赠"), 1);
+  assert.equal(textMatchScore("確認", "确认"), 1);
+});
+
+test("相似度：包含关系得 0.9 以上，但不等于完全相等", () => {
+  const score = textMatchScore("貢獻者", "貢獻");
+  assert.ok(score >= 0.9 && score < 1, `score=${score}`);
+  assert.ok(textMatchScore("參與後不可回收您的CHAMSIM。您想參與集資嗎?", "參與後不可回收您的CHAMSIM") >= 0.9);
+  assert.equal(textMatchScore("我的 CHAMSIM", "我的 CHAMSIM"), 1);
+});
+
+test("解析模型回复：兼容 markdown 围栏、前后解释和数组", () => {
+  assert.deepEqual(parseJsonLoose('```json\n{"a": 1}\n```'), { a: 1 });
+  const mixed = '识别结果如下：[{"text":"明星捐贈","box":[37,691,769,716]}] 以上。';
+  const parsed = parseJsonLoose(mixed);
+  assert.ok(Array.isArray(parsed));
+  assert.equal(parseJsonLoose("完全没有 JSON"), null);
+});
+
+test("定位结果：归一化到 0~1000、剪裁越界、繁体文字判为完全命中", () => {
+  const reply = '[{"text":"明星捐贈","box":[37,691,769,716]}]';
+  const hits = parseLocateHits(reply, "明星捐赠");
+  assert.equal(hits.length, 1);
+  const hit = hits[0];
+  assert.ok(hit);
+  assert.equal(hit.exact, true);
+  assert.equal(hit.source, "vlm");
+  assert.deepEqual(hit.box, [37, 691, 769, 716]);
+  assert.equal(boxWidth(hit), 732);
+  assert.equal(boxHeight(hit), 25);
+  assert.deepEqual(boxCenter(hit), { x: 403, y: 703.5 });
+
+  const clamped = parseLocateHits('[{"text":"確認","box":[-20,900,1200,960]}]', "確認");
+  assert.equal(clamped.length, 1);
+  assert.deepEqual(clamped[0]?.box, [0, 900, 1000, 960]);
+});
+
+test("定位结果：框高超过屏高 11% 的大框是幻觉，直接丢弃", () => {
+  const reply = '[{"text":"我的 CHAMSIM","box":[50,700,950,920]}]';
+  assert.equal(parseLocateHits(reply, "我的 CHAMSIM").length, 0);
+});
+
+test("定位结果：「貢獻者」不能当成「貢獻」，只允许完全相等时被过滤", () => {
+  const reply = '[{"text":"2,697 貢獻者","box":[196,452,296,473]}]';
+  const loose = parseLocateHits(reply, "貢獻", 0.8);
+  assert.equal(loose.length, 1);
+  assert.equal(loose[0]?.exact, false);
+  // 调用方要求 exact=true 时自行过滤；这里验证 exact 标志正确
+  assert.equal(loose.filter((hit) => hit.exact).length, 0);
+});
+
+test("定位结果：模型说找不到时返回空数组，乱给的文字也不收", () => {
+  assert.equal(parseLocateHits('[{"found":false}]', "明星捐赠").length, 0);
+  assert.equal(parseLocateHits("[]", "明星捐赠").length, 0);
+  assert.equal(parseLocateHits('[{"text":"今天任務","box":[10,20,80,40]}]', "明星捐贈").length, 0);
+  assert.equal(parseLocateHits("不是 JSON", "明星捐贈").length, 0);
+});
+
+test("语义定位：对象形与直接的 [x, y] 数组都能解析", () => {
+  const obj =
+    '{"found":true,"title":"December IDOLCHAMP FAN PD Donation","center":[370,368],"box":[48,246,777,436]}';
+  const parsed = parseSemanticCenter(obj);
+  assert.ok(parsed);
+  assert.equal(parsed.cx, 370);
+  assert.equal(parsed.cy, 368);
+  assert.equal(parsed.title, "December IDOLCHAMP FAN PD Donation");
+  assert.deepEqual(parsed.box, [48, 246, 777, 436]);
+
+  const arr = parseSemanticCenter("[419, 638]");
+  assert.ok(arr);
+  assert.equal(arr.cx, 419);
+  assert.equal(arr.cy, 638);
+  assert.equal(arr.box, null);
+
+  assert.equal(parseSemanticCenter('{"found":false}'), null);
+  assert.equal(parseSemanticCenter("无法判断"), null);
+});
+
+test("读数与裁剪复核回复的解析", () => {
+  assert.equal(parseNumberReply("6"), 6);
+  assert.equal(parseNumberReply("图中数字是 23 颗"), 23);
+  assert.equal(parseNumberReply("看不清"), null);
+  assert.equal(parseYesReply('{"yes": true}'), true);
+  assert.equal(parseYesReply('{"yes": false}'), false);
+  assert.equal(parseYesReply("是"), true);
+  assert.equal(parseYesReply("否"), false);
+});
+
+test("控件树匹配：繁体节点与简体关键字能对上，坐标换算成 0~1000", () => {
   const nodes = [
-    node("明星捐贈", 80, 40, 300, 60, false),
-    node("333,938 已募得", 80, 900, 400, 50, false),
-    node("我的 CHAMSIM ★ 6", 40, 1400, 500, 60, false),
-    node("充值", 900, 1400, 120, 60),
+    node("明星捐贈", 40, 80, 240, 60, { clickable: false }),
+    node("我的 CHAMSIM", 48, 422, 293, 62, { clickable: false }),
+    node("1", 375, 420, 25, 67, { clickable: false }),
+    node("貢獻", 95, 771, 1046, 155),
   ];
-  assert.equal(readOwnedStars(nodes), 6);
+  const header = matchUiNodes(nodes, "明星捐赠", 0.82, 1236, 2664);
+  assert.equal(header.length, 1);
+  assert.equal(header[0]?.exact, true);
+  assert.equal(header[0]?.source, "ui");
+  const box = header[0]?.box;
+  assert.ok(box);
+  const closeTo = (actual: number, expect: number): boolean => Math.abs(actual - expect) < 0.1;
+  assert.ok(closeTo(box[0], (40 / 1236) * 1000));
+  assert.ok(closeTo(box[1], (80 / 2664) * 1000));
+  assert.ok(closeTo(box[2], (280 / 1236) * 1000));
+  assert.ok(closeTo(box[3], (140 / 2664) * 1000));
+
+  const button = matchUiNodes(nodes, "貢獻", 0.82, 1236, 2664).filter((hit) => hit.exact);
+  assert.equal(button.length, 1);
+  assert.ok(Math.abs(boxWidth(button[0]!) - (1046 / 1236) * 1000) < 0.01);
 });
 
-test("黄星和「我的 CHAMSIM」分成两个节点时也能读到", () => {
-  const nodes = [
-    node("我的 CHAMSIM", 40, 1400, 360, 60, false),
-    node("6", 420, 1400, 80, 60, false),
-    node("333938", 80, 900, 200, 50, false),
-  ];
-  assert.equal(readOwnedStars(nodes), 6);
+test("顶部内容带差异：同一画面约 0，滑走一屏明显变大；只看 54%~75% 高度", () => {
+  const base = blankImage(120, 200, 240, 240, 240);
+  const same = blankImage(120, 200, 240, 240, 240);
+  assert.equal(contentBandDifference(base, same), 0);
+
+  // 只改顶部 banner 区（y < 54%），不应影响差异
+  const bannerChanged = blankImage(120, 200, 240, 240, 240);
+  paint(bannerChanged, 0, 0, 120, 100, 30, 60, 200);
+  assert.equal(contentBandDifference(base, bannerChanged), 0);
+
+  // 改内容带（y 54%~75%），差异明显
+  const scrolled = blankImage(120, 200, 240, 240, 240);
+  paint(scrolled, 0, 110, 120, 150, 20, 20, 20);
+  assert.ok(contentBandDifference(base, scrolled) > 20);
 });
 
-test("繁体标题「明星捐贈」能认成明星捐赠", () => {
-  const header = findDonationHeader([node("明星捐贈", 40, 80, 240, 60, false)]);
-  assert.ok(header);
-  assert.equal(header.text, "明星捐贈");
-});
-
-test("标题被拆成「明星」和「捐贈」时仍算找到", () => {
-  const header = findDonationHeader([
-    node("明星", 40, 80, 80, 60, false),
-    node("捐贈", 130, 80, 80, 60, false),
-  ]);
-  assert.ok(header);
-});
-
-test("只有繁体「參與集資」和「確認」时也能点确认", () => {
-  const nodes = [
-    node("您想參與集資嗎?", 80, 900, 800, 120, false),
-    node("取消", 120, 1100, 300, 100),
-    node("確認", 520, 1100, 300, 100),
-  ];
-  const confirm = findDonateConfirm(nodes);
-  assert.ok(confirm);
-  assert.equal(confirm.text, "確認");
-});
-
-test("没有标题节点时，仍点左边第一张已募得卡片", () => {
-  const nodes = [
-    node("December IDOLCHAMP FAN PD Donation", 40, 700, 700, 80, false),
-    node("333,938 已募得", 40, 800, 400, 40, false),
-    node("&TEAM Donation", 780, 720, 400, 80, false),
-  ];
-  const card = findFirstCampaign(nodes);
-  assert.ok(card);
-  assert.match(card.text, /December/);
-});
-
-test("截图上的粉色卡片中间有白心也能定位", () => {
-  const image = blankImage(200, 400, 245, 236, 220);
-  paint(image, 20, 80, 100, 180, 255, 90, 150);
-  paint(image, 45, 110, 75, 150, 255, 255, 255);
-  paint(image, 20, 300, 50, 318, 255, 90, 150);
-  const point = findPinkDonationCard(image);
-  assert.ok(point);
-  assert.ok(point.x > 20 && point.x < 100);
-  assert.ok(point.y > 80 && point.y < 180);
-});
-
-test("并排两张卡片时点左边第一张", () => {
-  const nodes = [
-    node("明星捐贈", 40, 80, 240, 60, false),
-    node("December IDOLCHAMP FAN PD Donation", 40, 700, 700, 80, false),
-    node("333,938 已募得", 40, 800, 400, 40, false),
-    node("&TEAM Donation", 780, 720, 400, 80, false),
-    node("46,452 已募得", 780, 820, 300, 40, false),
-  ];
-  const card = findFirstCampaign(nodes);
-  assert.ok(card);
-  assert.match(card.text, /December/);
-});
-
-test("贡献按钮不把贡献者人数算进去", () => {
-  const nodes = [
-    node("2,697 貢獻者", 40, 600, 300, 40, false),
-    node("貢獻", 200, 500, 200, 40, false),
-    node("貢獻", 120, 1600, 900, 120),
-  ];
-  const button = findContributeButton(nodes);
-  assert.ok(button);
-  assert.equal(button.y, 1600);
-});
-
-test("图片提示原句的简繁体均能认出不可回收确认弹窗", () => {
-  const nodes = [
-    node("參與後不可回收您的CHAMSIM。您想參與集資嗎?", 80, 900, 800, 120, false),
-    node("取消", 120, 1100, 300, 100),
-    node("確認", 520, 1100, 300, 100),
-  ];
-  assert.equal(findDonateConfirm(nodes)?.text, "確認");
-});
-
-test("不可回收弹窗点确认，不点取消", () => {
-  const nodes = [
-    node("參與後不可回收您的 CHAMSIM。您想參與集資嗎?", 80, 900, 800, 120, false),
-    node("取消", 120, 1100, 300, 100),
-    node("确认", 520, 1100, 300, 100),
-  ];
-  const confirm = findDonateConfirm(nodes);
-  assert.ok(confirm);
-  assert.equal(confirm.text, "确认");
-});
-
-test("没有不可回收这句时，页面上的确认不能当捐赠确认", () => {
-  const nodes = [node("确认", 400, 900, 300, 80)];
-  assert.equal(findDonateConfirm(nodes), null);
-});
-
-test("输入核对只认完整数字，日期里的 5 不算", () => {
-  const nodes = [
-    node("2026.12.31 23:59:59(KST) 已結束", 80, 200, 600, 40, false),
-    node("輸入 Star CHAMSIM", 80, 500, 700, 100),
-  ];
-  assert.equal(showsDonationAmount(nodes, 5), false);
-  nodes.push(node("5", 200, 520, 80, 60, false));
-  assert.equal(showsDonationAmount(nodes, 5), true);
-});
-
-/** 做一张纯色图，用来核对粉色卡片的位置 */
+/** 做一张纯色图 */
 function blankImage(width: number, height: number, red: number, green: number, blue: number): RgbaImage {
   const data = new Uint8Array(width * height * 4);
   for (let index = 0; index < width * height; index += 1) {

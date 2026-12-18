@@ -1,0 +1,446 @@
+/**
+ * 首页干净度检查与弹层清理。
+ *
+ * IdolChamp 冷启动或回到首页时经常弹出活动/签到弹层（底部白卡片 + 顶部蒙层），
+ * 有时不止一个。首页还有轮播动画，uiautomator dump 会报 "could not get idle state"，
+ * 因此这里用截图里「今日任務」三个蓝色任务图标（出勤 / 輪盤 / 小游戏）是否
+ * 完整可见来判断首页是否干净：
+ *   - 三个图标都清晰可见 → 首页已清理干净；
+ *   - 看不到或不完整 → 说明有弹窗/蒙层，点击顶部蒙层区域（状态栏下方、屏幕
+ *     上方约 8%~10% 处，避开状态栏和中间内容）把弹层点掉，最多点 3 次；
+ *   - 每点一次都重新截图检查，直到三个图标全部可见。
+ */
+
+import type { Logger } from "../core/logger";
+import type { TapPurpose } from "../safety/vote-guard";
+import { parseUiTree } from "../device/ui-parser";
+import { decodePngRgba } from "./play-badge";
+
+/**
+ * 首页任务图标的像素定位参数。
+ *
+ * 扫描区间取屏幕高度的 62%~75%：实测图标位于 y≈1815~1900（约 68%~71%），
+ * 区间收窄可避开上方横幅里的蓝色元素干扰。
+ */
+const ICON_SCAN = {
+  /** 起始比例 */
+  yStartRatio: 0.62,
+  /** 结束比例 */
+  yEndRatio: 0.75,
+  /** 蓝色判定阈值 */
+  blueMin: 140,
+  blueRedGap: 50,
+  blueGreenGap: 20,
+  /** 簇最小宽度（像素），过滤噪声 */
+  minBlobWidth: 40,
+  /** 列活跃阈值 */
+  columnThreshold: 3,
+} as const;
+
+/** 一个蓝色像素簇 */
+export interface BlueBlob {
+  cx: number;
+  cy: number;
+}
+
+/**
+ * 扫描结果：蓝色簇 + 图像尺寸。
+ *
+ * 返回宽度是必要的：pickRouletteBlob 需要判断「簇是否横向居中」，
+ * 而「居中」必须相对于真实屏幕宽度。之前用硬编码 1236，
+ * 换分辨率不同的手机就会误判。
+ */
+export interface ScanResult {
+  /** 按横坐标升序的蓝色簇 */
+  blobs: BlueBlob[];
+  /** 截图宽度（像素） */
+  width: number;
+  /** 截图高度（像素） */
+  height: number;
+}
+
+/**
+ * 在截图中扫描蓝色任务图标。
+ *
+ * 为什么需要像素定位：首页有轮播动画，`uiautomator dump` 会一直报
+ * "could not get idle state"，连续重试 6 次全部失败。因此首页元素
+ * 只能靠截图分析定位。
+ *
+ * @param png 截图 PNG 数据
+ */
+export function scanTaskIcons(png: Buffer): ScanResult {
+  const img = decodePngRgba(png);
+  if (!img) {
+    return { blobs: [], width: 0, height: 0 };
+  }
+
+  const { width, height, data } = img;
+  const yStart = Math.round(height * ICON_SCAN.yStartRatio);
+  const yEnd = Math.round(height * ICON_SCAN.yEndRatio);
+
+  const isBlue = (r: number, g: number, b: number): boolean =>
+    b > ICON_SCAN.blueMin && b - r > ICON_SCAN.blueRedGap && b - g > ICON_SCAN.blueGreenGap;
+
+  // 逐列统计蓝色像素
+  const columnHits = new Int32Array(width);
+  for (let y = yStart; y < yEnd; y += 1) {
+    const rowOffset = y * width * 4;
+    for (let x = 0; x < width; x += 1) {
+      const i = rowOffset + x * 4;
+      if (isBlue(data[i] ?? 0, data[i + 1] ?? 0, data[i + 2] ?? 0)) {
+        columnHits[x] = (columnHits[x] ?? 0) + 1;
+      }
+    }
+  }
+
+  // 合并连续活跃列成簇
+  const blobs: BlueBlob[] = [];
+  let runStart = -1;
+
+  const flush = (endX: number): void => {
+    if (runStart < 0) {
+      runStart = -1;
+      return;
+    }
+    if (endX - runStart < ICON_SCAN.minBlobWidth) {
+      runStart = -1;
+      return;
+    }
+
+    let minY = Number.POSITIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    for (let y = yStart; y < yEnd; y += 1) {
+      const rowOffset = y * width * 4;
+      for (let x = runStart; x < endX; x += 1) {
+        const i = rowOffset + x * 4;
+        if (isBlue(data[i] ?? 0, data[i + 1] ?? 0, data[i + 2] ?? 0)) {
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+          break;
+        }
+      }
+    }
+
+    blobs.push({
+      cx: Math.round((runStart + endX) / 2),
+      cy: Math.round((minY + maxY) / 2),
+    });
+    runStart = -1;
+  };
+
+  for (let x = 0; x < width; x += 1) {
+    if ((columnHits[x] ?? 0) > ICON_SCAN.columnThreshold) {
+      if (runStart < 0) {
+        runStart = x;
+      }
+    } else {
+      flush(x);
+    }
+  }
+  flush(width);
+
+  return { blobs: blobs.sort((a, b) => a.cx - b.cx), width, height };
+}
+
+/**
+ * 从蓝色簇中挑出轮盘图标。
+ *
+ * 依据实测布局：今日任務区横向三张等宽卡片，
+ * 顺序固定为 出勤（左） / 輪盤（中） / 玩遊戲（右）。
+ *
+ * ══ 这里修了一个会点错按钮的 bug ══
+ * 原实现在「只找到 1 个簇」时直接返回它，理由是「只有一个那就是轮盘」。
+ * 但实测日志里出现过 `blobCount: 1, x: 189`——189 是左侧「出勤」的位置，
+ * 程序于是点了出勤卡片，永远打不开轮盘页。
+ *
+ * 现在改为：
+ * - 恰好 3 个 → 取中间（最可靠）
+ * - 2 个 → 取右边那个（左边已被识别为其他卡片）
+ * - 只有 1 个 → 只有在它横向居中时才认为是轮盘，否则放弃
+ *   （宁可失败也不点错，因为点错会打开别的页面，后续全部错乱）
+ */
+export function pickRouletteBlob(
+  blobs: BlueBlob[],
+  screenWidth = 1236,
+): BlueBlob | null {
+  if (blobs.length === 0) {
+    return null;
+  }
+
+  // 三个图标：中间那个是轮盘
+  if (blobs.length >= 3) {
+    return blobs[Math.floor(blobs.length / 2)] ?? null;
+  }
+
+  // 两个图标：说明左侧有一张卡片没被识别，此时右侧那个更可能是轮盘
+  if (blobs.length === 2) {
+    return blobs[1] ?? null;
+  }
+
+  // 只有一个图标：必须确认它居中，否则很可能是「出勤」或「玩遊戲」
+  const only = blobs[0];
+  if (!only) {
+    return null;
+  }
+  const centerX = screenWidth / 2;
+  // 允许 ±12% 屏幕宽度的偏差
+  const tolerance = screenWidth * 0.12;
+  if (Math.abs(only.cx - centerX) <= tolerance) {
+    return only;
+  }
+  return null;
+}
+
+
+/** 清理首页所需的依赖 */
+export interface HomeCleanDeps {
+  /** 抓一张当前屏幕截图 */
+  screenshot: () => Promise<Buffer>;
+  /** 拟人化点击（含动作后随机停顿） */
+  humanTap: (x: number, y: number, purpose: TapPurpose) => Promise<boolean>;
+  /** 等待，返回 false 表示被用户中止 */
+  humanPause: (ms?: number) => Promise<boolean>;
+  /** 是否已请求停止 */
+  isStopped: () => boolean;
+  /** 日志器 */
+  logger: Logger;
+  /** 可选：蒙层点不掉时再按原生弹窗按钮兜底一次 */
+  dumpUiXml?: () => Promise<string>;
+}
+
+/** 清理结果 */
+export interface HomeCleanResult {
+  /** 是否已经看到完整的今日任务三个图标 */
+  clean: boolean;
+  /** 点击顶部蒙层的次数 */
+  taps: number;
+  /** 是否被用户中止 */
+  aborted: boolean;
+}
+
+export interface HomeCleanOptions {
+  /** 最多点几次蒙层，默认 3 */
+  maxTaps?: number;
+  /** 进度提示文案回调 */
+  onStatus?: (message: string) => void;
+}
+
+/** 今日任务区三个图标都可见才算干净 */
+export function homeLooksClean(scan: ScanResult): boolean {
+  return scan.width > 0 && scan.blobs.length >= 3;
+}
+
+/**
+ * 清掉首页弹层，直到能看到「今日任務」的出勤 / 輪盤 / 小游戏三个图标。
+ *
+ * 每次发现图标不全就点一下顶部蒙层（图片里红框圈出的区域，约屏幕高度 8%~10%、
+ * 水平居中 40%~60% 的随机点），最多点 maxTaps 次；每点一次重新截图确认。
+ */
+export async function cleanHome(
+  deps: HomeCleanDeps,
+  options: HomeCleanOptions = {},
+): Promise<HomeCleanResult> {
+  const maxTaps = options.maxTaps ?? 3;
+  const { logger } = deps;
+  logger.info("home", "检查首页是否干净（今日任务三个图标是否可见）");
+  let taps = 0;
+
+  const check = async (): Promise<{ clean: boolean; blobs: number; width: number; height: number }> => {
+    try {
+      const shot = await deps.screenshot();
+      const scan = scanTaskIcons(shot);
+      return { clean: homeLooksClean(scan), blobs: scan.blobs.length, width: scan.width, height: scan.height };
+    } catch (error) {
+      logger.warn("home", "首页截图失败", {
+        reason: error instanceof Error ? error.message.slice(0, 80) : String(error),
+      });
+      return { clean: false, blobs: 0, width: 0, height: 0 };
+    }
+  };
+
+  for (;;) {
+    if (deps.isStopped()) {
+      return { clean: false, taps, aborted: true };
+    }
+    const state = await check();
+    if (state.clean) {
+      logger.info("home", "首页已清理干净：出勤 / 輪盤 / 小游戏 三个图标都可见", { taps });
+      return { clean: true, taps, aborted: false };
+    }
+
+    if (taps >= maxTaps) {
+      break;
+    }
+
+    const width = state.width || 1236;
+    const height = state.height || 2664;
+    // 顶部蒙层区域：避开最上方状态栏，落在页面标题/横幅上沿的蒙层里
+    const x = Math.round(width * (0.40 + Math.random() * 0.20));
+    const y = Math.round(height * (0.080 + Math.random() * 0.020));
+    taps += 1;
+    logger.info("home", "今日任务图标被弹窗/蒙层挡住，点击顶部蒙层区域", {
+      tap: taps,
+      maxTaps,
+      x,
+      y,
+      visibleIcons: state.blobs,
+    });
+    options.onStatus?.(`清理首页弹层（第 ${taps} 次）`);
+    if (!(await deps.humanTap(x, y, "dismiss-popup"))) {
+      return { clean: false, taps, aborted: true };
+    }
+    if (!(await deps.humanPause(600))) {
+      return { clean: false, taps, aborted: true };
+    }
+  }
+
+  // 蒙层点了仍不干净时，再按原生弹窗按钮兜底一次（有 ui 树且能取到）
+  if (deps.dumpUiXml) {
+    try {
+      const xml = await deps.dumpUiXml();
+      const tree = xml ? parseUiTree(xml) : null;
+      const closeBtn = tree?.nodes.find(
+        (n) =>
+          n.resourceId.endsWith("tv_popup_today_not_show") ||
+          n.resourceId.endsWith("iv_popup_close"),
+      );
+      if (closeBtn) {
+        const x = Math.round(closeBtn.x + closeBtn.width / 2);
+        const y = Math.round(closeBtn.y + closeBtn.height / 2);
+        logger.info("home", "蒙层点击后仍有弹窗，改点原生弹窗关闭按钮", { x, y });
+        if (!(await deps.humanTap(x, y, "dismiss-popup"))) {
+          return { clean: false, taps, aborted: true };
+        }
+        if (!(await deps.humanPause(600))) {
+          return { clean: false, taps, aborted: true };
+        }
+        taps += 1;
+        const after = await check();
+        if (after.clean) {
+          logger.info("home", "首页已清理干净（关闭原生弹窗后）");
+          return { clean: true, taps, aborted: false };
+        }
+      }
+    } catch (error) {
+      logger.debug("home", "兜底读取弹窗控件失败", {
+        reason: error instanceof Error ? error.message.slice(0, 60) : String(error),
+      });
+    }
+  }
+
+  logger.warn("home", "清理后仍没看到完整的今日任务三个图标", { taps });
+  return { clean: false, taps, aborted: false };
+}
+
+/** 重启应用后等待并清理首页所需的依赖 */
+export interface RecoverHomeDeps extends HomeCleanDeps {
+  /** 当前前台包名，用于确认冷启动后应用是否已回到前台 */
+  foregroundPackage: () => Promise<string | null>;
+  /** 目标包名，默认 IdolChamp */
+  packageName?: string;
+  /** 最多等多久（毫秒），默认 40 秒 */
+  maxWaitMs?: number;
+  /** 当前时间戳（毫秒），单测可注入假时钟；默认 Date.now */
+  now?: () => number;
+}
+
+export interface RecoverHomeOptions {
+  /** 进度提示文案 */
+  onStatus?: (message: string) => void;
+}
+
+/**
+ * 广告关不掉时广告处理器会强制停止并重新打开 IdolChamp。
+ * 重启后不能马上点图标：冷启动要几秒渲染，且启动活动弹层通常又会弹出来。
+ *
+ * 这里轮询等待：前台回到 IdolChamp → 截图看 Today 任务三个图标是否完整可见；
+ * 不完整（加载中或弹层盖住）就点顶部蒙层，直到干净或超时。
+ *
+ * @returns ok 首页已干净；aborted 用户中止；timeout 等待超时
+ */
+export async function recoverHome(
+  deps: RecoverHomeDeps,
+  options: RecoverHomeOptions = {},
+): Promise<"ok" | "aborted" | "timeout"> {
+  const pkg = deps.packageName ?? "com.nwz.ichampclient";
+  const maxWaitMs = deps.maxWaitMs ?? 40_000;
+  const now = deps.now ?? Date.now;
+  const startedAt = now();
+  /** 首次看到三个图标的时间；要稳定一段时间才确认，冷启动后活动弹层可能稍晚弹出 */
+  let stableSince: number | null = null;
+  const { logger } = deps;
+  logger.info("home", "等待重启后的首页恢复");
+  let taps = 0;
+  let sawApp = false;
+  let lastTapAt = -10_000;
+
+  for (;;) {
+    if (deps.isStopped()) {
+      return "aborted";
+    }
+    const elapsed = now() - startedAt;
+    let foreground: string | null = null;
+    try {
+      foreground = await deps.foregroundPackage();
+    } catch {
+      foreground = null;
+    }
+
+    if (foreground === pkg) {
+      if (!sawApp) {
+        sawApp = true;
+        logger.info("home", "应用已回到前台，检查首页是否加载完成");
+      }
+      let shot: Buffer | null = null;
+      try {
+        shot = await deps.screenshot();
+      } catch (error) {
+        logger.debug("home", "重启后等待首页时截图失败", {
+          reason: error instanceof Error ? error.message.slice(0, 80) : String(error),
+        });
+      }
+      if (shot) {
+        const scan = scanTaskIcons(shot);
+        if (homeLooksClean(scan)) {
+          if (stableSince === null) {
+            stableSince = elapsed;
+            logger.info("home", "首页图标已出现，稍等确认没有延迟弹出的活动弹层", { elapsedMs: elapsed });
+          } else if (elapsed - stableSince >= 2_000) {
+            logger.info("home", "重启后已回到干净首页", { elapsedMs: elapsed, taps });
+            options.onStatus?.("已回到首页");
+            return "ok";
+          }
+        } else {
+          stableSince = null;
+        }
+        // 冷启动前 4 秒可能还在渲染启动页；之后图标仍不完整就点顶部蒙层清弹层。
+        // 最多每 2.5 秒点一次，避免连续盲点。
+        if (!homeLooksClean(scan) && elapsed >= 4_000 && elapsed - lastTapAt >= 2_500) {
+          const width = scan.width || 1236;
+          const height = scan.height || 2664;
+          const x = Math.round(width * (0.40 + Math.random() * 0.20));
+          const y = Math.round(height * (0.080 + Math.random() * 0.020));
+          taps += 1;
+          lastTapAt = elapsed;
+          logger.info("home", "重启后的首页仍在加载或有弹层，点击顶部蒙层区域", {
+            tap: taps,
+            visibleIcons: scan.blobs.length,
+            elapsedMs: elapsed,
+          });
+          options.onStatus?.("等待首页恢复，关闭启动弹层");
+          if (!(await deps.humanTap(x, y, "dismiss-popup"))) {
+            return "aborted";
+          }
+        }
+      }
+    }
+
+    if (elapsed >= maxWaitMs) {
+      logger.warn("home", "等待重启后的首页超时", { elapsedMs: elapsed, sawApp, taps });
+      return "timeout";
+    }
+    if (!(await deps.humanPause(elapsed < 4_000 ? 700 : 1_100))) {
+      return "aborted";
+    }
+  }
+}

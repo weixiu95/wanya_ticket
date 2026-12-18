@@ -5,10 +5,10 @@
  * 均匀分布本身就是一个统计指纹——真人不会每次都精确落在 1~6 秒的均匀区间里。
  *
  * 这里做了四层拟人化：
- * 1. 高斯分布延迟：均值 1.75 秒、标准差 0.6 秒，裁剪到 [0.5, 3] 秒。
+ * 1. 高斯分布延迟：均值 1.0 秒、标准差 0.28 秒，裁剪到 [0.5, 1.5] 秒。
  *    绝大多数操作更快，仍保留自然波动。
- * 2. 「走神」停顿：每 8~15 次动作后插入一次 6~15 秒的长停顿。
- *    真人不可能连续一小时保持精确节奏。
+ * 2. 「走神」停顿：累计 8~15 次动作后，把这一次短停换成一次 2~7 秒长停顿，
+ *    随后计数清零并重新抽取间隔。加上大模型响应时间后不能再等太久。
  * 3. 坐标抖动：在元素 bounds 内围绕质心做高斯抖动，不打几何中心。
  * 4. 按压时长随机：60~140ms，机械点击通常固定为 0ms 或固定值。
  */
@@ -46,7 +46,7 @@ function uniformInt(min: number, max: number): number {
 
 /**
  * 生成一次拟人化延迟时长（毫秒）。
- * 高斯裁剪到 [500, 3000]，确保每次普通等待符合用户设定。
+ * 高斯裁剪到 [500, 1500]，确保每次普通等待符合用户设定（0.5~1.5 秒）。
  */
 export function humanDelayMs(): number {
   const value = gaussian(HUMAN_DELAY_MEAN_MS, HUMAN_DELAY_SD_MS);
@@ -141,9 +141,14 @@ export class InterruptibleSleeper {
  * 拟人化节奏控制器。
  * 负责统计动作次数并决定何时插入「走神」长停顿，
  * 同时把暂停/停止信号传递给所有等待点。
+ *
+ * 节奏规则（按用户要求，六个节点任务共用）：
+ *   - 每个动作（点击等）后随机停 0.5~1.5 秒；
+ *   - 每累计 8~15 个动作，把这一次停顿换成 2~7 秒长停顿，
+ *     然后动作计数清零、重新抽取下一个 8~15 的间隔。
  */
 export class HumanPacer {
-  /** 累计动作次数 */
+  /** 自上次长停顿以来累计的动作次数 */
   private actionCount = 0;
 
   /** 下一次插入走神停顿的动作序号 */
@@ -153,31 +158,21 @@ export class HumanPacer {
   private readonly sleeper = new InterruptibleSleeper();
 
   /**
-   * 动作前的延迟。
+   * 动作后的延迟。
+   * 绝大多数动作后停 0.5~1.5 秒；累计到 8~15 个动作时改为 2~7 秒长停顿，
+   * 停顿完计数清零并重抽下一次间隔。
    * @returns false 表示被用户中断，调用方应立即停止任务
    */
-  async beforeAction(): Promise<boolean> {
+  async afterAction(): Promise<boolean> {
     this.actionCount += 1;
 
-    // 到达预设次数时执行一次长停顿，模拟人放下手机的间隙
     if (this.actionCount >= this.nextIdleAt) {
       const idleMs = uniformInt(HUMAN_IDLE_MIN_MS, HUMAN_IDLE_MAX_MS);
-      // 重新抽取下一次走神的位置，保证间隔不固定
-      this.nextIdleAt = this.actionCount + uniformInt(HUMAN_IDLE_ACTION_MIN, HUMAN_IDLE_ACTION_MAX);
-      const ok = await this.sleeper.sleep(idleMs);
-      if (!ok) {
-        return false;
-      }
+      this.actionCount = 0;
+      this.nextIdleAt = uniformInt(HUMAN_IDLE_ACTION_MIN, HUMAN_IDLE_ACTION_MAX);
+      return this.sleeper.sleep(idleMs);
     }
 
-    return this.sleeper.sleep(humanDelayMs());
-  }
-
-  /**
-   * 动作后的延迟。
-   * @returns false 表示被中断
-   */
-  async afterAction(): Promise<boolean> {
     return this.sleeper.sleep(humanDelayMs());
   }
 
@@ -193,7 +188,7 @@ export class HumanPacer {
     this.sleeper.reset();
   }
 
-  /** 已执行动作次数，用于界面展示与统计 */
+/** 已执行动作次数，用于界面展示与统计 */
   getActionCount(): number {
     return this.actionCount;
   }

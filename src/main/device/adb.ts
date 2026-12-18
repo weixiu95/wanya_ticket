@@ -403,7 +403,9 @@ export class AdbDriver {
    */
   async isAdActivityForeground(serial: string): Promise<boolean> {
     const desc = await this.getForegroundWindowDescription(serial);
-    return /AppLovin|FullscreenActivity|Interstitial|RewardedVideo|AdActivity/i.test(desc);
+    return /AppLovin|FullscreenActivity|FullScreenWebViewDisplay|unity3d\.ads|Inneractive|Interstitial|RewardedVideo|AdActivity|AdPlayer/i.test(
+      desc,
+    );
   }
 
   /** 启动指定 App 的主界面（用于从广告卡死状态恢复） */
@@ -507,8 +509,14 @@ export class AdbDriver {
 
   /**
    * 抓取 UI 树原始 XML。
-   * uiautomator dump 在页面持续动画时会报 "could not get idle state"，
-   * 这时改用压缩模式再试两次。内容仍不是 XML 就抛错，由上层改看截图。
+   *
+   * uiautomator dump 在首页这种有轮播动画的页面上会稳定报
+   * "ERROR: could not get idle state."，单次就要卡 11 秒左右。
+   * 以前每次失败还换普通/压缩模式重试 3 次，一次 dump 要 ~39 秒，
+   * 任务还没开始就先空等 40~70 秒（清理首页弹窗 39s、打开轮盘 50s）。
+   *
+   * 现在对动画页快速失败：识别到 could not get idle state 直接抛错，
+   * 不再重试，由上层立即改走截图 / 像素定位；其它偶发失败仍保留压缩重试。
    */
   async dumpUiXml(serial: string): Promise<string> {
     // 每次用不同文件名，避免和另一次抓取写到同一个路径
@@ -520,9 +528,17 @@ export class AdbDriver {
       for (let attempt = 0; attempt < 3; attempt += 1) {
         // 首页轮播会让第一次 dump 写不出 XML，压缩模式对动画更宽容
         const wrote = await this.writeUiDump(serial, remotePath, attempt > 0);
-        if (!wrote && attempt < 2) {
-          await waitMs(400);
-          continue;
+        if (!wrote.ok) {
+          if (wrote.idleState) {
+            // 动画页快速失败：不再重试，立刻交给截图/像素定位
+            lastHead = "ERROR: could not get idle state.";
+            break;
+          }
+          if (attempt < 2) {
+            await waitMs(400);
+            continue;
+          }
+          break;
         }
 
         let xml = "";
@@ -537,7 +553,9 @@ export class AdbDriver {
           return xml;
         }
         lastHead = head;
-        await waitMs(400);
+        if (attempt < 2) {
+          await waitMs(400);
+        }
       }
     } finally {
       this.exec(["-s", serial, "shell", "rm", "-f", remotePath], { timeout: 10_000 }).catch(() => {});
@@ -552,18 +570,35 @@ export class AdbDriver {
     });
   }
 
-  /** 把界面树写到手机上的指定文件。失败时返回 false，由调用方再试 */
-  private async writeUiDump(serial: string, remotePath: string, compressed: boolean): Promise<boolean> {
+  /**
+   * 把界面树写到手机上的指定文件。
+   * 返回是否成功，以及是否属于「页面动画导致拿不到 idle state」这类应快速失败的错误。
+   */
+  private async writeUiDump(
+    serial: string,
+    remotePath: string,
+    compressed: boolean,
+  ): Promise<{ ok: boolean; idleState: boolean }> {
     const args = ["-s", serial, "shell", "uiautomator", "dump"];
     if (compressed) {
       args.push("--compressed");
     }
     args.push(remotePath);
     try {
-      await this.exec(args, { timeout: ADB_DUMP_TIMEOUT_MS });
-      return true;
-    } catch {
-      return false;
+      const result = await this.exec(args, { timeout: ADB_DUMP_TIMEOUT_MS });
+      // adb shell 在 uiautomator 出错时退出码仍可能是 0，错误文字在 stdout 里
+      const text = `${result.stdout}\n${result.stderr}`;
+      if (/could not get idle state/i.test(text)) {
+        return { ok: false, idleState: true };
+      }
+      if (/\bERROR\b/i.test(text)) {
+        return { ok: false, idleState: false };
+      }
+      return { ok: true, idleState: false };
+    } catch (error) {
+      const stderr = (error as { stderr?: string }).stderr ?? "";
+      const text = `${error instanceof Error ? error.message : String(error)}\n${stderr}`;
+      return { ok: false, idleState: /could not get idle state/i.test(text) };
     }
   }
 
@@ -625,6 +660,16 @@ export class AdbDriver {
     await this.exec(["-s", serial, "shell", "input", "keyevent", "4"], {
       timeout: ADB_DEFAULT_TIMEOUT_MS,
     });
+  }
+
+  /** 软键盘当前是否弹出（输入完数字后按返回键收起，避免挡住贡献按钮） */
+  async isKeyboardShown(serial: string): Promise<boolean> {
+    try {
+      const out = await this.execText(["-s", serial, "shell", "dumpsys", "input_method"], ADB_DEFAULT_TIMEOUT_MS);
+      return /mInputShown=true/.test(out);
+    } catch {
+      return false;
+    }
   }
 
   /**

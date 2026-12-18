@@ -16,7 +16,8 @@
  * 文字会被挤成两行，中文标签尤其难读；纵向排布可容纳说明文案，信息密度更高。
  */
 
-import type { TaskProgress, TaskState } from "../hooks/useTaskRun";
+import { useEffect, useState } from "react";
+import type { StageTimings, TaskProgress, TaskState } from "../hooks/useTaskRun";
 import type { RunStage } from "../../shared/run";
 
 /* -------------------------------------------------------------------------- */
@@ -134,6 +135,7 @@ const SKILL_FLOWS: Record<string, FlowStep[]> = {
     { stage: "ad", label: "按黄星填数", hint: "不超过当前黄星、并且是 5 的倍数", loop: false },
     { stage: "reward", label: "点击贡献", hint: "弹出不可回收提示", loop: false },
     { stage: "done", label: "确认参与", hint: "点确认，完成这一笔捐赠", loop: false },
+    { stage: "home", label: "回到首页", hint: "返回首页并滑回顶部，把手机交还给你", loop: false },
   ],
 };
 
@@ -185,6 +187,7 @@ function resolveStepStates(
   flow: FlowStep[],
   stage: RunStage | null,
   failed: boolean,
+  finished = false,
 ): StepState[] {
   if (!stage) {
     return flow.map(() => "pending");
@@ -201,10 +204,19 @@ function resolveStepStates(
       return "done";
     }
     if (index === currentIndex) {
-      return failed ? "failed" : "active";
+      if (failed) {
+        return "failed";
+      }
+      // 任务已经结束：最后到达的节点也按已完成展示，方便回看每个节点用时
+      return finished ? "done" : "active";
     }
     return "pending";
   });
+}
+
+/** 把毫秒格式化成「用时 N 秒」 */
+function formatElapsed(ms: number): string {
+  return `用时 ${Math.max(1, Math.round(ms / 1000))} 秒`;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -230,6 +242,10 @@ interface TaskTimelineProps {
   skillId?: string | null;
   /** 进度条下保留的备注，例如今天没有更多广告 */
   remarks?: string[];
+  /** 各节点累计用时（毫秒），由 useTaskRun 统计 */
+  stageTimings?: StageTimings | null;
+  /** 失败原因，失败后以红字显示在进度条下方（例如“无广告，建议更换节点再重试”） */
+  failureText?: string | null;
 }
 
 /** 渲染任务时间线 */
@@ -240,14 +256,49 @@ export function TaskTimeline({
   failed,
   skillId = null,
   remarks = [],
+  stageTimings = null,
+  failureText = null,
 }: TaskTimelineProps): React.JSX.Element {
   const running = state === "running" || state === "stopping";
   const total = progress?.total ?? plannedTotal;
   const current = progress?.current ?? 0;
 
+  // 当前节点用时每秒刷新一次，让「用时 N 秒」跟着走
+  const [now, setNow] = useState<number>(() => Date.now());
+  useEffect(() => {
+    if (!running) {
+      return;
+    }
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [running]);
+
   // 按技能取流程定义，并把当前阶段映射成各节点的状态
   const flow = resolveFlow(skillId);
-  const stepStates = resolveStepStates(flow, progress?.stage ?? null, failed);
+  // 结束后 progress 会被清空，用最后到达的阶段保留节点状态与用时
+  const displayStage = progress?.stage ?? (state === "idle" ? stageTimings?.lastStage ?? null : null);
+  const finished = state === "idle" && !progress && displayStage !== null;
+  const rawStepStates = resolveStepStates(flow, displayStage, failed, finished);
+  // 结束后：只要这个阶段记录过用时，就按已完成展示并保留「用时 N 秒」，
+  // 这样跑完整个队列（后面跟着占位节点）时前面每个节点的用时都还在。
+  const stepStates = rawStepStates.map((raw, index) => {
+    if (state !== "idle" || progress) {
+      return raw;
+    }
+    const step = flow[index];
+    if (!step) {
+      return raw;
+    }
+    if (failed && raw === "failed") {
+      return "failed";
+    }
+    const recorded = (stageTimings?.totals[step.stage] ?? 0) > 0;
+    if (recorded || raw === "done" || raw === "active") {
+      return "done";
+    }
+    return raw;
+  });
 
   /**
    * 整体完成度。
@@ -325,6 +376,12 @@ export function TaskTimeline({
           {remark}
         </p>
       ))}
+      {/* 失败原因用红字留在进度条下方，任务停下后仍能看到为什么停、下一步怎么做 */}
+      {!running && failed && failureText && (
+        <p className="timeline-note timeline-note--error" role="alert">
+          {failureText}
+        </p>
+      )}
 
       {/* ---- 纵向节点时间线 ---- */}
       <ol className="timeline-list">
@@ -332,6 +389,15 @@ export function TaskTimeline({
           const stepState = stepStates[index] ?? "pending";
           const isActive = stepState === "active";
           const isLoopStep = step.loop;
+          // 节点用时：已结算的累计值 + 当前进行中这一段的实时值
+          const baseMs = stageTimings?.totals[step.stage] ?? 0;
+          const liveMs =
+            stageTimings?.activeStage === step.stage && stageTimings.activeStartedAt !== null
+              ? Math.max(0, now - stageTimings.activeStartedAt)
+              : 0;
+          const elapsedMs = baseMs + liveMs;
+          const showElapsed =
+            elapsedMs > 0 && (stepState === "done" || stepState === "active" || stepState === "failed");
 
           return (
             <li
@@ -356,6 +422,10 @@ export function TaskTimeline({
                   {/* 循环体标注：只在运行到循环阶段时出现，说明这是每轮重复的步骤 */}
                   {isLoopStep && inLoop && isActive && (
                     <span className="timeline-loop-tag">本轮</span>
+                  )}
+                  {/* 每个节点都显示已用秒数：进行中实时走，结束后保留每个节点总用时 */}
+                  {showElapsed && (
+                    <span className="timeline-time">{formatElapsed(elapsedMs)}</span>
                   )}
                 </span>
                 {/* 进行中的节点显示实时文案，其余显示静态说明 */}

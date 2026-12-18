@@ -147,6 +147,7 @@ export async function callVision(
   logger: Logger,
   timeoutMs = 20_000,
   systemPrompt = "你只根据给出的广告局部图做判断，并且只输出 JSON。",
+  maxTokens = 300,
 ): Promise<ChatResult> {
   const chatUrl = buildChatUrl(config.baseUrl);
   const startedAt = Date.now();
@@ -166,12 +167,12 @@ export async function callVision(
         messages: [
           {
             role: "system",
-            content: "你只根据给出的广告局部图做判断，并且只输出 JSON。",
+            content: systemPrompt,
           },
           { role: "user", content: parts },
         ],
         temperature: 0.1,
-        max_tokens: 300,
+        max_tokens: maxTokens,
       }),
     });
 

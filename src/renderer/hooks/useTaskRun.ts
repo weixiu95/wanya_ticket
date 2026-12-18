@@ -28,6 +28,23 @@ export interface TaskProgress {
   total: number;
   /** 阶段文案 */
   message: string;
+  /** 当前正在执行的节点 id（队列跨多个任务时用来切换时间线流程） */
+  skillId?: string;
+}
+
+/**
+ * 各节点用时统计（毫秒）。
+ * totals 存已经结束的各阶段累计用时；循环任务里同一阶段多轮会累加。
+ * 当前正在进行的阶段由 activeStage + activeStartedAt 实时计算，结束后并入 totals。
+ */
+export interface StageTimings {
+  totals: Partial<Record<RunStage, number>>;
+  activeStage: RunStage | null;
+  activeStartedAt: number | null;
+  /** 最后一次进入的阶段；结束后界面仍靠它保留所用时间和节点状态 */
+  lastStage: RunStage | null;
+  /** 最后执行的节点 id；结束后界面仍显示该节点的流程与用时 */
+  lastSkillId: string | null;
 }
 
 /** 钩子返回值 */
@@ -52,6 +69,8 @@ export interface UseTaskRunResult {
   lastResult: RunResult | null;
   /** 进度条下的备注，例如今天没有更多广告 */
   remarks: string[];
+  /** 每个节点累计用了多少秒 */
+  stageTimings: StageTimings;
   /** 错误信息 */
   error: string | null;
   /** 启动任务 */
@@ -77,6 +96,8 @@ function stageLabel(stage: RunStage): string {
       return "领取奖励";
     case "done":
       return "收尾";
+    case "home":
+      return "回到首页";
     default:
       return "运行中";
   }
@@ -104,9 +125,53 @@ export function useTaskRun(): UseTaskRunResult {
   const [lastResult, setLastResult] = useState<RunResult | null>(null);
   const [remarks, setRemarks] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [stageTimings, setStageTimings] = useState<StageTimings>({
+    totals: {},
+    activeStage: null,
+    activeStartedAt: null,
+    lastStage: null,
+    lastSkillId: null,
+  });
 
   // 组件是否已卸载，防止异步回调在卸载后 setState
   const mountedRef = useRef(true);
+
+  /** 用时统计的实时值；进度事件很密，放 ref 里累加，再一次性同步到 state */
+  const timingsRef = useRef<StageTimings>({
+    totals: {},
+    activeStage: null,
+    activeStartedAt: null,
+    lastStage: null,
+    lastSkillId: null,
+  });
+
+  /** 把 ref 里的最新用时同步给界面 */
+  const publishTimings = (): void => {
+    const current = timingsRef.current;
+    setStageTimings({
+      totals: { ...current.totals },
+      activeStage: current.activeStage,
+      activeStartedAt: current.activeStartedAt,
+      lastStage: current.lastStage,
+      lastSkillId: current.lastSkillId,
+    });
+  };
+
+  /** 清空用时（开始新任务、切换技能、清除结果时调用） */
+  const resetTimings = (): void => {
+    timingsRef.current = { totals: {}, activeStage: null, activeStartedAt: null, lastStage: null, lastSkillId: null };
+    publishTimings();
+  };
+
+  /** 把当前阶段的这一段用时并入累计值 */
+  const finishActiveTiming = (now: number): void => {
+    const current = timingsRef.current;
+    if (current.activeStage && current.activeStartedAt !== null) {
+      const elapsed = Math.max(0, now - current.activeStartedAt);
+      current.totals[current.activeStage] = (current.totals[current.activeStage] ?? 0) + elapsed;
+      current.activeStartedAt = null;
+    }
+  };
 
   /* ------------------------------ 加载技能清单 ------------------------------ */
 
@@ -151,26 +216,52 @@ export function useTaskRun(): UseTaskRunResult {
           setLastResult(null);
           setRemarks([]);
           setError(null);
+          resetTimings();
           break;
 
-        case "progress":
+        case "progress": {
+          // 同一阶段内的多条进度文案不重置计时；阶段切换才结算上一段
+          const timings = timingsRef.current;
+          const switchedSkill = Boolean(event.skillId) && event.skillId !== timings.lastSkillId;
+          if (switchedSkill) {
+            // 队列切到下一个节点：时间线换成新节点的流程，用时从 0 重新统计
+            timings.totals = {};
+            timings.activeStage = event.stage;
+            timings.activeStartedAt = Date.now();
+            timings.lastStage = event.stage;
+            timings.lastSkillId = event.skillId ?? null;
+            publishTimings();
+          } else if (timings.activeStage !== event.stage) {
+            finishActiveTiming(Date.now());
+            timings.activeStage = event.stage;
+            timings.activeStartedAt = Date.now();
+            timings.lastStage = event.stage;
+            publishTimings();
+          }
           setProgress({
             stage: event.stage,
             current: event.current,
             total: event.total,
             message: event.message,
+            ...(event.skillId ? { skillId: event.skillId } : {}),
           });
           // 阶段结束后进度文案会被下一步盖住，备注要留在进度条下面
           if (event.message.includes("没有更多广告")) {
             setRemarks((prev) => (prev.includes(event.message) ? prev : [...prev, event.message]));
           }
           break;
+        }
 
         case "stopping":
           setState("stopping");
           break;
 
         case "finished":
+          // 把最后一段用时结算掉；lastStage 保留，结束后仍能显示各节点用了多少秒
+          finishActiveTiming(Date.now());
+          timingsRef.current.activeStage = null;
+          timingsRef.current.activeStartedAt = null;
+          publishTimings();
           setState("idle");
           setProgress(null);
           setLastResult({
@@ -200,6 +291,8 @@ export function useTaskRun(): UseTaskRunResult {
     setLastResult(null);
     setRemarks([]);
     setError(null);
+    setProgress(null);
+    resetTimings();
   }, []);
 
   const start = useCallback(
@@ -211,6 +304,7 @@ export function useTaskRun(): UseTaskRunResult {
 
       setError(null);
       setLastResult(null);
+      resetTimings();
       // 乐观置为 running，让按钮立刻变成「停止」，避免用户重复点击
       setState("running");
 
@@ -251,6 +345,7 @@ export function useTaskRun(): UseTaskRunResult {
     setLastResult(null);
     setProgress(null);
     setRemarks([]);
+    resetTimings();
   }, []);
 
   return {
@@ -263,6 +358,7 @@ export function useTaskRun(): UseTaskRunResult {
     state,
     progress,
     remarks,
+    stageTimings,
     lastResult,
     error,
     start,

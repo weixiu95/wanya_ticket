@@ -22,10 +22,12 @@ import type { DeviceService } from "../device/device-service";
 import { HumanPacer } from "../device/human";
 import type { TapPurpose } from "../safety/vote-guard";
 import type { AiConfigStore } from "../ai/config-store";
-import { decideWithAi, locateCloseInCrop, locateDonationTarget, resolveDecision } from "../ai/ai-decider";
-import { RouletteSkill, ROULETTE_SKILL_META } from "./idolchamp-roulette";
+import { decideWithAi, locateCloseInCrop, resolveDecision } from "../ai/ai-decider";
+import { cleanHome } from "./home-cleaner";
+import { classifyAdEntryWithAi } from "./ad-entry";
+import { DonationSkill } from "./idolchamp-donation";
+import { IDOLCHAMP_PACKAGE, RouletteSkill, ROULETTE_SKILL_META } from "./idolchamp-roulette";
 import {
-  DonationSkill,
   IDOLCHAMP_SKILL_METAS,
   MiniGameSkill,
   StarAdSkill,
@@ -64,6 +66,15 @@ export const AVAILABLE_SKILLS: SkillDescriptor[] = IDOLCHAMP_SKILL_METAS.map((me
   appName: "IdolChamp",
   packageName: meta.packageName,
 }));
+
+/** 真正会操作手机的技能：开始前要先确保 IdolChamp 首页没有弹层遮挡 */
+const CLEAN_HOME_SKILLS = new Set([
+  "idolchamp.roulette",
+  "idolchamp.star-ad",
+  "idolchamp.donation",
+  "idolchamp.minigame",
+  "idolchamp.star-exchange",
+]);
 
 /**
  * 任务执行器。
@@ -166,31 +177,26 @@ export class TaskRunner {
     });
 
     /**
-     * 拟人化节奏控制器。
+     * 拟人化节奏控制器（六个节点任务共用）。
      *
-     * 这是用户明确要求的「点击前后加 1–6 秒随机延迟」的落地处：
-     * 所有点击前后的普通等待由 HumanPacer 控制在 0.5–3 秒，
-     * 并每 8~15 次动作插入一次 6–15 秒停顿。
+     * 规则按用户最新要求：
+     *   - 每个动作（点击/上滑/下滑/输入/收键盘）后随机停 0.5~1.5 秒；
+     *   - 累计 8~15 个动作时，这一次停顿改为 2~7 秒长停顿，
+     *     随后计数清零并重新抽取间隔。
      */
     const pacer = new HumanPacer();
     const driver = this.devices.getDriver();
 
     try {
       /**
-       * 拟人化点击：点击前延迟 → 点击 → 点击后延迟。
+       * 拟人化点击：点击 → 动作后随机停顿。
        *
-       * 点击前后普通等待按用户要求随机在 0.5–3 秒内。
+       * 点击本身立即执行（不再在点击前额外空等，避免叠加模型响应后太长），
+       * 点击后由 HumanPacer.afterAction() 停 0.5~1.5 秒；累计到 8~15 个动作时
+       * 这一次换成 2~7 秒长停顿并清零重抽。
        *
-       * 为什么封装成方法：
-       * 改造前项目里有 12 个点击点，其中 3 个完全没有延迟、4 个只有点击后延迟，
-       * pacer.beforeAction() 从未被调用——用户要求的点击前延迟和走神停顿
-       * 实际上都不存在。封装后任何新增点击都自动带上完整序列。
-       *
-       * 三步顺序的意义：
-       * 1. beforeAction() 内部会递增动作计数，到达 8~15 次的倍数时
-       *    先插入一次 6~15 秒走神停顿，再睡 0.5~3 秒。
-       * 2. 点击本身带坐标抖动（由 jitterPoint 在调用方已处理）。
-       * 3. afterAction() 再睡 0.5~3 秒，避免动作之间无谓拖延。
+       * 封装成方法是为了让所有新增点击都自动带上同一套节奏，
+       * 不会出现某个点击点漏掉延迟、或各写一套不同数值的问题。
        *
        * @returns false 表示被用户中止，调用方应立即停止任务
        */
@@ -205,30 +211,18 @@ export class TaskRunner {
         }
 
         const startedAt = Date.now();
-
-        // 第一步：点击前延迟（含走神停顿）
-        if (!(await pacer.beforeAction())) {
-          return false;
-        }
-        const beforeMs = Date.now() - startedAt;
-
         await driver.tap(params.serial, x, y, purpose);
 
         const afterStartedAt = Date.now();
         const ok = await pacer.afterAction();
         const afterMs = Date.now() - afterStartedAt;
 
-        /**
-         * 记录每次点击的实际延迟，用于验证「点击前后各 1–6 秒」真的生效。
-         * 这是排查拟人化是否起作用的最直接证据——不带这条日志时，
-         * 之前「beforeAction 从未被调用」的问题一整天都没被发现。
-         */
+        // 记录每次点击后的实际停顿，排查节奏是否生效
         logger.debug("human", "拟人化点击", {
           purpose,
           actionCount: pacer.getActionCount(),
-          beforeMs,
           afterMs,
-          totalMs: beforeMs + afterMs,
+          totalMs: Date.now() - startedAt,
         });
 
         return ok;
@@ -282,16 +276,6 @@ export class TaskRunner {
           }
         : undefined;
 
-      const aiDonation = this.aiConfig
-        ? async (png: Buffer, target: import("../ai/ai-decider").DonationVisionTarget) => {
-            if (this.stopRequested) {
-              return null;
-            }
-            const config = this.aiConfig?.load();
-            return config ? locateDonationTarget(config, png, target, logger) : null;
-          }
-        : undefined;
-
       const aiLook = this.aiConfig
         ? async (topPng: Buffer, bottomPng: Buffer) => {
             if (this.stopRequested) {
@@ -305,6 +289,26 @@ export class TaskRunner {
           }
         : undefined;
 
+      /**
+       * 广告入口画面识别：区分「正在寻找广告」「广告不足弹窗」「其它画面」。
+       * 受 VPN / 网络影响时点了观看并不代表广告已经开始，要用它来确认。
+       */
+      const aiAdEntry = this.aiConfig
+        ? async (png: Buffer) => {
+            if (this.stopRequested) {
+              return null;
+            }
+            const config = this.aiConfig?.load();
+            if (!config) {
+              return null;
+            }
+            return classifyAdEntryWithAi(config, png, logger);
+          }
+        : undefined;
+
+      /** 当前正在执行的技能 id；一次运行从某节点开始后会依次切换后续节点 */
+      let activeSkillId: string = params.skillId;
+
       /** 进度广播：把技能内部的阶段推进转发给界面 */
       const onProgress = (stage: string, current: number, total: number, message: string): void => {
         logger.info("runner", `进度: ${stage}`, { current, total, message });
@@ -314,6 +318,7 @@ export class TaskRunner {
           current,
           total,
           message,
+          skillId: activeSkillId,
         });
       };
 
@@ -353,7 +358,7 @@ export class TaskRunner {
         isStopped: () => this.stopRequested,
         ...(aiDecide ? { aiDecide } : {}),
         ...(aiLook ? { aiLook } : {}),
-        ...(aiDonation ? { aiDonation } : {}),
+        ...(aiAdEntry ? { aiAdEntry } : {}),
         onProgress,
       };
 
@@ -363,9 +368,60 @@ export class TaskRunner {
           break;
         }
 
+        // 队列换到下一个节点：同步进度事件里的技能 id，界面时间线随之切到这个节点的流程
+        activeSkillId = skillId;
+
         const stepName = AVAILABLE_SKILLS.find((item) => item.id === skillId)?.name ?? skillId;
         logger.info("runner", "开始节点", { skillId, stepName });
         onProgress("prepare", completed, params.maxSpins ?? 0, `开始：${stepName}`);
+
+        /**
+         * 进入 IdolChamp 后先确保首页干净：冷启动/回首页经常弹活动、签到弹层，
+         * 顶部蒙层会盖住「今日任務」三个图标。用截图判断图标是否完整可见，
+         * 不全就点顶部蒙层，最多点 3 次，干净了才开始执行这个节点。
+         * 占位节点不碰手机，不需要清理。
+         */
+        if (CLEAN_HOME_SKILLS.has(skillId)) {
+          try {
+            const foreground = await driver.getForegroundPackage(params.serial).catch(() => null);
+            if (foreground === IDOLCHAMP_PACKAGE) {
+              onProgress("prepare", completed, params.maxSpins ?? 0, "检查并清理首页弹层");
+              const cleaned = await cleanHome(
+                {
+                  screenshot: () => this.devices.screenshotBuffer(params.serial),
+                  humanTap,
+                  humanPause,
+                  isStopped: () => this.stopRequested,
+                  logger,
+                  dumpUiXml: () => driver.dumpUiXml(params.serial),
+                },
+                {
+                  onStatus: (message) =>
+                    onProgress("prepare", completed, params.maxSpins ?? 0, message),
+                },
+              );
+              if (cleaned.aborted) {
+                aborted = true;
+                break;
+              }
+              if (!cleaned.clean) {
+                logger.warn("runner", "清理首页弹层后今日任务图标仍不完整，继续执行", {
+                  skillId,
+                  taps: cleaned.taps,
+                });
+              }
+            }
+          } catch (error) {
+            logger.warn("runner", "清理首页弹层异常，继续执行任务", {
+              skillId,
+              reason: error instanceof Error ? error.message.slice(0, 80) : String(error),
+            });
+          }
+          if (this.stopRequested) {
+            aborted = true;
+            break;
+          }
+        }
 
         const step = await this.runSkill(skillId, params.maxSpins, deps);
         completed += step.completed;
@@ -464,6 +520,7 @@ export class TaskRunner {
         isStopped: deps.isStopped,
         ...(deps.aiDecide ? { aiDecide: deps.aiDecide } : {}),
         ...(deps.aiLook ? { aiLook: deps.aiLook } : {}),
+        ...(deps.aiAdEntry ? { aiAdEntry: deps.aiAdEntry } : {}),
         onProgress: (event) => {
           deps.onProgress?.(event.stage, event.current, event.total, event.message);
         },
@@ -490,7 +547,16 @@ export class TaskRunner {
         outcome = await new StarExchangeSkill(deps).run(maxSpins ?? 10);
         break;
       case "idolchamp.donation":
-        outcome = await new DonationSkill(deps).run(maxSpins ?? 5);
+        outcome = await new DonationSkill({
+          driver: deps.driver,
+          serial: deps.serial,
+          logger: deps.logger,
+          dumpUiXml: deps.dumpUiXml,
+          screenshot: () => this.devices.screenshotBuffer(deps.serial),
+          loadAiConfig: () => this.aiConfig?.load() ?? null,
+          isStopped: deps.isStopped,
+          ...(deps.onProgress ? { onProgress: deps.onProgress } : {}),
+        }).run();
         break;
       case "idolchamp.game-ticket":
       case "idolchamp.match-cards":

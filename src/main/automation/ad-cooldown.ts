@@ -5,6 +5,11 @@
  * 「免費獎勵影片無法連續觀看。請在15秒後再試一次。」
  * 秒数不固定。等了几秒再看，提示可能已经变成 10 秒、8 秒。
  * 这时还没进入广告，要点「确认」，再按提示里的秒数等完，然后重新点观看。
+ *
+ * 轮盘页还会出现不带弹窗的页面内倒计时：按钮下面写着「重試：N秒」
+ * （N 每次随机显示，可能是 4、13、27 等任意秒数），按钮点不动
+ * （或点了也没进广告）。这同样不是已经进入广告，必须先等完界面显示的
+ * 实际秒数再点，不能把这一下当成「处理广告」。
  */
 
 import type { UiNode } from "../../shared/api";
@@ -31,6 +36,13 @@ export interface CooldownActions {
 
 /** 连续观看被拦住时会出现的句子。单独的「再试一次」不够，避免把别的按钮认成冷却 */
 const COOLDOWN_PATTERN = /連續觀看|连续观看|獎勵影片|奖励影片|無法連續|无法连续/;
+
+/**
+ * 页面内倒计时：「重試：N秒」/「重试 N 秒」，N 是界面上随机显示的数字，
+ * 每次都要现场读取，不能写死。必须带「重試」且后面紧跟秒数，
+ * 避免把页面别的「4秒」当成冷却。
+ */
+const RETRY_COUNTDOWN_PATTERN = /重\s*[試试][\s:：]{0,4}(\d{1,3})\s*秒/;
 
 /**
  * 今天的广告额度用完。
@@ -69,15 +81,25 @@ function findConfirm(nodes: UiNode[]): UiNode | null {
  */
 export function readAdCooldown(nodes: UiNode[]): AdCooldown | null {
   const blob = nodes.map((node) => `${node.text} ${node.desc}`).join("\n");
-  if (!hanTest(COOLDOWN_PATTERN, blob)) {
-    return null;
+
+  if (hanTest(COOLDOWN_PATTERN, blob)) {
+    const matched = blob.match(/(\d{1,2})\s*秒/) ?? blob.match(/(\d{1,2})\s*seconds?/i);
+    const parsed = matched ? Number(matched[1]) : 15;
+    // 极少数情况会短暂显示 0 秒，按 1 秒处理；其余一律按界面显示的秒数
+    const seconds = parsed === 0 ? 1 : parsed >= 1 && parsed <= 600 ? parsed : 15;
+    return { seconds, confirm: findConfirm(nodes) };
   }
 
-  const matched = blob.match(/(\d{1,2})\s*秒/) ?? blob.match(/(\d{1,2})\s*seconds?/i);
-  const parsed = matched ? Number(matched[1]) : 15;
-  // 提示最多几十秒。读到 0 或特别大的数，就按常见的 15 秒
-  const seconds = parsed >= 1 && parsed <= 45 ? parsed : 15;
-  return { seconds, confirm: findConfirm(nodes) };
+  // 轮盘页按钮下面的「重試：N秒」：没有弹窗、没有确认按钮，只要等够秒数
+  const retry = blob.match(RETRY_COUNTDOWN_PATTERN);
+  if (retry?.[1]) {
+    // 秒数以界面此刻显示的数字为准，每次随机变化都要重新读
+    const parsed = Number(retry[1]);
+    const seconds = parsed === 0 ? 1 : parsed >= 1 && parsed <= 600 ? parsed : 15;
+    return { seconds, confirm: null };
+  }
+
+  return null;
 }
 
 /**
@@ -110,7 +132,7 @@ export async function dismissAdCooldown(
   }
 
   actions.logger.info("ad", "连续观看被拦住，还没进入广告", { seconds: cooldown.seconds });
-  actions.onStatus?.(`连续观看被拦住，等 ${cooldown.seconds} 秒后再试`);
+  actions.onStatus?.(`广告冷却中：等 ${cooldown.seconds} 秒后重试`);
 
   if (cooldown.confirm) {
     const x = Math.round(cooldown.confirm.x + cooldown.confirm.width / 2);
@@ -120,7 +142,10 @@ export async function dismissAdCooldown(
       return "aborted";
     }
   } else {
-    actions.logger.warn("ad", "看到冷却提示，但没有确认按钮，仍按秒数等待");
+    // 页面内倒计时（如轮盘页「重試：N秒」）：没有可点的确认按钮，按界面显示的秒数直接等
+    actions.logger.info("ad", "页面显示重试倒计时，不点按钮，按显示的秒数等待", {
+      seconds: cooldown.seconds,
+    });
   }
 
   // 多等 1 秒，避免刚到点就再点，提示又弹出来

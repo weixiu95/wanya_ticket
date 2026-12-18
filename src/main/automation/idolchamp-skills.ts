@@ -34,25 +34,18 @@ import type { UiNode } from "../../shared/api";
 import type { AdbDriver } from "../device/adb";
 import type { Logger } from "../core/logger";
 import type { TapPurpose } from "../safety/vote-guard";
-import type { DonationVisionTarget } from "../ai/ai-decider";
 import { VoteGuard } from "../safety/vote-guard";
 import { hanIncludes } from "../text/han";
 import { AdHandler, HOST_PACKAGE, leftHostApp, nodeCenter, parseUiNodes } from "./ad-handler";
 import { pageLooksLikeWebAd } from "./ad-layers";
 import { dismissAdCooldown, dismissNoMoreAds, NO_MORE_ADS_NOTICE } from "./ad-cooldown";
 import {
-  findContributeButton,
-  findDonateConfirm,
-  findDonationHeader,
-  findFirstCampaign,
-  findPinkDonationCard,
-  findStarInput,
-  looksLikeHome,
-  readOwnedStars,
-  showsDonationAmount,
-  toDonationAmount,
-} from "./donation-flow";
-import { decodePngRgba } from "./play-badge";
+  isAdActivityDescription,
+  NO_ADS_ERROR_MESSAGE,
+  waitForAdStart,
+  type AdEntryScreen,
+} from "./ad-entry";
+import { cleanHome, recoverHome } from "./home-cleaner";
 import {
   findFreeTab,
   findShopIcon,
@@ -94,8 +87,6 @@ export interface SkillDeps {
     intent: "close-ad" | "claim-reward" | "dismiss-popup",
     nodes: UiNode[],
   ) => Promise<{ x: number; y: number } | null>;
-  /** 明星捐赠限定关键词截图识别 */
-  aiDonation?: (png: Buffer, target: DonationVisionTarget) => Promise<{ target: DonationVisionTarget; x: number; y: number; value?: number; text: string } | null>;
   /** 看广告顶部和底部裁剪图 */
   aiLook?: (
     topPng: Buffer,
@@ -107,6 +98,8 @@ export interface SkillDeps {
     y: number;
     reason: string;
   } | null>;
+  /** 判断广告入口画面（正在寻找广告 / 广告不足 / 其它），配置了视觉模型时才注入 */
+  aiAdEntry?: (png: Buffer) => Promise<AdEntryScreen | null>;
   /** 进度回调 */
   onProgress?: (stage: string, current: number, total: number, message: string) => void;
 }
@@ -139,14 +132,21 @@ export interface SkillResult {
  * 点了观看之后先看有没有冷却弹窗。
  * 有的话点确认并等提示里的秒数，这一轮不能算已经进入广告。
  */
-async function waitIfAdCooldown(deps: SkillDeps): Promise<"none" | "waited" | "aborted"> {
+async function waitIfAdCooldown(
+  deps: SkillDeps,
+  progress?: { stage: string; current: number; total: number },
+): Promise<"none" | "waited" | "aborted"> {
   const nodes = await getNodes(deps);
   return dismissAdCooldown(nodes, {
     humanTap: deps.humanTap,
     humanPause: deps.humanPause,
     isStopped: deps.isStopped,
     logger: deps.logger,
-    onStatus: (message) => deps.onProgress?.("ad", 0, 1, message),
+    // 冷却提示属于「还没进入广告」：只在调用方给了当前节点信息时更新进度，
+    // 期间仍停在「点击观看广告 / 第 N 次」，不能提前跳到「处理广告」
+    onStatus: progress
+      ? (message) => deps.onProgress?.(progress.stage, progress.current, progress.total, message)
+      : undefined,
   });
 }
 
@@ -154,20 +154,29 @@ async function waitIfAdCooldown(deps: SkillDeps): Promise<"none" | "waited" | "a
  * 点观看后如果弹出「今天没有更多广告」，点确认。
  * 轮盘、星星广告、看广告拿游戏券都走这里，不把弹窗当成已经进入广告。
  */
-async function finishIfNoMoreAds(deps: SkillDeps): Promise<"none" | "exhausted" | "aborted"> {
+async function finishIfNoMoreAds(
+  deps: SkillDeps,
+  progress?: { stage: string; current: number; total: number },
+): Promise<"none" | "exhausted" | "aborted"> {
   const nodes = await getNodes(deps);
   return dismissNoMoreAds(nodes, {
     humanTap: deps.humanTap,
     humanPause: deps.humanPause,
     isStopped: deps.isStopped,
     logger: deps.logger,
-    onStatus: (message) => deps.onProgress?.("ad", 0, 1, message),
+    onStatus: progress
+      ? (message) => deps.onProgress?.(progress.stage, progress.current, progress.total, message)
+      : undefined,
   });
 }
 
 /** 额度用完就记备注并停掉当前技能，不记成失败 */
-async function stopIfNoMoreAds(deps: SkillDeps, result: SkillResult): Promise<boolean> {
-  const limited = await finishIfNoMoreAds(deps);
+async function stopIfNoMoreAds(
+  deps: SkillDeps,
+  result: SkillResult,
+  progress?: { stage: string; current: number; total: number },
+): Promise<boolean> {
+  const limited = await finishIfNoMoreAds(deps, progress);
   if (limited === "aborted") {
     result.aborted = true;
     return true;
@@ -598,7 +607,7 @@ export class StarAdSkill {
       if (round === 1) {
         this.deps.onProgress?.("open", round, maxRounds, "进入免费");
       }
-      if (await stopIfNoMoreAds(this.deps, result)) {
+      if (await stopIfNoMoreAds(this.deps, result, { stage: "spin", current: round, total: maxRounds })) {
         break;
       }
       const row = await this.findStarRow();
@@ -612,10 +621,10 @@ export class StarAdSkill {
         break;
       }
       if (!row) {
-        if (await stopIfNoMoreAds(this.deps, result)) {
+        if (await stopIfNoMoreAds(this.deps, result, { stage: "spin", current: round, total: maxRounds })) {
           break;
         }
-        const blocked = await waitIfAdCooldown(this.deps);
+        const blocked = await waitIfAdCooldown(this.deps, { stage: "spin", current: round, total: maxRounds });
         if (blocked === "aborted") {
           result.aborted = true;
           break;
@@ -636,29 +645,68 @@ export class StarAdSkill {
         break;
       }
 
-      /* ---- 处理这一支广告。关掉才算得到一颗星 ---- */
-      this.deps.onProgress?.("ad", round, maxRounds, "处理星星广告");
+      /* ---- 点了之后先确认广告真的进来了，再进入「处理广告」阶段 ---- */
       if (!(await humanPause(1_500))) {
         result.aborted = true;
         break;
       }
-      if (await stopIfNoMoreAds(this.deps, result)) {
-        break;
+
+      // 已经进入广告页就不用再查冷却/额度弹窗，直接处理广告
+      let enteredAd = false;
+      try {
+        const desc = await this.deps.driver.getForegroundWindowDescription(this.deps.serial);
+        enteredAd = isAdActivityDescription(desc);
+      } catch {
+        enteredAd = false;
       }
-      const cooled = await waitIfAdCooldown(this.deps);
-      if (cooled === "aborted") {
+
+      let adEntry: "ad" | "no-ads" | "timeout" | "aborted" = enteredAd ? "ad" : "timeout";
+      if (!enteredAd) {
+        if (await stopIfNoMoreAds(this.deps, result, { stage: "spin", current: round, total: maxRounds })) {
+          break;
+        }
+        const cooled = await waitIfAdCooldown(this.deps, { stage: "spin", current: round, total: maxRounds });
+        if (cooled === "aborted") {
+          result.aborted = true;
+          break;
+        }
+        if (cooled === "waited") {
+          cooldownHits += 1;
+          if (cooldownHits >= 4) {
+            logger.warn("skill", "连续观看一直被拦住，星星广告先停");
+            break;
+          }
+          round -= 1;
+          continue;
+        }
+
+        // 可能只是弹出「正在尋找最佳廣告，請再等一下!」或「抱歉。廣告不足。」，
+        // 这两种都还没进入广告，不能切到「处理广告」，更不能去领星星。
+        const entry = await waitForAdStart({
+          isStopped,
+          foregroundDescription: () => this.deps.driver.getForegroundWindowDescription(this.deps.serial),
+          dumpNodes: () => getNodes(this.deps),
+          ...(this.deps.screenshot ? { screenshot: this.deps.screenshot } : {}),
+          ...(this.deps.aiAdEntry ? { aiClassify: this.deps.aiAdEntry } : {}),
+          humanTap: this.deps.humanTap,
+          humanPause,
+          logger,
+          onStatus: (message) => this.deps.onProgress?.("spin", round, maxRounds, message),
+        });
+        adEntry = entry.state;
+      }
+
+      if (adEntry === "aborted") {
         result.aborted = true;
         break;
       }
-      if (cooled === "waited") {
-        cooldownHits += 1;
-        if (cooldownHits >= 4) {
-          logger.warn("skill", "连续观看一直被拦住，星星广告先停");
-          break;
-        }
-        round -= 1;
-        continue;
+      if (adEntry !== "ad") {
+        logger.warn("skill", "没有进入星星广告，任务在这里结束", { round, state: adEntry });
+        result.errorMessage = NO_ADS_ERROR_MESSAGE;
+        this.deps.onProgress?.("spin", round, maxRounds, NO_ADS_ERROR_MESSAGE);
+        break;
       }
+      this.deps.onProgress?.("ad", round, maxRounds, "处理星星广告");
 
       const adHandler = new AdHandler({
         driver: this.deps.driver,
@@ -694,6 +742,35 @@ export class StarAdSkill {
       cooldownHits = 0;
       if (outcome === "skipped" || outcome === "timeout") {
         logger.warn("skill", "这支星星广告没有关掉", { round, outcome });
+      }
+      if (outcome === "skipped") {
+        // 广告处理器关不掉广告时强制重启了应用：等冷启动完成、清掉再次出现的
+        // 启动弹层再继续，不然首页还没渲染好就去点商店图标，必然进不去商店。
+        const screenshot = this.deps.screenshot;
+        if (!screenshot) {
+          result.errorMessage = "重启应用后无法检查首页（缺少截图能力）";
+          break;
+        }
+        const recovered = await recoverHome(
+          {
+            foregroundPackage: () => this.deps.driver.getForegroundPackage(this.deps.serial).catch(() => null),
+            screenshot,
+            humanTap: this.deps.humanTap,
+            humanPause,
+            isStopped,
+            logger,
+          },
+          { onStatus: (message) => this.deps.onProgress?.("prepare", round, maxRounds, message) },
+        );
+        if (recovered === "aborted") {
+          result.aborted = true;
+          break;
+        }
+        if (recovered !== "ok") {
+          result.errorMessage = "重启应用后首页没有恢复，请检查手机后重试";
+          logger.error("skill", result.errorMessage, { round });
+          break;
+        }
       }
       if (outcome === "closed") {
         result.completed += 1;
@@ -740,9 +817,26 @@ export class StarAdSkill {
     return "returned";
   }
 
+  /** 前台是不是商店 Activity（比抓控件树快，也不受首页动画影响） */
+  private async isOnShopActivity(): Promise<boolean> {
+    try {
+      const desc = await this.deps.driver.getForegroundWindowDescription(this.deps.serial);
+      return /ShopActivity/i.test(desc);
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * 打开商店。
    * 已经在商店页就不再点右上角，避免点到商店页自己的关闭叉。
+   *
+   * 真机踩坑：广告关不掉重启应用后，首页活动弹层可能晚几秒才弹出来，
+   * 这时按比例点商店图标会落在弹层上（弹层被关掉，没进商店），
+   * 接着反复抓控件树又每个卡 13 秒。现在改成：
+   *   1. 先看前台是不是 ShopActivity，进入即成功，不再依赖控件树；
+   *   2. 没有进入就清理首页弹层后再点一次；
+   *   3. 只在两次点击都没进入时才抓一次控件树兜底。
    */
   private async openShop(): Promise<boolean | "aborted"> {
     const { logger, humanPause, isStopped } = this.deps;
@@ -750,44 +844,82 @@ export class StarAdSkill {
     if (hosted === "aborted" || hosted === false) {
       return hosted;
     }
-    let nodes = await getNodes(this.deps);
-    if (hosted === "returned" && pageLooksLikeWebAd(nodes)) {
-      logger.warn("skill", "回到应用后还在广告页，先不点商店图标");
-      return false;
-    }
-    if (isShopPage(nodes)) {
-      logger.info("skill", "已经在商店页");
+    if (await this.isOnShopActivity()) {
+      logger.info("skill", "已经在商店页", { via: "activity" });
       return true;
     }
 
-    const icon = findShopIcon(nodes);
-    if (icon) {
-      const tapped = await tapNode(this.deps, icon, "open-earn-entry", "商店图标");
-      if (!tapped) {
-        return isStopped() ? "aborted" : false;
+    for (let clickTry = 1; clickTry <= 2; clickTry += 1) {
+      if (isStopped()) {
+        return "aborted";
       }
-    } else {
-      const size = await this.readScreenSize(nodes);
-      const point = shopIconPoint(size.width, size.height);
-      if (pointHitsVote(nodes, point.x, point.y)) {
-        logger.error("skill", "商店图标坐标压在投票按钮上，已放弃", point);
+      const nodes = await getNodes(this.deps);
+      if (hosted === "returned" && pageLooksLikeWebAd(nodes)) {
+        logger.warn("skill", "回到应用后还在广告页，先不点商店图标");
         return false;
       }
-      logger.info("skill", "按首页比例点击商店图标", point);
-      if (!(await this.deps.humanTap(point.x, point.y, "open-earn-entry"))) {
-        return "aborted";
-      }
-    }
-
-    // 商店页是静态列表，多等两轮，给页面切过来的时间。
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-      if (!(await humanPause(1_500))) {
-        return "aborted";
-      }
-      nodes = await getNodes(this.deps);
-      if (isShopPage(nodes)) {
-        logger.info("skill", "已进入商店");
+      if (isShopPage(nodes) || (await this.isOnShopActivity())) {
+        logger.info("skill", "已经在商店页");
         return true;
+      }
+
+      const icon = findShopIcon(nodes);
+      if (icon) {
+        const tapped = await tapNode(this.deps, icon, "open-earn-entry", "商店图标");
+        if (!tapped) {
+          return isStopped() ? "aborted" : false;
+        }
+      } else {
+        const size = await this.readScreenSize(nodes);
+        const point = shopIconPoint(size.width, size.height);
+        if (pointHitsVote(nodes, point.x, point.y)) {
+          logger.error("skill", "商店图标坐标压在投票按钮上，已放弃", point);
+          return false;
+        }
+        logger.info("skill", "按首页比例点击商店图标", point);
+        if (!(await this.deps.humanTap(point.x, point.y, "open-earn-entry"))) {
+          return "aborted";
+        }
+      }
+
+      // 先靠前台 Activity 快速确认是否已切到商店（首页有动画，dump 会卡十几秒）
+      let entered = false;
+      for (let attempt = 0; attempt < 7; attempt += 1) {
+        if (!(await humanPause(attempt < 2 ? 900 : 800))) {
+          return "aborted";
+        }
+        if (await this.isOnShopActivity()) {
+          entered = true;
+          break;
+        }
+      }
+      if (!entered) {
+        // 有些版本的商店可能在主 Activity 内；抓一次控件树兜底确认
+        const probe = await getNodes(this.deps);
+        if (isShopPage(probe)) {
+          entered = true;
+        }
+      }
+      if (entered) {
+        logger.info("skill", "已进入商店", { clickTry });
+        return true;
+      }
+
+      if (clickTry >= 2) {
+        break;
+      }
+      logger.warn("skill", "点击商店图标后未进入商店，清理首页弹层后重试", { clickTry });
+      if (this.deps.screenshot) {
+        const cleaned = await cleanHome({
+          screenshot: this.deps.screenshot,
+          humanTap: this.deps.humanTap,
+          humanPause,
+          isStopped,
+          logger,
+        });
+        if (cleaned.aborted) {
+          return "aborted";
+        }
       }
     }
 
@@ -982,429 +1114,6 @@ export class StarExchangeSkill {
       aborted: result.aborted,
     });
     return result;
-  }
-}
-
-/* -------------------------------------------------------------------------- */
-/*                         任务 5：明星捐赠                                    */
-/* -------------------------------------------------------------------------- */
-
-/**
- * 明星捐赠。
- *
- * 首页一直往下滑，到底才有「明星捐赠」。
- * 点第一个专区，再往下滑到贡献区域。
- * 黄星数量按「我的 CHAMSIM」读取，填不超过它的最大 5 的倍数，
- * 点贡献，弹出不可回收提示后点确认。
- */
-export class DonationSkill {
-  private readonly deps: SkillDeps;
-  private campaignVisionAttempted = false;
-
-  constructor(deps: SkillDeps) {
-    this.deps = deps;
-  }
-
-  /**
-   * 执行捐赠。
-   * 数量不看任务次数，只看页面上当前的黄星。
-   */
-  async run(_amount?: number): Promise<SkillResult> {
-    const { logger, isStopped } = this.deps;
-    const result: SkillResult = { completed: 0, gained: 0, aborted: false };
-
-    logger.info("skill", "开始捐赠任务");
-    this.deps.onProgress?.("prepare", 0, 1, "往下滑到明星捐赠");
-
-    const ready = await this.settleOnHome();
-    if (ready === "aborted") {
-      result.aborted = true;
-      return result;
-    }
-
-    const opened = await this.openFirstCampaign();
-    if (opened === "aborted") {
-      result.aborted = true;
-      return result;
-    }
-    if (!opened) {
-      result.errorMessage = "首页滑到底也没有找到明星捐赠，请确认手机停在 IdolChamp 首页";
-      logger.error("skill", result.errorMessage);
-      return result;
-    }
-
-    if (isStopped()) {
-      result.aborted = true;
-      return result;
-    }
-
-    this.deps.onProgress?.("spin", 0, 1, "滑到贡献区域");
-    const area = await this.revealContributeArea();
-    if (area === "aborted") {
-      result.aborted = true;
-      return result;
-    }
-    if (!area) {
-      result.errorMessage = "这个捐赠专区里没有找到贡献区域";
-      logger.error("skill", result.errorMessage);
-      return result;
-    }
-
-    const stars = readOwnedStars(area);
-    const amount = stars === null ? null : toDonationAmount(stars);
-    logger.info("skill", "读取黄星", { stars, amount });
-    if (stars === null || amount === null) {
-      result.errorMessage = "没有读到「我的 CHAMSIM」上的黄星数量，已停止，不会随便填数字";
-      logger.error("skill", result.errorMessage);
-      return result;
-    }
-    if (amount < 5) {
-      result.notice = "黄色星星不足 5 颗，明星捐赠这一阶段结束";
-      logger.info("skill", result.notice, { stars });
-      this.deps.onProgress?.("done", 0, 1, result.notice);
-      return result;
-    }
-
-    this.deps.onProgress?.("ad", 0, 1, `黄星 ${stars} 颗，填入 ${amount}`);
-    const typed = await this.fillAmount(area, amount);
-    if (typed === "aborted") {
-      result.aborted = true;
-      return result;
-    }
-    if (!typed) {
-      result.errorMessage = `输入校验失败：期望 ${amount}。已停止，没有点贡献`;
-      logger.error("skill", result.errorMessage);
-      return result;
-    }
-
-    this.deps.onProgress?.("reward", 0, 1, "点击贡献");
-    const confirmed = await this.submitContribution();
-    if (confirmed === "aborted") {
-      result.aborted = true;
-      return result;
-    }
-    if (!confirmed) {
-      result.errorMessage = "点了贡献之后没有出现确认弹窗，捐赠没有提交";
-      logger.error("skill", result.errorMessage);
-      return result;
-    }
-
-    result.completed = 1;
-    logger.info("skill", "捐赠已确认", { stars, amount });
-    this.deps.onProgress?.("done", 1, 1, `已捐出 ${amount} 颗黄星`);
-    return result;
-  }
-
-  /** 商店页先返回。已经在首页或捐赠列表上就不再返回 */
-  private async settleOnHome(): Promise<boolean | "aborted"> {
-    const nodes = await getNodes(this.deps);
-    if (looksLikeHome(nodes) || findDonationHeader(nodes)) {
-      return true;
-    }
-    if (!isShopPage(nodes)) {
-      return true;
-    }
-    this.deps.logger.info("skill", "还在商店页，先返回首页");
-    await this.deps.driver.back(this.deps.serial);
-    if (!(await this.deps.humanPause(1_200))) {
-      return "aborted";
-    }
-    return true;
-  }
-
-  /**
-   * 往下翻，直到第一个捐赠专区可以点。
-   * 有文字就点文字节点；界面树是空的，就按截图上的粉色卡片点。
-   */
-  private async openFirstCampaign(): Promise<boolean | "aborted"> {
-    const { logger } = this.deps;
-    let nodes = await getNodes(this.deps);
-
-    for (let swipe = 0; swipe < 10; swipe += 1) {
-      const opened = await this.openCampaignOnScreen(nodes);
-      if (opened !== null) {
-        return opened;
-      }
-      if (findDonationHeader(nodes)) {
-        logger.info("skill", "看到明星捐赠，卡片还在下面，再滑一点");
-      }
-      if (!(await this.scrollDown())) {
-        return "aborted";
-      }
-      nodes = await getNodes(this.deps);
-    }
-
-    // 第十次滚动后仍未命中时只补一次最终检测，不再次请求视觉模型。
-    const last = await this.openCampaignOnScreen(nodes);
-    if (last !== null) {
-      return last;
-    }
-    logger.warn("skill", "滑了多屏仍没有明星捐赠");
-    return false;
-  }
-
-  /**
-   * 当前这一屏有没有第一个专区。
-   * 返回 null 表示还没看到，调用方继续往下翻。
-   */
-  private async openCampaignOnScreen(nodes: UiNode[]): Promise<boolean | "aborted" | null> {
-    const card = findFirstCampaign(nodes);
-    if (card) {
-      const centerX = Math.round(card.x + card.width / 2);
-      const centerY = Math.round(card.y + card.height / 2);
-      if (pointHitsVote(nodes, centerX, centerY)) {
-        this.deps.logger.error("skill", "第一张卡片压在投票按钮上，已停止");
-        return false;
-      }
-      this.deps.onProgress?.("open", 0, 1, "打开第一个捐赠专区");
-      const tapped = await tapNode(this.deps, card, "open-earn-entry", "第一个捐赠专区");
-      if (!tapped) {
-        return this.deps.isStopped() ? "aborted" : false;
-      }
-      if (!(await this.deps.humanPause(1_800))) {
-        return "aborted";
-      }
-      return true;
-    }
-
-    // 界面上还有别的文字、又不是捐赠标题时，不要拿粉色块乱点。
-    // 只有整页读不到字，或者已经看到「明星捐赠」但卡片文字不在节点里，才看截图。
-    const readable = nodes.some((node) => `${node.text}${node.desc}`.trim().length > 1);
-    const header = findDonationHeader(nodes);
-    // 本地粉色卡片定位不需要网络；先用截图规则，避免每次翻屏都等待模型。
-    const point = await this.findPinkCard();
-    if (point && (!header || point.y >= header.y + header.height)) {
-      if (pointHitsVote(nodes, point.x, point.y)) {
-        this.deps.logger.error("skill", "粉色卡片定位点压在投票按钮上，已停止");
-        return false;
-      }
-      this.deps.logger.info("skill", "本地截图规则定位到第一张捐赠专区", point);
-      this.deps.onProgress?.("open", 0, 1, "打开第一个捐赠专区");
-      const tapped = await this.deps.humanTap(point.x, point.y, "open-earn-entry");
-      if (!tapped) {
-        return this.deps.isStopped() ? "aborted" : false;
-      }
-      if (!(await this.deps.humanPause(1_800))) {
-        return "aborted";
-      }
-      return true;
-    }
-
-    // 网络模型只允许对本轮入口截图调用一次，失败后继续本地滚动识别，不重复等超时。
-    if (this.deps.aiDonation && !this.campaignVisionAttempted && (!readable || header)) {
-      this.campaignVisionAttempted = true;
-      const visionPoint = await this.findDonationTarget("campaign");
-      if (visionPoint) {
-        this.deps.logger.info("skill", "模型识别到第一个捐赠专区", { text: visionPoint.text });
-        if (!(await this.deps.humanTap(visionPoint.x, visionPoint.y, "open-earn-entry"))) {
-          return this.deps.isStopped() ? "aborted" : false;
-        }
-        if (!(await this.deps.humanPause(1_800))) {
-          return "aborted";
-        }
-        return true;
-      }
-    }
-
-    return null;
-  }
-
-  /** 仅在规则定位失败时调用配置的大模型，避免每一屏产生 OCR 成本。 */
-  private async findDonationTarget(target: DonationVisionTarget): Promise<{ target: DonationVisionTarget; x: number; y: number; value?: number; text: string } | null> {
-    if (!this.deps.aiDonation || !this.deps.screenshot) {
-      return null;
-    }
-    try {
-      return await this.deps.aiDonation(await this.deps.screenshot(), target);
-    } catch (error) {
-      this.deps.logger.debug("skill", "捐赠目标模型识别失败", { target, reason: error instanceof Error ? error.message.slice(0, 60) : String(error) });
-      return null;
-    }
-  }
-
-  /** 截一张图，找左边那张大粉色捐赠卡。没有截图能力时返回 null */
-  private async findPinkCard(): Promise<{ x: number; y: number } | null> {
-    if (!this.deps.screenshot) {
-      return null;
-    }
-    try {
-      const png = await this.deps.screenshot();
-      const image = decodePngRgba(png);
-      if (!image) {
-        return null;
-      }
-      return findPinkDonationCard(image);
-    } catch (error) {
-      this.deps.logger.debug("skill", "截图里没有认出捐赠卡片", {
-        reason: error instanceof Error ? error.message.slice(0, 60) : String(error),
-      });
-      return null;
-    }
-  }
-
-  /** 专区详情里继续往下，直到贡献输入框和黄星数量都出现 */
-  private async revealContributeArea(): Promise<UiNode[] | "aborted" | null> {
-    let nodes = await getNodes(this.deps);
-    for (let swipe = 0; swipe < 10; swipe += 1) {
-      if (findStarInput(nodes) && readOwnedStars(nodes) !== null) {
-        return nodes;
-      }
-      if (this.deps.aiDonation && this.deps.screenshot) {
-        const inputHit = findStarInput(nodes) ? null : await this.findDonationTarget("input");
-        const starsHit = readOwnedStars(nodes) !== null ? null : await this.findDonationTarget("owned-stars");
-        if (inputHit || starsHit) {
-          nodes = [
-            ...nodes,
-            ...(inputHit ? [this.visionNode(inputHit, "android.widget.EditText")] : []),
-            ...(starsHit?.value !== undefined ? [this.visionNode({ ...starsHit, text: `我的 CHAMSIM ★ ${starsHit.value}` }, "android.widget.TextView")] : []),
-          ];
-          if (findStarInput(nodes) && readOwnedStars(nodes) !== null) {
-            return nodes;
-          }
-        }
-      }
-      if (!(await this.scrollDown())) {
-        return "aborted";
-      }
-      nodes = await getNodes(this.deps);
-    }
-    if (findStarInput(nodes) && readOwnedStars(nodes) !== null) {
-      return nodes;
-    }
-    if (this.deps.aiDonation && this.deps.screenshot) {
-      const inputHit = findStarInput(nodes) ? null : await this.findDonationTarget("input");
-      const starsHit = readOwnedStars(nodes) !== null ? null : await this.findDonationTarget("owned-stars");
-      if (inputHit || starsHit) {
-        nodes = [
-          ...nodes,
-          ...(inputHit ? [this.visionNode(inputHit, "android.widget.EditText")] : []),
-          ...(starsHit?.value !== undefined ? [this.visionNode({ ...starsHit, text: `我的 CHAMSIM ★ ${starsHit.value}` }, "android.widget.TextView")] : []),
-        ];
-      }
-    }
-    return findStarInput(nodes) && readOwnedStars(nodes) !== null ? nodes : null;
-  }
-
-  /** 将模型定位结果转为内部节点，复用既有输入和点击校验流程。 */
-  private visionNode(hit: { x: number; y: number; text: string }, className: string): UiNode {
-    return {
-      index: -1,
-      text: hit.text,
-      desc: "",
-      resourceId: "",
-      className,
-      clickable: true,
-      selected: false,
-      enabled: true,
-      x: hit.x - 30,
-      y: hit.y - 30,
-      width: 60,
-      height: 60,
-      depth: 0,
-    };
-  }
-
-  /**
-   * 点输入框，填入数量，再核对画面上出现了这个数字。
-   * 对不上就不点贡献。
-   */
-  private async fillAmount(nodes: UiNode[], amount: number): Promise<boolean | "aborted"> {
-    const { logger, humanPause } = this.deps;
-    const input = findStarInput(nodes);
-    if (!input) {
-      return false;
-    }
-    const tapped = await tapNode(this.deps, input, "claim-reward", "黄星输入框");
-    if (!tapped) {
-      return this.deps.isStopped() ? "aborted" : false;
-    }
-    if (!(await humanPause(800))) {
-      return "aborted";
-    }
-
-    await this.deps.driver.clearText(this.deps.serial);
-    if (!(await humanPause(400))) {
-      return "aborted";
-    }
-    await this.deps.driver.inputText(this.deps.serial, String(amount));
-    if (!(await humanPause(1_200))) {
-      return "aborted";
-    }
-
-    const after = await getNodes(this.deps);
-    const shown = showsDonationAmount(after, amount);
-    logger.info("skill", "核对输入", { amount, shown });
-    return shown;
-  }
-
-  /** 点贡献，等不可回收提示，再点确认 */
-  private async submitContribution(): Promise<boolean | "aborted"> {
-    const { logger, humanPause } = this.deps;
-    let nodes = await getNodes(this.deps);
-    let button = findContributeButton(nodes);
-    if (!button && this.deps.aiDonation) {
-      const hit = await this.findDonationTarget("contribute");
-      if (hit) {
-        button = this.visionNode(hit, "android.widget.Button");
-      }
-    }
-    if (!button) {
-      logger.warn("skill", "没有找到贡献按钮");
-      return false;
-    }
-    const tapped = await tapNode(this.deps, button, "claim-reward", "贡献");
-    if (!tapped) {
-      return this.deps.isStopped() ? "aborted" : false;
-    }
-
-    for (let attempt = 0; attempt < 4; attempt += 1) {
-      if (!(await humanPause(1_200))) {
-        return "aborted";
-      }
-      nodes = await getNodes(this.deps);
-      let confirm = findDonateConfirm(nodes);
-      if (!confirm && this.deps.aiDonation) {
-        // 控件树可能完全读不到弹窗文字；视觉识别必须同时确认不可回收提示和确认按钮。
-        const hit = await this.findDonationTarget("confirm");
-        if (hit) {
-          confirm = this.visionNode(hit, "android.widget.Button");
-        }
-      }
-      if (!confirm) {
-        continue;
-      }
-      const ok = await tapNode(this.deps, confirm, "claim-reward", "确认捐赠");
-      if (!ok) {
-        return this.deps.isStopped() ? "aborted" : false;
-      }
-      if (!(await humanPause(1_200))) {
-        return "aborted";
-      }
-      return true;
-    }
-    return false;
-  }
-
-  /** 手指向下拖，页面内容往上走，用来看下面的区块 */
-  private async scrollDown(): Promise<boolean> {
-    const size = await this.readScreen();
-    const x = Math.round(size.width * 0.5);
-    const fromY = Math.round(size.height * 0.78);
-    const toY = Math.round(size.height * 0.34);
-    await this.deps.driver.swipe(this.deps.serial, x, fromY, x, toY, 480);
-    return this.deps.humanPause(900);
-  }
-
-  private async readScreen(): Promise<{ width: number; height: number }> {
-    try {
-      const spec = await this.deps.driver.getSpec(this.deps.serial);
-      if (spec.width > 200 && spec.height > 200) {
-        return { width: spec.width, height: spec.height };
-      }
-    } catch {
-      // 读不到尺寸时用这台手机的实测分辨率
-    }
-    return { width: 1236, height: 2664 };
   }
 }
 

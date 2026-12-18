@@ -1,0 +1,243 @@
+/**
+ * 广告入口等待测试：受 VPN/网络影响时，点了观看并不代表已经进入广告。
+ * 覆盖：正在找广告提示、广告不足弹窗、已进入广告 Activity、超时判定。
+ */
+
+import assert from "node:assert/strict";
+import { createSuite } from "./helpers/assert";
+import {
+  isAdActivityDescription,
+  NO_ADS_ERROR_MESSAGE,
+  readAdEntryHint,
+  waitForAdStart,
+  type AdStartDeps,
+} from "../src/main/automation/ad-entry";
+import { encodePngRgba, type RgbaImage } from "../src/main/automation/image-util";
+import type { UiNode } from "../src/shared/api";
+import type { Logger } from "../src/main/core/logger";
+
+const suite = createSuite("ad-entry.test.ts");
+const { test } = suite;
+
+function node(text: string, x = 100, y = 100, width = 300, height = 80): UiNode {
+  return {
+    index: 0,
+    text,
+    desc: "",
+    resourceId: "",
+    className: "android.widget.TextView",
+    clickable: true,
+    x,
+    y,
+    width,
+    height,
+  };
+}
+
+function shot(width = 100, height = 200): Buffer {
+  const image: RgbaImage = {
+    width,
+    height,
+    data: new Uint8Array(width * height * 4).fill(255),
+  };
+  return encodePngRgba(image);
+}
+
+const silentLogger = {
+  debug: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+} as unknown as Logger;
+
+function baseDeps(overrides: Partial<AdStartDeps>): AdStartDeps {
+  let clock = 0;
+  return {
+    isStopped: () => false,
+    foregroundDescription: async () => "Window{abc u0 com.nwz.ichampclient/.MainActivity}",
+    humanTap: async () => true,
+    humanPause: async (ms?: number) => {
+      clock += ms ?? 800;
+      return true;
+    },
+    logger: silentLogger,
+    now: () => clock,
+    maxWaitMs: 30_000,
+    ...overrides,
+  };
+}
+
+test("「正在尋找最佳廣告，請再等一下!」识别为找广告，不是广告不足", () => {
+  const hint = readAdEntryHint([node("正在尋找最佳廣告，請再等一下!")]);
+  assert.ok(hint);
+  assert.equal(hint.state, "searching");
+  assert.equal(hint.confirm, null);
+});
+
+test("简体「正在寻找最佳广告，请再等一下！」同样识别", () => {
+  const hint = readAdEntryHint([node("正在寻找最佳广告，请再等一下！")]);
+  assert.ok(hint);
+  assert.equal(hint.state, "searching");
+});
+
+test("「抱歉。廣告不足。請在幾分鐘後再試一次。」识别为广告不足并带确认按钮", () => {
+  const hint = readAdEntryHint([
+    node("抱歉。廣告不足。請在幾分鐘後再試一次。"),
+    node("確認", 300, 1200, 500, 140),
+  ]);
+  assert.ok(hint);
+  assert.equal(hint.state, "insufficient");
+  assert.ok(hint.confirm);
+  assert.equal(hint.confirm.text, "確認");
+});
+
+test("普通轮盘页面文字不是找广告也不是广告不足", () => {
+  assert.equal(
+    readAdEntryHint([node("觀看廣告並玩輪盤。"), node("重試：4秒")]),
+    null,
+  );
+});
+
+test("前台是广告 Activity 时立即判定已进入广告，不截图不点击", () => {
+  assert.equal(
+    isAdActivityDescription("Window{20c5a01 u0 com.nwz.ichampclient/com.fyber.inneractive.sdk.activities.InneractiveFullscreenAdActivity}"),
+    true,
+  );
+  assert.equal(
+    isAdActivityDescription("Window{abc u0 com.nwz.ichampclient/.MainActivity}"),
+    false,
+  );
+});
+
+test("Unity 广告页 FullScreenWebViewDisplay 也判为已进入广告", () => {
+  assert.equal(
+    isAdActivityDescription(
+      "Window{a38774c u0 com.nwz.ichampclient/com.unity3d.ads.adplayer.FullScreenWebViewDisplay}",
+    ),
+    true,
+  );
+});
+
+test("一直在找广告、从未进广告：超时返回 timeout，不会被当成已进入广告", async () => {
+  let taps = 0;
+  let visionCalls = 0;
+  const result = await waitForAdStart(
+    baseDeps({
+      maxWaitMs: 5_000,
+      screenshot: async () => shot(),
+      aiClassify: async () => {
+        visionCalls += 1;
+        return { state: "searching", confirm: null };
+      },
+      humanTap: async () => {
+        taps += 1;
+        return true;
+      },
+    }),
+  );
+  assert.equal(result.state, "timeout");
+  assert.equal(taps, 0, "找广告阶段不能乱点");
+  assert.ok(visionCalls >= 1, "应至少做过一次画面识别");
+});
+
+test("画面识别到广告不足：点确认按钮后返回 no-ads，坐标按归一化换算", async () => {
+  const taps: Array<{ x: number; y: number }> = [];
+  const statuses: string[] = [];
+  const result = await waitForAdStart(
+    baseDeps({
+      screenshot: async () => shot(200, 400),
+      aiClassify: async () => ({ state: "insufficient", confirm: [500, 750] }),
+      humanTap: async (x, y) => {
+        taps.push({ x, y });
+        return true;
+      },
+      onStatus: (message) => statuses.push(message),
+    }),
+  );
+  assert.equal(result.state, "no-ads");
+  assert.equal(taps.length, 1);
+  assert.deepEqual(taps[0], { x: 100, y: 300 });
+  assert.ok(statuses.some((text) => text.includes("没有可播放的广告")));
+  assert.equal(NO_ADS_ERROR_MESSAGE, "无广告，建议更换节点再重试");
+});
+
+test("先出现找广告提示，随后才弹广告不足：识别为 no-ads 并关掉弹窗", async () => {
+  let call = 0;
+  const taps: Array<{ x: number; y: number }> = [];
+  const result = await waitForAdStart(
+    baseDeps({
+      screenshot: async () => shot(100, 200),
+      aiClassify: async () => {
+        call += 1;
+        if (call === 1) {
+          return { state: "searching", confirm: null };
+        }
+        return { state: "insufficient", confirm: [500, 500] };
+      },
+      humanTap: async (x, y) => {
+        taps.push({ x, y });
+        return true;
+      },
+    }),
+  );
+  assert.equal(result.state, "no-ads");
+  assert.ok(call >= 2);
+  assert.equal(taps.length, 1);
+  assert.deepEqual(taps[0], { x: 50, y: 100 });
+});
+
+test("未配置视觉模型时改用控件树识别广告不足并点确认", async () => {
+  const taps: Array<{ x: number; y: number }> = [];
+  const result = await waitForAdStart(
+    baseDeps({
+      dumpNodes: async () => [node("抱歉。廣告不足。請在幾分鐘後再試一次。"), node("確認", 200, 900, 400, 100)],
+      humanTap: async (x, y) => {
+        taps.push({ x, y });
+        return true;
+      },
+    }),
+  );
+  assert.equal(result.state, "no-ads");
+  assert.equal(taps.length, 1);
+  assert.deepEqual(taps[0], { x: 400, y: 950 });
+});
+
+test("视觉模型调用失败（中转超时/报错）时退回控件树，仍能识别广告不足并关弹窗", async () => {
+  const taps: Array<{ x: number; y: number }> = [];
+  const result = await waitForAdStart(
+    baseDeps({
+      screenshot: async () => shot(),
+      aiClassify: async () => {
+        throw new Error("relay timeout");
+      },
+      dumpNodes: async () => [node("抱歉。廣告不足。請在幾分鐘後再試一次。"), node("確認", 200, 900, 400, 100)],
+      humanTap: async (x, y) => {
+        taps.push({ x, y });
+        return true;
+      },
+    }),
+  );
+  assert.equal(result.state, "no-ads");
+  assert.equal(taps.length, 1);
+  assert.deepEqual(taps[0], { x: 400, y: 950 });
+});
+
+test("等待途中进入广告 Activity：返回 ad", async () => {
+  let calls = 0;
+  const result = await waitForAdStart(
+    baseDeps({
+      maxWaitMs: 10_000,
+      foregroundDescription: async () => {
+        calls += 1;
+        return calls >= 2
+          ? "Window{20c5a01 u0 com.nwz.ichampclient/com.fyber.inneractive.sdk.activities.InneractiveFullscreenAdActivity}"
+          : "Window{abc u0 com.nwz.ichampclient/.MainActivity}";
+      },
+      screenshot: async () => shot(),
+      aiClassify: async () => ({ state: "searching", confirm: null }),
+    }),
+  );
+  assert.equal(result.state, "ad");
+});
+
+void suite.run();

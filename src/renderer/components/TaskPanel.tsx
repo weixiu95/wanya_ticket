@@ -327,8 +327,10 @@ export function TaskPanel({
           progress={task.progress}
           plannedTotal={task.maxSpins}
           failed={Boolean(task.lastResult?.errorMessage)}
-          skillId={task.selectedSkillId}
+          skillId={task.progress?.skillId ?? task.stageTimings.lastSkillId ?? task.selectedSkillId}
           remarks={task.remarks}
+          stageTimings={task.stageTimings}
+          failureText={task.lastResult?.errorMessage ?? null}
         />
 
         {/* 错误提示 */}

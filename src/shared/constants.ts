@@ -54,17 +54,17 @@ export const DEVICE_POLL_INTERVAL_MS = 1_500;
 /** 设备离线后自动重连的最大尝试次数 */
 export const DEVICE_RECONNECT_MAX_ATTEMPTS = 3;
 
-/** 普通动作等待区间（毫秒）：按用户要求随机在 0.5–3 秒内 */
+/** 普通动作等待区间（毫秒）：按用户要求随机在 0.5–1.5 秒内 */
 export const HUMAN_DELAY_MIN_MS = 500;
-export const HUMAN_DELAY_MAX_MS = 3_000;
+export const HUMAN_DELAY_MAX_MS = 1_500;
 
-/** 普通动作等待的高斯参数：均值 1.75 秒、标准差 0.6 秒 */
-export const HUMAN_DELAY_MEAN_MS = 1_750;
-export const HUMAN_DELAY_SD_MS = 600;
+/** 普通动作等待的高斯参数：均值 1.0 秒、标准差 0.28 秒（裁剪到 0.5–1.5 秒） */
+export const HUMAN_DELAY_MEAN_MS = 1_000;
+export const HUMAN_DELAY_SD_MS = 280;
 
-/** 连续动作数达到随机阈值后插入的长停顿范围 */
-export const HUMAN_IDLE_MIN_MS = 6_000;
-export const HUMAN_IDLE_MAX_MS = 15_000;
+/** 连续动作数达到随机阈值后插入的长停顿范围：2–7 秒 */
+export const HUMAN_IDLE_MIN_MS = 2_000;
+export const HUMAN_IDLE_MAX_MS = 7_000;
 export const HUMAN_IDLE_ACTION_MIN = 8;
 export const HUMAN_IDLE_ACTION_MAX = 15;
 

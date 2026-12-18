@@ -29,6 +29,13 @@ import type { Logger } from "../core/logger";
 import { AdHandler, type AdOutcome } from "./ad-handler";
 import { parseUiNodes, nodeCenter, adStillOpen } from "./ad-handler";
 import { dismissAdCooldown, dismissNoMoreAds, NO_MORE_ADS_NOTICE } from "./ad-cooldown";
+import {
+  isAdActivityDescription,
+  NO_ADS_ERROR_MESSAGE,
+  waitForAdStart,
+  type AdEntryScreen,
+} from "./ad-entry";
+import { cleanHome, pickRouletteBlob, recoverHome, scanTaskIcons } from "./home-cleaner";
 import { VoteGuard, type TapPurpose } from "../safety/vote-guard";
 
 /* -------------------------------------------------------------------------- */
@@ -59,26 +66,6 @@ const IDS = {
   rewardConfirm: "id/btnOk",
 } as const;
 
-/**
- * 首页任务图标的像素定位参数。
- *
- * 扫描区间取屏幕高度的 62%~75%：实测图标位于 y≈1815~1900（约 68%~71%），
- * 区间收窄可避开上方横幅里的蓝色元素干扰。
- */
-const ICON_SCAN = {
-  /** 起始比例 */
-  yStartRatio: 0.62,
-  /** 结束比例 */
-  yEndRatio: 0.75,
-  /** 蓝色判定阈值 */
-  blueMin: 140,
-  blueRedGap: 50,
-  blueGreenGap: 20,
-  /** 簇最小宽度（像素），过滤噪声 */
-  minBlobWidth: 40,
-  /** 列活跃阈值 */
-  columnThreshold: 3,
-} as const;
 
 /** 单次任务的最大轮盘次数（App 内每日上限） */
 const MAX_SPINS_PER_RUN = 10;
@@ -139,6 +126,8 @@ export interface RouletteSkillDeps {
     y: number;
     reason: string;
   } | null>;
+  /** 判断广告入口画面（正在寻找广告 / 广告不足 / 其它），配置了视觉模型时才注入 */
+  aiAdEntry?: (png: Buffer) => Promise<AdEntryScreen | null>;
   /** 进度回调 */
   onProgress?: (event: RouletteProgress) => void;
 }
@@ -172,275 +161,6 @@ export interface RouletteResult {
 /* -------------------------------------------------------------------------- */
 /*                              像素定位工具                                   */
 /* -------------------------------------------------------------------------- */
-
-/** 一个蓝色像素簇 */
-interface BlueBlob {
-  cx: number;
-  cy: number;
-}
-
-/**
- * 在截图中扫描蓝色任务图标。
- *
- * 为什么需要像素定位：首页有轮播动画，`uiautomator dump` 会一直报
- * "could not get idle state"，连续重试 6 次全部失败。因此首页元素
- * 只能靠截图分析定位。
- *
- * @param png 截图 PNG 数据
- * @returns 按横坐标升序的蓝色簇
- */
-/**
- * 扫描结果：蓝色簇 + 图像尺寸。
- *
- * 返回宽度是必要的：pickRouletteBlob 需要判断「簇是否横向居中」，
- * 而「居中」必须相对于真实屏幕宽度。之前用硬编码 1236，
- * 换分辨率不同的手机就会误判。
- */
-export interface ScanResult {
-  /** 按横坐标升序的蓝色簇 */
-  blobs: BlueBlob[];
-  /** 截图宽度（像素） */
-  width: number;
-}
-
-/**
- * 在截图中扫描蓝色任务图标。
- *
- * 为什么需要像素定位：首页有轮播动画，`uiautomator dump` 会一直报
- * "could not get idle state"，连续重试 6 次全部失败。因此首页元素
- * 只能靠截图分析定位。
- *
- * @param png 截图 PNG 数据
- */
-export function scanTaskIcons(png: Buffer): ScanResult {
-  const img = decodePngRgba(png);
-  if (!img) {
-    return { blobs: [], width: 0 };
-  }
-
-  const { width, height, data } = img;
-  const yStart = Math.round(height * ICON_SCAN.yStartRatio);
-  const yEnd = Math.round(height * ICON_SCAN.yEndRatio);
-
-  const isBlue = (r: number, g: number, b: number): boolean =>
-    b > ICON_SCAN.blueMin && b - r > ICON_SCAN.blueRedGap && b - g > ICON_SCAN.blueGreenGap;
-
-  // 逐列统计蓝色像素
-  const columnHits = new Int32Array(width);
-  for (let y = yStart; y < yEnd; y += 1) {
-    const rowOffset = y * width * 4;
-    for (let x = 0; x < width; x += 1) {
-      const i = rowOffset + x * 4;
-      if (isBlue(data[i] ?? 0, data[i + 1] ?? 0, data[i + 2] ?? 0)) {
-        columnHits[x] = (columnHits[x] ?? 0) + 1;
-      }
-    }
-  }
-
-  // 合并连续活跃列成簇
-  const blobs: BlueBlob[] = [];
-  let runStart = -1;
-
-  const flush = (endX: number): void => {
-    if (runStart < 0) {
-      runStart = -1;
-      return;
-    }
-    if (endX - runStart < ICON_SCAN.minBlobWidth) {
-      runStart = -1;
-      return;
-    }
-
-    let minY = Number.POSITIVE_INFINITY;
-    let maxY = Number.NEGATIVE_INFINITY;
-    for (let y = yStart; y < yEnd; y += 1) {
-      const rowOffset = y * width * 4;
-      for (let x = runStart; x < endX; x += 1) {
-        const i = rowOffset + x * 4;
-        if (isBlue(data[i] ?? 0, data[i + 1] ?? 0, data[i + 2] ?? 0)) {
-          if (y < minY) minY = y;
-          if (y > maxY) maxY = y;
-          break;
-        }
-      }
-    }
-
-    blobs.push({
-      cx: Math.round((runStart + endX) / 2),
-      cy: Math.round((minY + maxY) / 2),
-    });
-    runStart = -1;
-  };
-
-  for (let x = 0; x < width; x += 1) {
-    if ((columnHits[x] ?? 0) > ICON_SCAN.columnThreshold) {
-      if (runStart < 0) {
-        runStart = x;
-      }
-    } else {
-      flush(x);
-    }
-  }
-  flush(width);
-
-  return { blobs: blobs.sort((a, b) => a.cx - b.cx), width };
-}
-
-/**
- * 从蓝色簇中挑出轮盘图标。
- *
- * 依据实测布局：今日任務区横向三张等宽卡片，
- * 顺序固定为 出勤（左） / 輪盤（中） / 玩遊戲（右）。
- *
- * ══ 这里修了一个会点错按钮的 bug ══
- * 原实现在「只找到 1 个簇」时直接返回它，理由是「只有一个那就是轮盘」。
- * 但实测日志里出现过 `blobCount: 1, x: 189`——189 是左侧「出勤」的位置，
- * 程序于是点了出勤卡片，永远打不开轮盘页。
- *
- * 现在改为：
- * - 恰好 3 个 → 取中间（最可靠）
- * - 2 个 → 取右边那个（左边已被识别为其他卡片）
- * - 只有 1 个 → 只有在它横向居中时才认为是轮盘，否则放弃
- *   （宁可失败也不点错，因为点错会打开别的页面，后续全部错乱）
- */
-export function pickRouletteBlob(
-  blobs: BlueBlob[],
-  screenWidth = 1236,
-): BlueBlob | null {
-  if (blobs.length === 0) {
-    return null;
-  }
-
-  // 三个图标：中间那个是轮盘
-  if (blobs.length >= 3) {
-    return blobs[Math.floor(blobs.length / 2)] ?? null;
-  }
-
-  // 两个图标：说明左侧有一张卡片没被识别，此时右侧那个更可能是轮盘
-  if (blobs.length === 2) {
-    return blobs[1] ?? null;
-  }
-
-  // 只有一个图标：必须确认它居中，否则很可能是「出勤」或「玩遊戲」
-  const only = blobs[0];
-  if (!only) {
-    return null;
-  }
-  const centerX = screenWidth / 2;
-  // 允许 ±12% 屏幕宽度的偏差
-  const tolerance = screenWidth * 0.12;
-  if (Math.abs(only.cx - centerX) <= tolerance) {
-    return only;
-  }
-  return null;
-}
-
-/* -------------------------------------------------------------------------- */
-/*                                PNG 解码                                     */
-/* -------------------------------------------------------------------------- */
-
-/**
- * 把 PNG 解码为 RGBA 像素。
- *
- * 只支持截图场景（8bit、非隔行、RGB 或 RGBA），
- * 遇到其它格式返回 null 由调用方降级。绝不抛异常打断任务。
- */
-function decodePngRgba(buf: Buffer): { width: number; height: number; data: Uint8Array } | null {
-  try {
-    if (buf.length < 8 || buf[0] !== 0x89 || buf[1] !== 0x50) {
-      return null;
-    }
-
-    let pos = 8;
-    let width = 0;
-    let height = 0;
-    let bitDepth = 0;
-    let colorType = 0;
-    const idat: Buffer[] = [];
-
-    while (pos + 8 <= buf.length) {
-      const len = buf.readUInt32BE(pos);
-      const type = buf.toString("ascii", pos + 4, pos + 8);
-      const body = buf.subarray(pos + 8, pos + 8 + len);
-
-      if (type === "IHDR") {
-        width = body.readUInt32BE(0);
-        height = body.readUInt32BE(4);
-        bitDepth = body[8] ?? 8;
-        colorType = body[9] ?? 6;
-      } else if (type === "IDAT") {
-        idat.push(body);
-      } else if (type === "IEND") {
-        break;
-      }
-
-      pos += 12 + len;
-    }
-
-    const channels = colorType === 6 ? 4 : colorType === 2 ? 3 : 0;
-    if (!channels || bitDepth !== 8 || idat.length === 0) {
-      return null;
-    }
-
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const zlib = require("node:zlib") as typeof import("node:zlib");
-    const raw = zlib.inflateSync(Buffer.concat(idat));
-
-    const stride = width * channels;
-    const out = Buffer.alloc(height * stride);
-    let prev = Buffer.alloc(stride);
-    let rp = 0;
-
-    // 逐行还原 PNG 过滤器
-    for (let y = 0; y < height; y += 1) {
-      const filter = raw[rp] ?? 0;
-      rp += 1;
-      const line = Buffer.from(raw.subarray(rp, rp + stride));
-      rp += stride;
-
-      for (let i = 0; i < stride; i += 1) {
-        const a = i >= channels ? (line[i - channels] ?? 0) : 0;
-        const b = prev[i] ?? 0;
-        const c = i >= channels ? (prev[i - channels] ?? 0) : 0;
-        let v = line[i] ?? 0;
-
-        if (filter === 1) {
-          v += a;
-        } else if (filter === 2) {
-          v += b;
-        } else if (filter === 3) {
-          v += (a + b) >> 1;
-        } else if (filter === 4) {
-          const p = a + b - c;
-          const pa = Math.abs(p - a);
-          const pb = Math.abs(p - b);
-          const pc = Math.abs(p - c);
-          v += pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
-        }
-
-        line[i] = v & 0xff;
-      }
-
-      line.copy(out, y * stride);
-      prev = line;
-    }
-
-    if (channels === 4) {
-      return { width, height, data: new Uint8Array(out) };
-    }
-
-    const rgba = new Uint8Array(width * height * 4);
-    for (let i = 0, j = 0; i < out.length; i += 3, j += 4) {
-      rgba[j] = out[i] ?? 0;
-      rgba[j + 1] = out[i + 1] ?? 0;
-      rgba[j + 2] = out[i + 2] ?? 0;
-      rgba[j + 3] = 255;
-    }
-    return { width, height, data: rgba };
-  } catch {
-    return null;
-  }
-}
 
 /* -------------------------------------------------------------------------- */
 /*                                 技能实现                                    */
@@ -530,6 +250,13 @@ export class RouletteSkill {
         consecutiveFailures += 1;
         logger.warn("roulette", "本次轮盘未完成", { spin, consecutiveFailures });
 
+        // 单轮已经给出明确失败原因（冷却连拦、重启后首页没恢复等）就直接停，
+        // 不再继续尝试下一轮，避免错误原因被后面的“已无广告”说明盖掉
+        if (this.result.errorMessage) {
+          logger.error("roulette", this.result.errorMessage);
+          break;
+        }
+
         if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
           this.result.errorMessage = `连续 ${consecutiveFailures} 次失败，已停止`;
           logger.error("roulette", this.result.errorMessage);
@@ -545,7 +272,11 @@ export class RouletteSkill {
     }
 
     // ---- 阶段 4：收尾 ----
-    this.emit("done", this.result.completed, maxSpins, "关闭轮盘");
+    // 明确失败时不要切到「收尾归还界面」节点，否则红叉会标到收尾上，
+    // 用户看不出实际是哪一步停下的
+    if (!this.result.errorMessage) {
+      this.emit("done", this.result.completed, maxSpins, "关闭轮盘");
+    }
     await this.closeRoulette();
 
     logger.info("roulette", "轮盘任务结束", {
@@ -602,35 +333,25 @@ export class RouletteSkill {
   /* ---------------------------------------------------------------------- */
 
   /**
-   * 关闭首页启动活动弹窗。
-   *
-   * 实测：每次冷启动会出现「IDOLCHAMP 10TH B-DAY」弹窗，
-   * 底部有「今天停止觀看」与「關閉」。
-   * 优先点前者，可让当天不再复现。
+   * 清理首页弹层：顶部蒙层点击 + 今日任务三个图标可见才算干净。
+   * 不再走 uiautomator dump（首页轮播动画会失败并卡十几秒），全部用截图判断。
    */
   private async dismissStartupPopup(): Promise<void> {
-    const nodes = await this.getNodes();
-    if (nodes.length === 0) {
-      // 首页轮播动画导致 dump 失败属于正常，此时认为无弹窗
-      this.deps.logger.info("roulette", "首页 UI 树不可用，跳过弹窗检查");
+    const cleaned = await cleanHome({
+      screenshot: this.deps.screenshot,
+      humanTap: this.deps.humanTap,
+      humanPause: this.deps.humanPause,
+      isStopped: this.deps.isStopped,
+      logger: this.deps.logger,
+      dumpUiXml: this.deps.dumpUiXml,
+    });
+    if (cleaned.aborted) {
       return;
     }
-
-    const mute = RouletteSkill.findById(nodes, IDS.popupMuteToday);
-    if (mute) {
-      const c = nodeCenter(mute);
-      this.deps.logger.info("roulette", "关闭活动弹窗（今天不再显示）");
-      await this.deps.humanTap(c.x, c.y, "dismiss-popup");
-      await this.deps.humanPause(1_500);
-      return;
-    }
-
-    const close = RouletteSkill.findById(nodes, IDS.popupClose);
-    if (close) {
-      const c = nodeCenter(close);
-      this.deps.logger.info("roulette", "关闭活动弹窗");
-      await this.deps.humanTap(c.x, c.y, "dismiss-popup");
-      await this.deps.humanPause(1_500);
+    if (!cleaned.clean) {
+      this.deps.logger.warn("roulette", "首页弹层未完全清理，继续尝试打开轮盘", {
+        taps: cleaned.taps,
+      });
     }
   }
 
@@ -641,24 +362,11 @@ export class RouletteSkill {
   /**
    * 打开轮盘弹窗。
    *
-   * 首页 UI 树不可用（轮播动画），因此用像素定位任务图标。
+   * 进入这里之前已经清过首页弹窗（确认过「今日任務」三个图标可见），
+   * 首页 UI 树抓取会因轮播动画快速失败，所以不再先 dump 一次，
+   * 直接截图按像素定位轮盘图标。
    */
   private async openRoulette(): Promise<boolean> {
-    // 先看是否已在轮盘页（例如上一轮没收尾）
-    let nodes = await this.getNodes();
-    if (RouletteSkill.findById(nodes, IDS.rouletteWheel)) {
-      this.deps.logger.info("roulette", "轮盘页面已打开");
-      return true;
-    }
-
-    // 处理可能残留的奖励弹窗（会盖住轮盘）
-    const rewardAmount = RouletteSkill.findById(nodes, IDS.rewardAmount);
-    if (rewardAmount || RouletteSkill.findById(nodes, IDS.rewardConfirm)) {
-      this.deps.logger.info("roulette", "检测到残留奖励弹窗，先关闭");
-      await this.claimReward();
-      await this.deps.humanPause(1_000);
-    }
-
     // 截图定位轮盘图标
     this.deps.logger.info("roulette", "截图定位轮盘图标");
     const shot = await this.deps.screenshot();
@@ -685,8 +393,8 @@ export class RouletteSkill {
 
     // 等待轮盘弹窗出现（最多约 10 秒）
     for (let i = 0; i < 5; i += 1) {
-      await this.deps.humanPause(1_800);
-      nodes = await this.getNodes();
+      await this.deps.humanPause(1_200);
+      const nodes = await this.getNodes();
       if (RouletteSkill.findById(nodes, IDS.rouletteWheel)) {
         this.deps.logger.info("roulette", "轮盘页面已打开");
         return true;
@@ -756,27 +464,13 @@ export class RouletteSkill {
       return false;
     }
 
-    const jc = nodeCenter(joinBtn);
-    logger.info("roulette", "点击观看广告按钮", { spin, x: jc.x, y: jc.y });
-
-    await this.deps.humanTap(jc.x, jc.y, "watch-ad");
-
-    // 2. 先看弹窗。额度用完就结束本阶段；要再等几秒就等完重试。两种都还没进入广告。
-    await humanPause(1_500);
-    const afterTap = await this.getNodes();
-    const limited = await this.clearNoMoreAds(afterTap, spin, total);
-    if (limited === "aborted") {
+    // 1.5 按钮还在，但可能正处在连续观看冷却（按钮下面显示「重試：N秒」）。
+    // 先等倒计时走完再点：点了也不会进广告，不能把它当成已经进入广告。
+    const preBlocked = await this.clearCooldown(nodes, spin, total);
+    if (preBlocked === "aborted") {
       return false;
     }
-    if (limited === "exhausted") {
-      this.result.notice = NO_MORE_ADS_NOTICE;
-      return false;
-    }
-    const blocked = await this.clearCooldown(afterTap, spin, total);
-    if (blocked === "aborted") {
-      return false;
-    }
-    if (blocked === "waited") {
+    if (preBlocked === "waited") {
       if (cooldownTries >= 3) {
         this.result.errorMessage = "连续观看一直被拦住，轮盘先停";
         return false;
@@ -784,9 +478,61 @@ export class RouletteSkill {
       return this.doOneSpin(spin, total, resumed, cooldownTries + 1);
     }
 
-    await humanPause(1_500);
+    const jc = nodeCenter(joinBtn);
+    logger.info("roulette", "点击观看广告按钮", { spin, x: jc.x, y: jc.y });
 
-    // 3. 交给广告处理器（内部处理视频/答题/小游戏/下载四种类型）
+    await this.deps.humanTap(jc.x, jc.y, "watch-ad");
+
+    // 2. 先看是否已经进入广告页。已经进了就不用再查冷却/额度弹窗，直接处理广告
+    await humanPause(1_500);
+    let enteredAd = false;
+    try {
+      const desc = await this.deps.driver.getForegroundWindowDescription(this.deps.serial);
+      enteredAd = isAdActivityDescription(desc);
+    } catch {
+      enteredAd = false;
+    }
+
+    if (!enteredAd) {
+      // 还没进广告：先看弹窗。额度用完就结束本阶段；要再等几秒就等完重试。
+      const afterTap = await this.getNodes();
+      const limited = await this.clearNoMoreAds(afterTap, spin, total);
+      if (limited === "aborted") {
+        return false;
+      }
+      if (limited === "exhausted") {
+        this.result.notice = NO_MORE_ADS_NOTICE;
+        return false;
+      }
+      const blocked = await this.clearCooldown(afterTap, spin, total);
+      if (blocked === "aborted") {
+        return false;
+      }
+      if (blocked === "waited") {
+        if (cooldownTries >= 3) {
+          this.result.errorMessage = "连续观看一直被拦住，轮盘先停";
+          return false;
+        }
+        return this.doOneSpin(spin, total, resumed, cooldownTries + 1);
+      }
+
+      await humanPause(1_500);
+
+      // 3. 点击后要确认广告真的进来了，再进入「处理广告」阶段。
+      //    受网络影响可能只弹出「正在尋找最佳廣告，請再等一下!」甚至
+      //    「抱歉。廣告不足。」——这两种都还没进入广告，绝不能当成已经在看广告。
+      const entry = await this.waitForAdEntry(spin, total);
+      if (entry === "aborted") {
+        return false;
+      }
+      if (entry === "no-ad") {
+        this.result.errorMessage = NO_ADS_ERROR_MESSAGE;
+        this.emit("spin", spin, total, NO_ADS_ERROR_MESSAGE);
+        return false;
+      }
+    }
+
+    // 4. 交给广告处理器（内部处理视频/答题/小游戏/下载四种类型）
     const adOutcome = await this.runAd(spin, total);
 
     if (adOutcome === "aborted") {
@@ -824,7 +570,16 @@ export class RouletteSkill {
         this.result.errorMessage = "连续 3 支广告找不到关闭按钮，已停止";
         return false;
       }
-      await this.dismissStartupPopup();
+      // 广告处理器重启了应用：等首页渲染完成、清掉启动弹层后再重新进轮盘，
+      // 不能重启后立刻定位图标（那时还在启动页/弹层，必然找不到）。
+      const recovered = await this.recoverAfterRestart(spin, total);
+      if (recovered === "aborted") {
+        return false;
+      }
+      if (recovered === "timeout") {
+        this.result.errorMessage = "重启应用后首页没有恢复，请检查手机后重试";
+        return false;
+      }
       const opened = await this.openRoulette();
       return opened ? "skip" : false;
     }
@@ -868,7 +623,9 @@ export class RouletteSkill {
   }
 
   /**
-   * 连续观看的冷却弹窗。点确认并等提示上的秒数，不把这一下当成进了广告。
+   * 连续观看冷却（弹窗「請在N秒後再試一次」或页面内「重試：N秒」）。
+   * 等提示上的秒数，不把这一下当成进了广告；进度仍停在「点击观看广告」节点，
+   * 提示文案写清冷却剩余秒数，避免误判已经在「等待并关闭广告」。
    */
   private async clearCooldown(
     nodes: UiNode[],
@@ -880,8 +637,53 @@ export class RouletteSkill {
       humanPause: this.deps.humanPause,
       isStopped: this.deps.isStopped,
       logger: this.deps.logger,
-      onStatus: (message) => this.emit("ad", spin, total, message),
+      onStatus: (message) => this.emit("spin", spin, total, message),
     });
+  }
+
+  /** 广告关不掉重启应用后：等首页加载完并清掉再次出现的启动弹层 */
+  private async recoverAfterRestart(spin: number, total: number): Promise<"ok" | "timeout" | "aborted"> {
+    this.emit("prepare", spin, total, "重启后等待首页恢复");
+    return recoverHome(
+      {
+        foregroundPackage: () => this.deps.driver.getForegroundPackage(this.deps.serial).catch(() => null),
+        screenshot: this.deps.screenshot,
+        humanTap: this.deps.humanTap,
+        humanPause: this.deps.humanPause,
+        isStopped: this.deps.isStopped,
+        logger: this.deps.logger,
+      },
+      { onStatus: (message) => this.emit("prepare", spin, total, message) },
+    );
+  }
+
+  /**
+   * 等广告真正开始；还在找广告就继续等，弹「广告不足」就关掉并结束。
+   * 结果只有三种：ad（确实进了广告）、no-ad（没广告/超时没进广告）、aborted。
+   */
+  private async waitForAdEntry(spin: number, total: number): Promise<"ad" | "no-ad" | "aborted"> {
+    const result = await waitForAdStart({
+      isStopped: this.deps.isStopped,
+      foregroundDescription: () => this.deps.driver.getForegroundWindowDescription(this.deps.serial),
+      dumpNodes: () => this.getNodes(),
+      screenshot: this.deps.screenshot,
+      ...(this.deps.aiAdEntry ? { aiClassify: this.deps.aiAdEntry } : {}),
+      humanTap: this.deps.humanTap,
+      humanPause: this.deps.humanPause,
+      logger: this.deps.logger,
+      onStatus: (message) => this.emit("spin", spin, total, message),
+    });
+    if (result.state === "ad") {
+      return "ad";
+    }
+    if (result.state === "aborted") {
+      return "aborted";
+    }
+    this.deps.logger.warn("roulette", "没有进入广告，轮盘在这里结束", {
+      spin,
+      state: result.state,
+    });
+    return "no-ad";
   }
 
   private async runAd(spin: number, total: number): Promise<AdOutcome> {

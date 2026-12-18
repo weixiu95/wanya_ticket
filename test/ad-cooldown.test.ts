@@ -5,19 +5,20 @@
 import assert from "node:assert/strict";
 import type { UiNode } from "../src/shared/api";
 import { createSuite } from "./helpers/assert";
-import { readAdCooldown, readNoMoreAds } from "../src/main/automation/ad-cooldown";
+import { dismissAdCooldown, readAdCooldown, readNoMoreAds } from "../src/main/automation/ad-cooldown";
+import type { Logger } from "../src/main/core/logger";
 
 const suite = createSuite("ad-cooldown.test.ts");
 const { test } = suite;
 
-function node(text: string, x: number, y: number, width = 200, height = 80): UiNode {
+function node(text: string, x: number, y: number, width = 200, height = 80, clickable = true): UiNode {
   return {
     index: 0,
     text,
     desc: "",
     resourceId: "",
     className: "android.widget.TextView",
-    clickable: true,
+    clickable,
     selected: false,
     enabled: true,
     x,
@@ -87,6 +88,60 @@ test("简体的没有更多广告同样算额度用完", () => {
   ]);
   assert.ok(hit);
   assert.equal(hit.confirm?.text, "確認");
+});
+
+test("轮盘页按钮下面的「重試：4秒」是冷却倒计时，不点任何确认", () => {
+  const hit = readAdCooldown([
+    node("觀看廣告並玩輪盤", 200, 1700, 600, 120, false),
+    node("重試：4秒", 380, 1840, 280, 60, false),
+    node("今日任務", 100, 2000, 300, 60, false),
+  ]);
+  assert.ok(hit);
+  assert.equal(hit.seconds, 4);
+  assert.equal(hit.confirm, null);
+});
+
+test("倒计时数字每次随机：显示 23 秒就按 23 秒等，不写死 4 秒", () => {
+  const hit = readAdCooldown([node("重試：23秒", 380, 1840, 280, 60, false)]);
+  assert.ok(hit);
+  assert.equal(hit.seconds, 23);
+  assert.equal(hit.confirm, null);
+});
+
+test("简体「重试 10 秒」也按显示秒数等待", () => {
+  const hit = readAdCooldown([node("重试：10秒", 380, 1840, 280, 60, false)]);
+  assert.ok(hit);
+  assert.equal(hit.seconds, 10);
+  assert.equal(hit.confirm, null);
+});
+
+test("没有「重試」字样的 4 秒不是冷却", () => {
+  const hit = readAdCooldown([node("活動剩餘 4 秒", 380, 1840, 280, 60, false)]);
+  assert.equal(hit, null);
+});
+
+test("识别到页面冷却倒计时：只按显示秒数等待，不点击也不当成进入广告", async () => {
+  let tapped = 0;
+  let waited = -1;
+  const result = await dismissAdCooldown(
+    [node("觀看廣告並玩輪盤", 200, 1700, 600, 120), node("重試：4秒", 380, 1840, 280, 60, false)],
+    {
+      humanTap: async () => {
+        tapped += 1;
+        return true;
+      },
+      humanPause: async (ms?: number) => {
+        waited = ms ?? -1;
+        return true;
+      },
+      isStopped: () => false,
+      logger: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} } as unknown as Logger,
+      onStatus: () => {},
+    },
+  );
+  assert.equal(result, "waited");
+  assert.equal(tapped, 0, "页面倒计时没有确认按钮，不能乱点");
+  assert.equal(waited, 5_000, "等显示的 4 秒 + 1 秒缓冲");
 });
 
 test("连续观看的冷却提示不是额度用完", () => {

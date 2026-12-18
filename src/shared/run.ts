@@ -23,8 +23,8 @@ export interface SkillDescriptor {
   packageName: string;
 }
 
-/** 进度阶段枚举 */
-export type RunStage = "prepare" | "open" | "spin" | "ad" | "reward" | "done";
+/** 进度阶段枚举；home 用于明星捐赠最后的「回到首页」节点 */
+export type RunStage = "prepare" | "open" | "spin" | "ad" | "reward" | "done" | "home";
 
 /**
  * 运行进度事件。
@@ -40,6 +40,8 @@ export type RunProgressEvent =
       current: number;
       total: number;
       message: string;
+      /** 当前正在执行的技能 id（一次运行跨多个节点时，界面据此切换时间线流程） */
+      skillId?: string;
     }
   /** 正在停止（已收到停止请求，技能在收尾） */
   | { type: "stopping" }
