@@ -131,4 +131,33 @@ test("看视频得星认英文标题，不认首页横幅 NEW STAR", () => {
   assert.equal(isShopPage([screen(), node({ text: "商店", x: 500, y: 140, width: 200, height: 80 }), row]), true);
 });
 
+test("游戏券页不能被当成星星商店（真机假成功的成因）", () => {
+  /**
+   * 真机实测（2026-12-18）：从游戏券页启动星星广告任务时，
+   * `/ShopActivity/i` 同时匹配 `com.tnk.gamesdk.GameShopActivity`，
+   * 于是误判「已经在商店页」→ 找不到「免费」分页 →
+   * 报「已无广告可看，该任务提前完成」，**一次广告都没看却算成功**。
+   *
+   * 这里用真机游戏券页的文字结构做 fixture，锁住排除逻辑。
+   */
+  const ticketTitle = node({ text: "商店", x: 500, y: 140, width: 200, height: 80 });
+  const leftLabel = node({ text: "今日剩餘遊戲券", x: 60, y: 400, width: 400, height: 60 });
+  const leftCount = node({ text: "6", x: 900, y: 400, width: 80, height: 60 });
+  const watchRow = node({
+    text: "觀看廣告獲取遊戲券 (2/10)",
+    x: 60,
+    y: 860,
+    width: 1100,
+    height: 120,
+    clickable: true,
+  });
+
+  // 即便顶部写着「商店」，只要有游戏券特征文字就不是星星商店
+  assert.equal(isShopPage([screen(), ticketTitle, leftLabel, leftCount, watchRow]), false);
+  // 只有「今日剩余游戏券」一条也足以排除
+  assert.equal(isShopPage([screen(), ticketTitle, leftLabel]), false);
+  // 真正的星星商店仍然认得出来（不能被排除逻辑误伤）
+  assert.equal(isShopPage([screen(), ticketTitle]), true);
+});
+
 void suite.run();

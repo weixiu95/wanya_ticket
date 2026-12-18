@@ -37,7 +37,7 @@ import type { TapPurpose } from "../safety/vote-guard";
 import { VoteGuard } from "../safety/vote-guard";
 import { hanIncludes } from "../text/han";
 import { AdHandler, HOST_PACKAGE, leftHostApp, nodeCenter, parseUiNodes } from "./ad-handler";
-import { pageLooksLikeWebAd } from "./ad-layers";
+import { AD_ACTIVITY_PATTERN, pageLooksLikeWebAd } from "./ad-layers";
 import { dismissAdCooldown, dismissNoMoreAds, NO_MORE_ADS_NOTICE } from "./ad-cooldown";
 import {
   isAdActivityDescription,
@@ -46,6 +46,7 @@ import {
   type AdEntryScreen,
 } from "./ad-entry";
 import { cleanHome, recoverHome } from "./home-cleaner";
+import { adFlowFinished, findRewardPopup, readStarBalance } from "./ad-reward";
 import {
   findFreeTab,
   findShopIcon,
@@ -56,6 +57,17 @@ import {
   screenBox,
   shopIconPoint,
 } from "./star-shop";
+
+/** 连续几支广告「关掉了但没发奖励」就停，避免在无效广告上耗光时间 */
+const MAX_NO_REWARD_ADS = 3;
+
+/**
+ * 连续几支广告「卡死被重启」就停。
+ *
+ * 与轮盘的 skippedAds 上限一致（3 支）：连续 3 支都关不掉说明当前节点
+ * 投放的广告普遍有问题，继续重启只是白耗时间，应提示用户换节点。
+ */
+const MAX_STALLED_ADS = 3;
 
 /* -------------------------------------------------------------------------- */
 /*                                  依赖                                       */
@@ -476,8 +488,9 @@ export class MiniGameSkill {
         continue;
       }
       cooldownHits = 0;
-      if (outcome === "timeout" || outcome === "skipped") {
-        logger.warn("skill", "广告未能关闭，本轮放弃", { round, outcome });
+      if (outcome === "skipped") {
+        // 广告卡死，处理器已重启应用。这一轮不计完成，直接进下一轮重进小游戏。
+        logger.warn("skill", "广告卡死，处理器已重启应用，本轮放弃", { round });
         continue;
       }
 
@@ -598,6 +611,10 @@ export class StarAdSkill {
 
     /* ---- 2. 每一轮都确认免费页，再点看视频得星 ---- */
     let cooldownHits = 0;
+    /** 连续「广告关掉但没加星」的次数，达到上限就停，不在无效广告上耗时间 */
+    let noRewardAds = 0;
+    /** 连续「广告卡死被重启」的次数。与上面分开，原因不同、提示也不同 */
+    let stalledAds = 0;
     for (let round = 1; round <= maxRounds; round += 1) {
       if (isStopped()) {
         result.aborted = true;
@@ -639,6 +656,16 @@ export class StarAdSkill {
       }
 
       this.deps.onProgress?.("spin", round, maxRounds, `第 ${round} 次星星广告`);
+
+      /**
+       * 看广告前先记下星星余额。
+       *
+       * 规则 3：不能把「广告关掉了」当成「得星了」。
+       * 真机实测点掉 AppLovin 那支后 tvStar 仍是 5（没加星），
+       * 另一支 Bigo 关闭后才变 7。必须用差值判断。
+       */
+      const starsBefore = readStarBalance(await getNodes(this.deps));
+
       const tapped = await tapNode(this.deps, row, "watch-ad", "看视频得星");
       if (!tapped) {
         result.aborted = true;
@@ -740,12 +767,22 @@ export class StarAdSkill {
         continue;
       }
       cooldownHits = 0;
-      if (outcome === "skipped" || outcome === "timeout") {
-        logger.warn("skill", "这支星星广告没有关掉", { round, outcome });
-      }
       if (outcome === "skipped") {
-        // 广告处理器关不掉广告时强制重启了应用：等冷启动完成、清掉再次出现的
-        // 启动弹层再继续，不然首页还没渲染好就去点商店图标，必然进不去商店。
+        /**
+         * 广告卡死（未知广告 / 75 秒超时），处理器已重启应用。
+         *
+         * 与「关掉了但没加星」分开计数：两者原因不同，
+         * 混在一个计数里会把提示写成「没有发放星星」，误导排查方向。
+         */
+        stalledAds += 1;
+        logger.warn("skill", "这支星星广告卡死，处理器已重启应用", { round, stalledAds });
+        if (stalledAds >= MAX_STALLED_ADS) {
+          result.errorMessage = `连续 ${MAX_STALLED_ADS} 支广告未能关闭，已停止`;
+          logger.warn("skill", result.errorMessage, { round });
+          break;
+        }
+        // 等冷启动完成、清掉再次出现的启动弹层再继续，
+        // 不然首页还没渲染好就去点商店图标，必然进不去商店。
         const screenshot = this.deps.screenshot;
         if (!screenshot) {
           result.errorMessage = "重启应用后无法检查首页（缺少截图能力）";
@@ -772,9 +809,37 @@ export class StarAdSkill {
           break;
         }
       }
+      /**
+       * 广告关掉 ≠ 得星。必须核对星星余额真的增加了。
+       *
+       * 奖励弹窗可能晚一两秒才画出来，余额也要等服务端回执，
+       * 因此轮询几次再判定，而不是一眼没看到就记失败。
+       */
       if (outcome === "closed") {
-        result.completed += 1;
-        logger.info("skill", "获得一颗星星", { round, total: result.completed });
+        const gained = await this.confirmStarGain(round, maxRounds, starsBefore);
+        if (gained === "aborted") {
+          result.aborted = true;
+          break;
+        }
+        if (gained > 0) {
+          result.completed += 1;
+          result.gained += gained;
+          noRewardAds = 0;
+          logger.info("skill", "星星到账", { round, gained, total: result.gained });
+          this.deps.onProgress?.("reward", round, maxRounds, `获得 ${gained} 颗星星`);
+        } else {
+          noRewardAds += 1;
+          logger.warn("skill", "广告关掉了但星星没有增加，本次不计数", {
+            round,
+            starsBefore,
+            noRewardAds,
+          });
+          this.deps.onProgress?.("reward", round, maxRounds, "广告已结束但未见星星增加");
+          if (noRewardAds >= MAX_NO_REWARD_ADS) {
+            result.notice = `连续 ${MAX_NO_REWARD_ADS} 支广告没有发放星星，已停止`;
+            break;
+          }
+        }
       }
 
       if (!(await humanPause(1_500))) {
@@ -792,6 +857,82 @@ export class StarAdSkill {
       aborted: result.aborted,
     });
     return result;
+  }
+
+  /**
+   * 核对星星是否真的到账。
+   *
+   * 两级证据，任一成立即算得星：
+   *   1. 出现「广告观看完毕 / 获得奖励」弹窗 → 点确认领取（最直接）；
+   *   2. 商店 `id/tvStar` 余额比看广告前增加 → 按差值计数。
+   *
+   * 两者都没有就返回 0，本次不计完成 —— 这正是规则 3 要求的
+   * 「必须确认奖励可领取再执行领取动作」。
+   *
+   * @param before 看广告前的星星余额；读不到时为 null
+   * @returns 增加的星星数；被中止返回 "aborted"
+   */
+  private async confirmStarGain(
+    round: number,
+    total: number,
+    before: number | null,
+  ): Promise<number | "aborted"> {
+    this.deps.onProgress?.("reward", round, total, "确认星星奖励");
+
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      if (this.deps.isStopped()) {
+        return "aborted";
+      }
+      const nodes = await getNodes(this.deps);
+
+      /**
+       * ══ 规则 3 的硬闸 ══
+       * 广告流程没结束就绝不点「确认」。点叉后广告可能换了一段素材，
+       * Activity 仍是广告页、树里还挂着广告容器，这时点下去会跳浏览器。
+       */
+      let desc = "";
+      try {
+        desc = await this.deps.driver.getForegroundWindowDescription(this.deps.serial);
+      } catch {
+        // 读不到 Activity 时只靠控件树判断
+      }
+      if (!adFlowFinished(desc, nodes, AD_ACTIVITY_PATTERN)) {
+        this.deps.logger.info("skill", "广告流程尚未结束，继续等待，不领星星", { round, attempt });
+        this.deps.onProgress?.("reward", round, total, "广告尚未结束，继续等待");
+        if (!(await this.deps.humanPause(2_000))) {
+          return "aborted";
+        }
+        continue;
+      }
+
+      const popup = findRewardPopup(nodes);
+      if (popup?.confirm) {
+        this.deps.logger.info("skill", "看到奖励弹窗，确认领取", {
+          message: popup.message,
+          amount: popup.amount,
+        });
+        if (!(await tapNode(this.deps, popup.confirm, "claim-reward", "确认星星奖励"))) {
+          return "aborted";
+        }
+        if (!(await this.deps.humanPause(1_800))) {
+          return "aborted";
+        }
+        const afterPopup = readStarBalance(await getNodes(this.deps));
+        if (before !== null && afterPopup !== null && afterPopup > before) {
+          return afterPopup - before;
+        }
+        return popup.amount && popup.amount > 0 ? popup.amount : 1;
+      }
+
+      const after = readStarBalance(nodes);
+      if (before !== null && after !== null && after > before) {
+        return after - before;
+      }
+      if (!(await this.deps.humanPause(2_000))) {
+        return "aborted";
+      }
+    }
+    return 0;
   }
 
   /**
@@ -817,10 +958,24 @@ export class StarAdSkill {
     return "returned";
   }
 
-  /** 前台是不是商店 Activity（比抓控件树快，也不受首页动画影响） */
+  /**
+   * 前台是不是**星星商店** Activity（比抓控件树快，也不受首页动画影响）。
+   *
+   * ══ 必须排除 GameShopActivity ══
+   * 真机实测（2026-12-18）：`/ShopActivity/i` 会同时匹配游戏券页
+   * `com.tnk.gamesdk.GameShopActivity`。于是从游戏券页启动星星任务时，
+   * 这里误判「已经在商店页」→ 找不到「免费」分页 → 直接报
+   * 「已无广告可看，该任务提前完成」，**一次广告都没看却算成功**。
+   *
+   * 星星商店是 `com.nwz.ichampclient/.ui.legacy.act.ShopActivity`，
+   * 与游戏券页分属不同包路径，用 GameShop 显式排除最稳。
+   */
   private async isOnShopActivity(): Promise<boolean> {
     try {
       const desc = await this.deps.driver.getForegroundWindowDescription(this.deps.serial);
+      if (/GameShopActivity/i.test(desc)) {
+        return false;
+      }
       return /ShopActivity/i.test(desc);
     } catch {
       return false;
@@ -847,6 +1002,49 @@ export class StarAdSkill {
     if (await this.isOnShopActivity()) {
       logger.info("skill", "已经在商店页", { via: "activity" });
       return true;
+    }
+
+    /**
+     * 停在别的内页时先退回首页。
+     *
+     * 真机实测（2026-12-18）：上一支任务结束后手机停在游戏券页
+     * （GameShopActivity），`ensureHostApp` 只看包名、不管在哪个页面，
+     * 于是这里按**首页比例**去点商店图标，坐标落在游戏券页上，点空。
+     * 连试两次都进不去，任务报「点击后没有进入商店」。
+     *
+     * 按返回键退出内页是最稳的做法：不依赖任何页面文字，
+     * 也不会误点内页自己的按钮。最多退 3 层，避免一路退出应用。
+     */
+    for (let backTry = 0; backTry < 3; backTry += 1) {
+      const desc = await this.deps.driver
+        .getForegroundWindowDescription(this.deps.serial)
+        .catch(() => "");
+      // 首页是 MainActivity；已经在首页就不用退
+      if (!desc || /MainActivity/i.test(desc)) {
+        break;
+      }
+      if (isStopped()) {
+        return "aborted";
+      }
+      logger.info("skill", "当前不在首页，按返回键退出内页", {
+        try: backTry + 1,
+        window: desc.slice(-60),
+      });
+      try {
+        await this.deps.driver.back(this.deps.serial);
+      } catch (error) {
+        logger.warn("skill", "返回键失败", {
+          reason: error instanceof Error ? error.message.slice(0, 60) : "",
+        });
+        break;
+      }
+      if (!(await humanPause(1_200))) {
+        return "aborted";
+      }
+      if (await this.isOnShopActivity()) {
+        logger.info("skill", "返回后落在商店页", { via: "activity" });
+        return true;
+      }
     }
 
     for (let clickTry = 1; clickTry <= 2; clickTry += 1) {
@@ -1155,9 +1353,9 @@ export const IDOLCHAMP_SKILL_METAS = [
   {
     id: "idolchamp.game-ticket",
     name: "获取游戏券",
-    description: "观看广告可以额外得到十次游戏机会",
+    description: "首页「小游戲」里点「观看广告获取游戏券」，每看一条充 1 张，每日上限 10 次",
     estimatedTime: "约 8 分钟",
-    rewardHint: "额外 10 次",
+    rewardHint: "每广告 1 张券",
     packageName: "com.nwz.ichampclient",
   },
   {

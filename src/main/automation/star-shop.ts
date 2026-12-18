@@ -87,10 +87,19 @@ function labelOf(node: UiNode): string {
 }
 
 /**
- * 当前是不是商店页。
+ * 当前是不是**星星商店**页。
  * 标题「商店」在顶部，或者同时看得到「免费」和旁边的分页。
+ *
+ * 游戏券页（GameShopActivity）必须先排除：它也是「商店」性质的页面，
+ * 真机实测曾让星星任务误判「已经在商店页」，随后找不到「免费」分页
+ * 就报「已无广告可看」提前完成——一次广告都没看却算成功。
  */
 export function isShopPage(nodes: UiNode[]): boolean {
+  // 游戏券页的独有文字，出现即不是星星商店
+  if (nodes.some((node) => hanTest(/今日剩余游戏券|观看广告获取游戏券/, labelOf(node)))) {
+    return false;
+  }
+
   const { height } = screenBox(nodes);
   const titleLimit = height > 0 ? height * 0.22 : 500;
   const hasTitle = nodes.some((node) => node.text.trim() === "商店" && node.y < titleLimit);

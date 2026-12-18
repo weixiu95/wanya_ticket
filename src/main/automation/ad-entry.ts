@@ -22,19 +22,10 @@ import type { TapPurpose } from "../safety/vote-guard";
 import type { AiConfig } from "../ai/config-store";
 import { callVision, extractJsonObject } from "../ai/llm-client";
 import { hanTest } from "../text/han";
+import { AD_ACTIVITY_PATTERN } from "./ad-layers";
 
 /** 无广告时给用户看的红字提示，也作为任务失败原因 */
 export const NO_ADS_ERROR_MESSAGE = "无广告，建议更换节点再重试";
-
-/**
- * 广告页 Activity 特征（与 ad-handler 的 AD_ACTIVITY_PATTERN 保持一致）。
- * 真机实测出现过的广告 Activity：
- *   - com.fyber.inneractive.sdk.activities.InneractiveFullscreenAdActivity
- *   - com.unity3d.ads.adplayer.FullScreenWebViewDisplay
- * 以及 bigo / AppLovin 等带 close 控件的广告页。
- */
-const AD_ACTIVITY_PATTERN =
-  /AppLovin|FullscreenActivity|FullScreenWebViewDisplay|unity3d\.ads|Inneractive|Fyber|AdActivity|Interstitial|RewardedVideo|AdPlayer/i;
 
 /** 「正在尋找最佳廣告，請再等一下!」——广告正在加载，还没进入广告 */
 const AD_SEARCHING_PATTERN = /正在[尋寻][找找]最佳[廣广]告|最佳[廣广]告.{0,4}請再等一下|最佳[廣广]告.{0,4}请再等一下/;

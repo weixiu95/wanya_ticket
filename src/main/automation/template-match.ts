@@ -2,9 +2,21 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { decodePngRgba } from "./play-badge";
 import { downscaleImage, type RgbaImage } from "./image-util";
+import {
+  glyphShapeGate,
+  scoreArrowGlyph,
+  verifyGlyphAt,
+  type GlyphKind,
+} from "./ad-glyphs";
 
-/** 模板是关闭叉、倒计时，还是 Google Play */
-export type ButtonKind = "close" | "countdown" | "play";
+/**
+ * 模板是关闭叉、跳转箭头、倒计时，还是 Google Play。
+ *
+ * arrow 单独成一类是规则文档的硬要求：右上角的 » 是「进入下一段广告」，
+ * 点它之后还要再点一次才会出现叉。把它当成关闭按钮会提前判定广告结束。
+ * img/btn 里的 skip1.png 实际画的就是 »，按文件名归类会归错。
+ */
+export type ButtonKind = "close" | "arrow" | "countdown" | "play";
 
 /** 比中的一颗按钮，坐标是原图像素 */
 export interface TemplateHit {
@@ -24,6 +36,7 @@ export interface ButtonTemplate {
 /** 四种按钮里各自最像的那一处 */
 export interface ButtonMatches {
   close: TemplateHit | null;
+  arrow: TemplateHit | null;
   countdown: TemplateHit | null;
   play: TemplateHit | null;
 }
@@ -32,6 +45,15 @@ const MATCH_SCALE = 3;
 const CLOSE_SCORE = 0.64;
 const COUNTDOWN_SCORE = 0.55;
 const PLAY_SCORE = 0.7;
+
+/**
+ * 形状复核的最低分。
+ *
+ * 灰度相关 ≥0.64 只代表明暗走势像，形状门禁再要求 ≥0.35 才允许点击。
+ * 真机实测：Encar 红色 logo 相关 0.80 但形状 0 分，被这道门禁挡下；
+ * 真正的叉相关 0.72、形状 0.6 以上，正常通过。
+ */
+const SHAPE_GATE_SCORE = 0.35;
 
 /**
  * 找存放按钮小图的目录。
@@ -68,10 +90,151 @@ function kindFromName(name: string): ButtonKind | null {
   if (lower.includes("play")) {
     return "play";
   }
+  if (lower.includes("arrow")) {
+    return "arrow";
+  }
   if (lower.includes("skip") || lower.includes("close")) {
     return "close";
   }
   return null;
+}
+
+/**
+ * 模板自己画的是叉还是箭头。
+ *
+ * 文件名不可靠：img/btn/skip1.png 画的其实是 »（跳转箭头），
+ * 按名字归类会把它当成关闭按钮。这里直接看模板像素的形状。
+ */
+function templateGlyphKind(template: ButtonTemplate): GlyphKind {
+  const binary = binarizeTemplate(template.image);
+  if (!binary) {
+    return "close";
+  }
+  const blobs = findTemplateBlobs(binary);
+  let closeScore = 0;
+  let arrowScore = 0;
+  for (const blob of blobs) {
+    const grid = templateGrid(binary, blob);
+    closeScore = Math.max(closeScore, glyphShapeGate(grid, false) ?? 0);
+    arrowScore = Math.max(arrowScore, scoreArrowGlyph(grid));
+  }
+  return arrowScore > closeScore && arrowScore >= 0.5 ? "arrow" : "close";
+}
+
+/** 模板小图用全局两端中点二值化即可：它是纯色底上的单一图标 */
+function binarizeTemplate(image: RgbaImage): { ink: Uint8Array; width: number; height: number } | null {
+  const { width, height } = image;
+  let min = 255;
+  let max = 0;
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const index = (y * width + x) * 4;
+      const gray =
+        (image.data[index] ?? 0) * 0.3 +
+        (image.data[index + 1] ?? 0) * 0.59 +
+        (image.data[index + 2] ?? 0) * 0.11;
+      if (gray < min) min = gray;
+      if (gray > max) max = gray;
+    }
+  }
+  if (max - min < 50) {
+    return null;
+  }
+  const threshold = (min + max) / 2;
+  const ink = new Uint8Array(width * height);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const index = (y * width + x) * 4;
+      const gray =
+        (image.data[index] ?? 0) * 0.3 +
+        (image.data[index + 1] ?? 0) * 0.59 +
+        (image.data[index + 2] ?? 0) * 0.11;
+      if (gray >= threshold) {
+        ink[y * width + x] = 1;
+      }
+    }
+  }
+  return { ink, width, height };
+}
+
+/** 模板里的连通块（不限尺寸，模板本身就一个小图标） */
+function findTemplateBlobs(binary: { ink: Uint8Array; width: number; height: number }): TemplateBlob[] {
+  const { ink, width, height } = binary;
+  const seen = new Uint8Array(width * height);
+  const blobs: TemplateBlob[] = [];
+  const stack: number[] = [];
+  for (let start = 0; start < ink.length; start += 1) {
+    if (!ink[start] || seen[start]) {
+      continue;
+    }
+    stack.length = 0;
+    stack.push(start);
+    seen[start] = 1;
+    const blob: TemplateBlob = { minX: width, minY: height, maxX: 0, maxY: 0 };
+    while (stack.length > 0) {
+      const index = stack.pop()!;
+      const x = index % width;
+      const y = Math.floor(index / width);
+      if (x < blob.minX) blob.minX = x;
+      if (x > blob.maxX) blob.maxX = x;
+      if (y < blob.minY) blob.minY = y;
+      if (y > blob.maxY) blob.maxY = y;
+      for (const next of [
+        x > 0 ? index - 1 : -1,
+        x < width - 1 ? index + 1 : -1,
+        y > 0 ? index - width : -1,
+        y < height - 1 ? index + width : -1,
+      ]) {
+        if (next >= 0 && ink[next] && !seen[next]) {
+          seen[next] = 1;
+          stack.push(next);
+        }
+      }
+    }
+    if (blob.maxX - blob.minX >= 6 && blob.maxY - blob.minY >= 6) {
+      blobs.push(blob);
+    }
+  }
+  return blobs;
+}
+
+interface TemplateBlob {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+function templateGrid(
+  binary: { ink: Uint8Array; width: number },
+  blob: TemplateBlob,
+  size = 16,
+): number[][] {
+  const w = blob.maxX - blob.minX + 1;
+  const h = blob.maxY - blob.minY + 1;
+  const grid: number[][] = [];
+  for (let gy = 0; gy < size; gy += 1) {
+    const row: number[] = [];
+    for (let gx = 0; gx < size; gx += 1) {
+      let hit = 0;
+      let total = 0;
+      const y0 = blob.minY + Math.floor((gy * h) / size);
+      const y1 = blob.minY + Math.max(1, Math.floor(((gy + 1) * h) / size));
+      const x0 = blob.minX + Math.floor((gx * w) / size);
+      const x1 = blob.minX + Math.max(1, Math.floor(((gx + 1) * w) / size));
+      for (let y = y0; y < y1; y += 1) {
+        for (let x = x0; x < x1; x += 1) {
+          total += 1;
+          if (binary.ink[y * binary.width + x]) {
+            hit += 1;
+          }
+        }
+      }
+      row.push(total > 0 && hit / total >= 0.3 ? 1 : 0);
+    }
+    grid.push(row);
+  }
+  return grid;
 }
 
 /** 读入 btn 目录里的小图。读不到的文件跳过，不让整轮广告停住 */
@@ -228,30 +391,55 @@ export function matchButtonTemplates(image: RgbaImage, templates: ButtonTemplate
   // 大图先缩小再搜，小图保持原尺寸，避免叉被缩没
   const factor = image.width >= 700 ? MATCH_SCALE : 1;
   const small = downscaleImage(image, factor);
-  const found: ButtonMatches = { close: null, countdown: null, play: null };
+  const found: ButtonMatches = { close: null, arrow: null, countdown: null, play: null };
 
   for (const template of templates) {
+    /**
+     * 关闭类模板按「实际画的形状」归类，而不是按文件名。
+     * skip1.png 画的是 »，必须归到 arrow，否则会被当成关闭按钮点掉，
+     * 把还没播完的多段广告误判成已结束。
+     */
+    const kind: ButtonKind =
+      template.kind === "close" ? templateGlyphKind(template) : template.kind;
+
     const smallTemplate: ButtonTemplate = {
-      kind: template.kind,
+      kind,
       name: template.name,
       image: downscaleImage(template.image, factor),
     };
-    const scales = template.kind === "close" ? [0.45, 0.7, 1, 1.25] : [0.75, 1, 1.25];
+    const scales = kind === "close" || kind === "arrow" ? [0.45, 0.7, 1, 1.25] : [0.75, 1, 1.25];
     for (const scale of scales) {
       const hit = bestScore(small, smallTemplate, scale);
-      if (!hit || !acceptScore(template.kind, hit.score)) {
+      if (!hit || !acceptScore(kind, hit.score)) {
         continue;
       }
       const placed: TemplateHit = {
-        kind: template.kind,
+        kind,
         name: template.name,
         score: Math.round(hit.score * 100) / 100,
         x: Math.round(hit.x * factor),
         y: Math.round(hit.y * factor),
       };
-      const current = found[template.kind];
+
+      /**
+       * 形状复核：灰度相关高不等于形状对。
+       * 真机上 Encar 的红色方块 logo 相关 0.80，形状 0 分，必须挡掉。
+       */
+      if (kind === "close" || kind === "arrow") {
+        const tplSize = Math.max(
+          smallTemplate.image.width,
+          smallTemplate.image.height,
+        ) * scale * factor;
+        const shape = verifyGlyphAt(image, placed, tplSize, kind);
+        if (shape < SHAPE_GATE_SCORE) {
+          continue;
+        }
+        placed.score = Math.round(((placed.score + shape) / 2) * 100) / 100;
+      }
+
+      const current = found[kind];
       if (!current || placed.score > current.score) {
-        found[template.kind] = placed;
+        found[kind] = placed;
       }
     }
   }

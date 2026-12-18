@@ -36,6 +36,8 @@ import {
   type AdEntryScreen,
 } from "./ad-entry";
 import { cleanHome, pickRouletteBlob, recoverHome, scanTaskIcons } from "./home-cleaner";
+import { AD_ACTIVITY_PATTERN } from "./ad-layers";
+import { adFlowFinished } from "./ad-reward";
 import { VoteGuard, type TapPurpose } from "../safety/vote-guard";
 
 /* -------------------------------------------------------------------------- */
@@ -205,6 +207,8 @@ export class RouletteSkill {
 
     // ---- 阶段 1：准备 ----
     this.emit("prepare", 0, maxSpins, "清理首页弹窗");
+    // 停在别的内页（商店 / 小游戏页）时先退回首页，否则像素定位找不到轮盘图标
+    await this.backToHomeIfNeeded();
     await this.dismissStartupPopup();
 
     if (isStopped()) {
@@ -336,6 +340,44 @@ export class RouletteSkill {
    * 清理首页弹层：顶部蒙层点击 + 今日任务三个图标可见才算干净。
    * 不再走 uiautomator dump（首页轮播动画会失败并卡十几秒），全部用截图判断。
    */
+  /**
+   * 停在别的内页时按返回键退回首页。
+   *
+   * 轮盘图标靠**首页截图的像素位置**定位。若上一支任务结束后手机停在
+   * 星星商店或小游戏页，这里就找不到轮盘图标，直接报
+   * 「无法打开轮盘页面，请确认手机停在 IdolChamp 首页」。
+   * 三类任务串跑时必须能自己回到首页，不能要求用户手动摆好页面。
+   */
+  private async backToHomeIfNeeded(): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (this.deps.isStopped()) {
+        return;
+      }
+      const desc = await this.deps.driver
+        .getForegroundWindowDescription(this.deps.serial)
+        .catch(() => "");
+      // 首页是 MainActivity；读不到窗口时不做动作，交给后续像素定位
+      if (!desc || /MainActivity/i.test(desc)) {
+        return;
+      }
+      this.deps.logger.info("roulette", "当前不在首页，按返回键退出内页", {
+        attempt: attempt + 1,
+        window: desc.slice(-60),
+      });
+      try {
+        await this.deps.driver.back(this.deps.serial);
+      } catch (error) {
+        this.deps.logger.warn("roulette", "返回键失败", {
+          reason: error instanceof Error ? error.message.slice(0, 60) : "",
+        });
+        return;
+      }
+      if (!(await this.deps.humanPause(1_200))) {
+        return;
+      }
+    }
+  }
+
   private async dismissStartupPopup(): Promise<void> {
     const cleaned = await cleanHome({
       screenshot: this.deps.screenshot,
@@ -551,23 +593,19 @@ export class RouletteSkill {
     }
 
     /**
-     * 广告超时未关闭：交给上层决定是否重启 App。
-     * 本技能不自行重启——因为重启会丢失本次奖励，
-     * 而且连续重启会让用户以为程序在乱动手机。
+     * 广告卡死（未知广告找不到关闭控件 / 75 秒超时）。
+     *
+     * 广告处理器已经按用户规则 2、4 重启了应用，并把原因写上了进度条。
+     * 这里只需等首页恢复、重新进轮盘，绝不能把这条广告当成看完去等结算。
      */
-    if (adOutcome === "timeout") {
-      logger.warn("roulette", "广告未能关闭，本次轮盘放弃", { spin });
-      return false;
-    }
-
     if (adOutcome === "skipped") {
       this.skippedAds += 1;
-      logger.warn("roulette", "这支广告没有关闭入口，已重启应用，重新打开轮盘", {
+      logger.warn("roulette", "这支广告卡死，处理器已重启应用，重新打开轮盘", {
         spin,
         skipped: this.skippedAds,
       });
       if (this.skippedAds >= 3) {
-        this.result.errorMessage = "连续 3 支广告找不到关闭按钮，已停止";
+        this.result.errorMessage = "连续 3 支广告未能关闭，已停止";
         return false;
       }
       // 广告处理器重启了应用：等首页渲染完成、清掉启动弹层后再重新进轮盘，
@@ -715,6 +753,11 @@ export class RouletteSkill {
   /**
    * 等待并领取奖励弹窗。
    *
+   * ══ 规则 3 ══
+   * 先确认广告流程真的结束（Activity 不再是广告页、树里没有广告容器），
+   * 才允许读奖励、点「確定」。否则点叉后广告换素材那一瞬间，
+   * 会把广告里的按钮当成奖励确认点下去，直接跳浏览器。
+   *
    * @returns 读到的心数；没读到时返回 0
    */
   private async waitForReward(): Promise<number> {
@@ -724,6 +767,19 @@ export class RouletteSkill {
       }
 
       const nodes = await this.getNodes();
+
+      let desc = "";
+      try {
+        desc = await this.deps.driver.getForegroundWindowDescription(this.deps.serial);
+      } catch {
+        // 读不到 Activity 时只靠控件树判断
+      }
+      if (!adFlowFinished(desc, nodes, AD_ACTIVITY_PATTERN)) {
+        this.deps.logger.info("roulette", "广告流程尚未结束，继续等待，不领奖励", { attempt });
+        await this.deps.humanPause(2_000);
+        continue;
+      }
+
       const rewardNode = RouletteSkill.findById(nodes, IDS.rewardAmount);
       const confirmBtn = RouletteSkill.findById(nodes, IDS.rewardConfirm);
 

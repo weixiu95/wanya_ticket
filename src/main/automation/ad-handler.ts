@@ -33,7 +33,7 @@ import { VoteGuard, type TapPurpose } from "../safety/vote-guard";
 import { bottomLeftCountdown, decodePngRgba, findInstallPill, findPlayBadge } from "./play-badge";
 import { cropImage, downscaleImage, encodePngRgba, frameDistance, type RgbaImage } from "./image-util";
 import {
-  fallbackCorner,
+  AD_ACTIVITY_PATTERN,
   findContinueNode,
   findCountdownTextNode,
   looksLikeMiniGame,
@@ -49,6 +49,7 @@ import {
   type ButtonTemplate,
   type TemplateHit,
 } from "./template-match";
+import { findAdGlyphs, hasNotificationBanner } from "./ad-glyphs";
 import { dismissAdCooldown, dismissNoMoreAds } from "./ad-cooldown";
 import { hanIncludes, hanTest } from "../text/han";
 
@@ -59,8 +60,21 @@ import { hanIncludes, hanTest } from "../text/han";
 /** 广告类型 */
 export type AdKind = "video" | "quiz" | "game" | "download" | "unknown";
 
-/** 广告处理结果 */
-export type AdOutcome = "closed" | "timeout" | "aborted" | "skipped" | "cooldown" | "exhausted";
+/**
+ * 广告处理结果。
+ *
+ * ══ 为什么没有 timeout ══
+ *
+ * 用户规则 4 要求「75 秒仍无结束标识就按异常流程处理」，而异常流程就是
+ * 重启应用重走任务 —— 与规则 2 的未知广告完全同一条出路。
+ * 因此超时与找不到关闭控件都收敛成 `skipped`，只在日志/进度条文案上区分原因。
+ *
+ * 旧版还留着 `timeout` 表示「尽力了但没关掉，交给上层决定」，
+ * 上层轮盘据此只记失败不重启，广告就一直卡在屏幕上。
+ * 现在处理器自己负责重启，`timeout` 已无返回点，
+ * 保留这个成员只会让上层写出永不执行的分支，故删除。
+ */
+export type AdOutcome = "closed" | "aborted" | "skipped" | "cooldown" | "exhausted";
 
 /** 处理过程统计，用于日志复盘与「是否该重启」的判断 */
 export interface AdStats {
@@ -149,22 +163,49 @@ export interface AdHandlerDeps {
 /**
  * 时间参数。
  *
- * 依据用户反馈「有些广告比较长，关闭按钮很隐蔽」，
- * 总等待时间放宽到 5 分钟，而不是最初的 2 分钟。
+ * ══ 用户明确规定的超时规则（2026-12-18）══
+ *
+ * 「单条广告从进入广告页面开始计时，广告正常时长一般不超过 65 秒；
+ *   计时到达 75 秒仍没有出现广告结束标识、跳过按钮、奖励解锁入口，
+ *   判定广告超时卡住，按异常流程处理。」
+ *
+ * 因此总预算是 **75 秒**，不再是旧版的 5 分钟。
+ * 旧版「先纯等 30 秒黑屏期」也必须去掉：真机实测广告 3–6 秒就画出来了，
+ * 空等 30 秒等于把一半预算浪费在什么都不做上，
+ * 而且这段时间里关闭按钮可能已经出现又消失。
+ *
+ * 现在的做法是**从第一秒就开始轮询**，只留一个很短的加载宽限期，
+ * 期间不做「找不到关闭入口就放弃」的判断，避免把加载中的黑屏误判成卡死。
  */
 const TIMING = {
-  /** 广告刚打开的黑屏期，先纯等待，不做任何判断 */
-  warmupMs: 30_000,
+  /** 进入广告后的加载宽限期：这期间只观察，不判定卡死 */
+  warmupMs: 6_000,
   /** 单轮轮询间隔 */
-  pollIntervalMs: 3_000,
-  /** 总超时 */
-  totalTimeoutMs: 300_000,
+  pollIntervalMs: 2_000,
+  /**
+   * 单条广告总预算（用户规定 75 秒）。
+   * 到点仍没有结束标识 / 跳过按钮 / 奖励解锁入口，就按异常流程重启应用。
+   */
+  totalTimeoutMs: 75_000,
+  /** 正常广告时长上限（用户给的参考值 65 秒），仅用于日志与进度提示 */
+  normalMaxMs: 65_000,
   /** 点击后等待界面响应 */
   afterTapMs: 1_800,
+  /**
+   * 倒计时还在走时，最多等到第几秒。
+   * 超过这个点就不再因为「角落有数字」而继续等——
+   * 那多半是游戏画面里的分数，不是倒计时。
+   */
+  countdownWaitUntilMs: 68_000,
+  /**
+   * 主动把 Google Play 叫出来的时机。
+   * 必须明显早于 75 秒总预算，否则点完还没来得及等叉出现就超时了。
+   */
+  revealPlayAtMs: 45_000,
   /** 小游戏：先等这么久看会不会自动结束 */
-  gameWaitBeforeInteractMs: 45_000,
+  gameWaitBeforeInteractMs: 20_000,
   /** 小游戏：交互尝试上限 */
-  gameMaxInteractions: 40,
+  gameMaxInteractions: 12,
   /** 小游戏：每次交互间隔 */
   gameInteractionIntervalMs: 1_200,
   /** 答题后等待下一题加载 */
@@ -179,9 +220,17 @@ const TIMING = {
   aiMaxAttempts: 3,
 } as const;
 
-/** 广告 Activity 名特征 */
-const AD_ACTIVITY_PATTERN =
-  /AppLovin|FullscreenActivity|FullScreenWebViewDisplay|unity3d\.ads|Inneractive|Fyber|AdActivity|Interstitial|RewardedVideo|AdPlayer/i;
+/**
+ * 未知广告且找不到任何关闭控件时的统一说明。
+ *
+ * 用户要求原文：「在程序进度日志 / 进度条上标注原因：
+ * 『未知广告，未找到关闭控件，重启应用重试』」。
+ * 文案必须逐字一致，界面与日志共用这一个常量，避免两处写法不同。
+ */
+export const UNKNOWN_AD_RESTART_NOTICE = "未知广告，未找到关闭控件，重启应用重试";
+
+/** 超时卡住的统一说明（同样要上进度条） */
+export const AD_TIMEOUT_NOTICE = "广告超时卡住，重启应用重试";
 
 /** IdolChamp 包名。广告还在这个包里；跳去浏览器后包名会变 */
 export const HOST_PACKAGE = "com.nwz.ichampclient";
@@ -242,7 +291,7 @@ const AD_DUMP_TIMEOUT_MS = 12_000;
  * 只认 AppLovin / Fyber 这类 Activity 名，会把已经露出关闭按钮的页面当成「广告结束」。
  */
 const AD_STILL_OPEN_PATTERN =
-  /beeswax|ad-wrapper|ad_container|playable|ia_endcard|ia_ad_content|button_fullscreen_close|fullscreen_close|Advertisement/i;
+  /beeswax|ad-wrapper|ad_container|playable|ia_endcard|ia_ad_content|button_fullscreen_close|fullscreen_close|Advertisement|inter_container|inter_main|inter_native_ad_view|inter_end_page|inter_btn_close|bigo_ad_btn_close|inter_ad_label/i;
 
 /**
  * 广告关闭按钮的 resource-id 特征（**最高置信度定位手段**）。
@@ -642,14 +691,6 @@ export class AdHandler {
   };
 
   /**
-   * 本次广告已询问 AI 的次数。
-   *
-   * 用于限制 token 消耗：模型连续判断不出时及时放弃，
-   * 而不是每轮都问一遍把额度烧光。
-   */
-  private aiAttempts = 0;
-
-  /**
    * 已执行的小游戏交互次数。
    *
    * 改造前是布尔标志 `gameInteractionDone`：一旦进入盲点分支就锁死，
@@ -664,12 +705,6 @@ export class AdHandler {
 
   /** 是否已经点过下载按钮（避免反复点导致真的下载） */
   private downloadTapped = false;
-
-  /**
-   * 没有关闭按钮时的步骤：先点页面，再点左上角 Google Play，然后等关闭按钮。
-   * 点完还没出现，就再来一轮，最多三轮。
-   */
-  private revealStep: "page" | "play" | "wait" = "page";
 
   /** 已经做过几轮「点页面 → 点 Google Play」 */
   private revealCycles = 0;
@@ -713,6 +748,46 @@ export class AdHandler {
   /** 这支广告开始的时间。倒计时只在开头，不能对着会动的游戏画面一直等 */
   private adStartedAt = 0;
 
+  /**
+   * 本支广告的硬截止时间戳。
+   *
+   * 真机实测暴露的缺陷：原来只在轮次开头判 `while (now - start < 75s)`，
+   * 而单轮内部的「截图 → 点击 → 校验 → 再 dump」会串起十几秒，
+   * 于是第 5 轮在 71.7 秒进入、直到 91.8 秒才回到循环条件才判超时，
+   * **实际耗时超出用户规定的 75 秒预算 16.8 秒**。
+   * 现在每个耗时步骤前都查这个截止时间，到点立刻走异常流程。
+   */
+  private deadlineAt = 0;
+
+  /**
+   * 已经点过几次跳转箭头 »。
+   *
+   * 规则文档里的多段广告（Binance / Hamdoku）要求：
+   * 第一段进度条走完 → 点右上角箭头进第二段 → 再点一次箭头 → 才出现叉。
+   * 有的广告是三段。这里上限给 4 次，超过仍没有叉就按未知广告处理。
+   */
+  private arrowTaps = 0;
+
+  /** 最近一次点箭头的时间，避免同一帧连点 */
+  private arrowTappedAt = 0;
+
+  /**
+   * 进度条卡住时补点屏幕的次数。
+   *
+   * 规则文档：「进度条中途会突然停止，需再次点击屏幕才继续」。
+   * 判据是连续多帧画面几乎不变且没有关闭入口，这时点一下画面中部推动它。
+   */
+  private stalledTaps = 0;
+
+  /** 上一帧画面，用来判断进度条是不是停住了 */
+  private lastFrame: RgbaImage | null = null;
+
+  /** 连续几帧画面几乎没变 */
+  private staticFrames = 0;
+
+  /** 因为顶部压着通知横幅而推迟点击的次数 */
+  private bannerWaits = 0;
+
   constructor(deps: AdHandlerDeps) {
     this.deps = deps;
   }
@@ -720,6 +795,17 @@ export class AdHandler {
   /** 读取本次统计 */
   getStats(): AdStats {
     return { ...this.stats };
+  }
+
+  /**
+   * 75 秒预算是否已用尽。
+   *
+   * 每个耗时步骤（截图 / 点击 / 等待 / dump）前都要问一次，
+   * 保证「计时到 75 秒就判超时」，不会被单轮内部的串联耗时拖到 90 秒。
+   * 未开始计时（deadlineAt 为 0）时一律视为还有预算。
+   */
+  private outOfBudget(): boolean {
+    return this.deadlineAt > 0 && Date.now() >= this.deadlineAt;
   }
 
   /**
@@ -778,7 +864,9 @@ export class AdHandler {
   /**
    * 主流程：处理一次广告。
    *
-   * @returns closed 表示已回到 App；timeout 表示尽力但失败（调用方决定是否重启）
+   * @returns closed 表示已回到 App（**不代表奖励到账**，调用方必须另行核对）；
+   *   skipped 表示判定卡死并已重启应用，调用方需重走任务流程；
+   *   cooldown / exhausted 表示还没进入广告；aborted 表示用户中止。
    */
   async handle(): Promise<AdOutcome> {
     const startedAt = Date.now();
@@ -803,7 +891,13 @@ export class AdHandler {
       return "cooldown";
     }
 
-    logger.info("ad", "广告开始，先等待黑屏期", { warmupMs: TIMING.warmupMs });
+    this.deadlineAt = startedAt + TIMING.totalTimeoutMs;
+    logger.info("ad", "广告开始计时", {
+      budgetMs: TIMING.totalTimeoutMs,
+      normalMaxMs: TIMING.normalMaxMs,
+      warmupMs: TIMING.warmupMs,
+    });
+    this.reportElapsed(startedAt, "等待广告播完");
 
     const sizeTask = this.deps.driver
       .getSpec(this.deps.serial)
@@ -816,15 +910,13 @@ export class AdHandler {
         logger.debug("ad", "读取屏幕尺寸失败，关闭浮层时改用节点边界");
       });
 
-    let warmed = 0;
-    while (warmed < TIMING.warmupMs) {
-      const slice = Math.min(5_000, TIMING.warmupMs - warmed);
-      if (!(await humanPause(slice))) {
-      return "aborted";
-    }
-      warmed += slice;
-      this.reportElapsed(startedAt, "等待广告播完");
-    }
+    /**
+     * 不再纯等 30 秒黑屏期。
+     *
+     * 用户把单条广告预算定为 75 秒，空等 30 秒会吃掉 40% 预算，
+     * 而且真机实测广告 3–6 秒就画出来了。现在从第一秒就开始轮询，
+     * 只在宽限期内不做「找不到关闭入口就放弃」的判断。
+     */
     await sizeTask;
 
     /** 轮次计数，用于日志编号（排查时能一眼看出跑到第几轮） */
@@ -833,7 +925,7 @@ export class AdHandler {
     /** 连续抓不到 UI 树的轮数，用于区分「广告已关」与「读屏失败」 */
     let emptyDumpStreak = 0;
 
-    while (Date.now() - startedAt < TIMING.totalTimeoutMs) {
+    while (!this.outOfBudget()) {
       if (isStopped()) {
         return "aborted";
       }
@@ -882,6 +974,18 @@ export class AdHandler {
       }
       const nodes = xml ? parseUiNodes(xml) : [];
 
+      /**
+       * dump 之后再查一次预算。
+       *
+       * `isAdShowing()` 内部已经 dump 过一次，这里又 dump 一次，
+       * 真机上两次合计可达十几秒（广告页 uiautomator 经常慢到超时重试）。
+       * 只在轮次开头查预算的话，这两步就能把判定拖过 75 秒——
+       * 真机那次 71.7 秒进入、91.8 秒才判超时，正是这么来的。
+       */
+      if (this.outOfBudget()) {
+        break;
+      }
+
       if (nodes.length === 0) {
         emptyDumpStreak += 1;
       } else {
@@ -928,30 +1032,62 @@ export class AdHandler {
        * 小游戏没有关闭入口时不戳角落。全部失败就重启应用。
        */
       this.reportElapsed(startedAt, "");
+
+      /**
+       * 关闭动作本身要花十几秒（截图 + 点击 + 校验 + 再 dump）。
+       * 预算已经用尽就不再开新一轮，直接走异常流程，
+       * 否则会像真机那次一样从 71.7 秒一路拖到 91.8 秒。
+       */
+      if (this.outOfBudget()) {
+        break;
+      }
       const step = await this.advanceClose(nodes, elapsedMs);
       if (step === "closed") {
-          this.stats.elapsedMs = Date.now() - startedAt;
+        this.stats.elapsedMs = Date.now() - startedAt;
         logger.info("ad", "关闭成功", { round, ...this.getStats() });
-          return "closed";
-        }
+        return "closed";
+      }
       if (step === "aborted") {
         return "aborted";
       }
       if (step === "skipped") {
-        logger.warn("ad", "标记异常广告，重启应用后换下一条", { round, elapsedMs });
-        if (!(await this.restartHostApp()) && isStopped()) {
-          return "aborted";
-        }
-        this.stats.elapsedMs = Date.now() - startedAt;
-        return "skipped";
+        // 两种原因必须分开标注：预算耗尽是「超时卡住」，
+        // 找不到任何关闭控件才是「未知广告」。用户要求日志能看出真因。
+        return this.giveUpAndRestart(
+          round,
+          this.outOfBudget() ? AD_TIMEOUT_NOTICE : UNKNOWN_AD_RESTART_NOTICE,
+        );
       }
 
       await humanPause(TIMING.pollIntervalMs);
     }
 
-    this.stats.elapsedMs = Date.now() - startedAt;
-    logger.warn("ad", "广告处理超时，未能在时限内关闭", { round, ...this.getStats() });
-    return "timeout";
+    /**
+     * 75 秒到点仍没有结束标识 / 跳过按钮 / 奖励解锁入口。
+     * 按用户规定走异常流程：重启应用、重新走任务流程，并把原因写上进度条。
+     */
+    return this.giveUpAndRestart(round, AD_TIMEOUT_NOTICE);
+  }
+
+  /**
+   * 判定广告卡死后的统一收尾：标注原因 → 重启应用 → 返回 skipped。
+   *
+   * 上层看到 skipped 会重新走任务流程（回首页 → 重新进入口 → 再看一条），
+   * 而不是把这条广告当成看完去领奖励。
+   *
+   * @param notice 必须上进度条与日志的原因文案
+   */
+  private async giveUpAndRestart(round: number, notice: string): Promise<AdOutcome> {
+    this.stats.elapsedMs = Date.now() - this.adStartedAt;
+    this.deps.logger.warn("ad", notice, {
+      round,
+      ...this.getStats(),
+    });
+    this.deps.onStatus?.(notice);
+    if (!(await this.restartHostApp()) && this.deps.isStopped()) {
+      return "aborted";
+    }
+    return "skipped";
   }
 
   /**
@@ -1085,6 +1221,9 @@ export class AdHandler {
     nodes: UiNode[],
     elapsedMs: number,
   ): Promise<"closed" | "acted" | "wait" | "skipped" | "aborted"> {
+    if (this.outOfBudget()) {
+      return "skipped";
+    }
     const screen = this.screen ?? estimateScreen(nodes);
     const webview = treeHasWebView(nodes);
     const closeNode = findCloseNode(nodes);
@@ -1098,16 +1237,20 @@ export class AdHandler {
       countdown: countdownNode ? `${countdownNode.text} ${countdownNode.desc}`.trim() : "",
     });
 
-      if (this.detectedKind === "quiz" && (await this.answerQuiz(nodes))) {
-        this.stats.attempts += 1;
+    if (this.detectedKind === "quiz" && (await this.answerQuiz(nodes))) {
+      this.stats.attempts += 1;
       return "acted";
-      }
+    }
     if (await this.tryInstallSheetClose(nodes)) {
-        this.stats.attempts += 1;
+      this.stats.attempts += 1;
       return "acted";
     }
 
-    if (countdownNode && elapsedMs < 70_000) {
+    /**
+     * 倒计时还在走就先等它走完（规则 3：奖励没解锁前绝不能判结束）。
+     * 但只等到 countdownWaitUntilMs，再往后的角落数字多半是游戏分数。
+     */
+    if (countdownNode && elapsedMs < TIMING.countdownWaitUntilMs && !this.outOfBudget()) {
       this.sawCountdown = true;
       this.countdownClear = 0;
       this.deps.logger.info("ad", "倒计时还在，先等它走完", { text: countdownNode.text });
@@ -1150,13 +1293,56 @@ export class AdHandler {
     return result === "same" ? "miss" : result;
   }
 
-  /** 第二层：用 btn 目录里的小图在四个角做相似度匹配，并读倒计时数字 */
+  /**
+   * 第二层：截图识别。
+   *
+   * 顺序（按置信度从高到低，全部来自规则文档与真机实测）：
+   *   1. 顶部压着系统通知横幅 → 先等它消失，绝不点（会点到微信上）；
+   *   2. 角落倒计时还在 → 等它走完（规则 3：不许提前判结束）；
+   *   3. 形状识别出的 ✕ → 点它（叉不在控件树里时这是唯一可靠手段）；
+   *   4. 模板匹配出的 ✕（已过形状门禁）→ 点它；
+   *   5. 右上角跳转箭头 » → 点它进下一段广告，**不是关闭**；
+   *   6. 左上角 Google Play / INSTALL → 点它，等叉出现；
+   *   7. 进度条停住 → 点一下画面推动它；
+   *   8. 交视觉大模型；
+   *   9. 都没有 → 按未知广告处理。
+   */
   private async lookAtCorners(
     nodes: UiNode[],
     elapsedMs: number,
   ): Promise<"closed" | "acted" | "wait" | "skipped" | "aborted"> {
+    if (this.outOfBudget()) {
+      return "skipped";
+    }
     let image = await this.grabImage();
     if (!image) {
+      return "wait";
+    }
+
+    /**
+     * 通知横幅会盖住右上角的叉。真机实测微信横幅持续约 5 秒，
+     * 这期间点叉会把微信拉到前台，广告反而没关掉。
+     */
+    if (hasNotificationBanner(image) && this.bannerWaits < 4 && !this.outOfBudget()) {
+      this.bannerWaits += 1;
+      this.deps.logger.info("ad", "顶部有系统通知横幅，等它消失再点关闭", {
+        waits: this.bannerWaits,
+      });
+      this.deps.onStatus?.("顶部有通知遮挡，等它消失");
+      if (!(await this.deps.humanPause(2_000))) {
+        return "aborted";
+      }
+      return "wait";
+    }
+
+    /**
+     * 游戏广告的倒计时在左下角，控件树里没有它。
+     * 规则文档：必须等它走完再点页面，否则点不出 Google Play。
+     */
+    if (this.countdownInCorner(image, elapsedMs)) {
+      this.sawCountdown = true;
+      this.countdownClear = 0;
+      this.deps.logger.info("ad", "左下角倒计时还在，等它走完再点页面");
       return "wait";
     }
 
@@ -1164,7 +1350,8 @@ export class AdHandler {
     if (hit === "countdown") {
       return "wait";
     }
-    if (hit === "none") {
+    if (hit === "none" && !this.outOfBudget()) {
+      // 重截一次要 6 秒左右（截图 + 模板匹配），预算不够就别再截
       this.deps.logger.info("ad", "模板没有命中，再截一次图");
       if (!(await this.deps.humanPause(700))) {
         return "aborted";
@@ -1184,10 +1371,33 @@ export class AdHandler {
       hit = "none";
     }
 
+    /**
+     * 形状识别层：叉画在画面上、控件树里没有它时的主力手段。
+     * 真机实测 Appier 广告整页只有一个全屏可点容器，只有这条路能找到叉。
+     */
+    const glyphs = findAdGlyphs(image);
+    const glyphClose = glyphs.find(
+      (g) =>
+        g.kind === "close" &&
+        closeHitNearEdge(g.x, g.y, image.width, image.height) &&
+        !this.closeAlreadyFailed(g.x, g.y),
+    );
+    this.deps.logger.info("ad", "第2层 形状", {
+      hits: glyphs.map((g) => `${g.kind}@${g.x},${g.y}:${g.score}`).join(" "),
+    });
+
     // 顶部已经能看到 Google Play / INSTALL 时，先走它。底部那个假叉不能挡住。
     const playReady = Date.now() - this.playTappedAt > 5_000;
     const seenPlay = playReady ? this.locatePlay(image) : null;
-    const topClose = hit && hit !== "none" && hit.kind === "close" && hit.y < image.height * 0.22;
+    const topClose =
+      (hit && hit !== "none" && hit.kind === "close" && hit.y < image.height * 0.22) ||
+      (glyphClose && glyphClose.y < image.height * 0.22);
+
+    if (glyphClose && (!seenPlay || topClose)) {
+      const tapped = await this.tapChecked(glyphClose.x, glyphClose.y, false, "形状关闭", "close");
+      return tapped === "same" ? "wait" : tapped;
+    }
+
     if (seenPlay && !topClose) {
       return this.flashPlay(image, seenPlay);
     }
@@ -1196,18 +1406,56 @@ export class AdHandler {
       return this.flashPlay(image, { x: hit.x, y: hit.y });
     }
 
-    if (hit && hit !== "none") {
+    if (hit && hit !== "none" && hit.kind === "close") {
       const tapped = await this.tapChecked(hit.x, hit.y, false, "模板关闭", "close");
       return tapped === "same" ? "wait" : tapped;
     }
 
-    // 七十秒还关不掉，就主动把 Google Play 叫出来再点。一条广告不该再空转到几分钟。
-    if (elapsedMs >= 70_000 && this.revealCycles < 2 && playReady) {
-      return this.flashPlay(image, null);
+    /**
+     * 跳转箭头 »：规则文档里的多段广告。
+     * 第一段进度条走完 → 点箭头进第二段 → 再点一次 → 才出现叉。
+     * 点完必须回到主循环重新找叉，绝不能在这里判结束。
+     */
+    const arrow =
+      (hit && hit !== "none" && hit.kind === "arrow" ? hit : null) ??
+      glyphs.find((g) => g.kind === "arrow" && g.y < image.height * 0.3) ??
+      null;
+    if (arrow && this.arrowTaps < 4 && Date.now() - this.arrowTappedAt > 3_000) {
+      this.arrowTaps += 1;
+      this.arrowTappedAt = Date.now();
+      this.deps.logger.info("ad", "点右上角跳转箭头，进入下一段广告", {
+        x: arrow.x,
+        y: arrow.y,
+        taps: this.arrowTaps,
+      });
+      this.deps.onStatus?.(`多段广告，点箭头进入第 ${this.arrowTaps + 1} 段`);
+      const tapped = await this.tapChecked(arrow.x, arrow.y, false, "跳转箭头");
+      return tapped === "same" ? "wait" : tapped === "closed" ? "acted" : tapped;
     }
-    if (elapsedMs >= 100_000 && this.revealCycles >= 2) {
-      this.deps.logger.warn("ad", "超过一百秒仍没有关闭按钮，放弃这一支");
-      return "skipped";
+
+    /**
+     * 进度条中途停住：规则文档明确要求「再次点击屏幕才继续」。
+     * 判据是连续多帧画面几乎不变，且当下没有任何关闭入口。
+     */
+    const stalled = this.frameStalled(image);
+    if (stalled && this.stalledTaps < 3 && elapsedMs > TIMING.warmupMs) {
+      this.stalledTaps += 1;
+      const screen = this.screen ?? { width: image.width, height: image.height };
+      this.deps.logger.info("ad", "画面连续多帧没变，点一下屏幕推动进度条", {
+        taps: this.stalledTaps,
+      });
+      const tapped = await this.tapChecked(
+        Math.round(screen.width * 0.5),
+        Math.round(screen.height * 0.45),
+        false,
+        "推动进度条",
+      );
+      return tapped === "same" ? "wait" : tapped === "closed" ? "acted" : tapped;
+    }
+
+    // 预算过半还关不掉，就主动把 Google Play 叫出来再点。
+    if (elapsedMs >= TIMING.revealPlayAtMs && this.revealCycles < 2 && playReady) {
+      return this.flashPlay(image, null);
     }
 
     const looked = await this.askVision(image, elapsedMs);
@@ -1217,7 +1465,29 @@ export class AdHandler {
     if (looked !== "none") {
       return looked;
     }
-    return this.finishWithoutClose(nodes, image);
+    return this.finishWithoutClose(nodes, image, elapsedMs);
+  }
+
+  /**
+   * 画面是不是停住了。
+   *
+   * 连续 3 帧差异都小于 2（几乎逐像素相同）才算停住。
+   * 视频广告每帧都在动，不会命中；进度条卡住时才会命中。
+   */
+  private frameStalled(image: RgbaImage): boolean {
+    const previous = this.lastFrame;
+    this.lastFrame = image;
+    if (!previous) {
+      this.staticFrames = 0;
+      return false;
+    }
+    const distance = frameDistance(previous, image);
+    if (distance < 2) {
+      this.staticFrames += 1;
+    } else {
+      this.staticFrames = 0;
+    }
+    return this.staticFrames >= 3;
   }
 
   /**
@@ -1229,6 +1499,7 @@ export class AdHandler {
     const digits = this.readAnyCornerDigits(image);
     this.deps.logger.info("ad", "第2层 模板", {
       close: matches.close ? `${matches.close.name} ${matches.close.score} @${matches.close.x},${matches.close.y}` : "",
+      arrow: matches.arrow ? `${matches.arrow.name} ${matches.arrow.score} @${matches.arrow.x},${matches.arrow.y}` : "",
       countdown: matches.countdown
         ? `${matches.countdown.name} ${matches.countdown.score} @${matches.countdown.x},${matches.countdown.y}`
         : "",
@@ -1237,13 +1508,13 @@ export class AdHandler {
     });
 
     const countdownVisible = Boolean(matches.countdown) || Boolean(digits);
-    if (countdownVisible && elapsedMs < 70_000) {
+    if (countdownVisible && elapsedMs < TIMING.countdownWaitUntilMs) {
       this.sawCountdown = true;
       this.countdownClear = 0;
       this.deps.logger.info("ad", "左下或角落倒计时还在，等它结束再点", { digits: digits ?? "" });
       return "countdown";
     }
-    if (this.sawCountdown && this.countdownClear < 1 && elapsedMs < 70_000) {
+    if (this.sawCountdown && this.countdownClear < 1 && elapsedMs < TIMING.countdownWaitUntilMs) {
       this.countdownClear += 1;
       this.deps.logger.info("ad", "倒计时刚结束，再看一帧确认");
       return "countdown";
@@ -1257,6 +1528,9 @@ export class AdHandler {
         x: matches.close.x,
         y: matches.close.y,
       });
+    }
+    if (matches.arrow && matches.arrow.y < image.height * 0.3) {
+      return matches.arrow;
     }
     if (matches.play && matches.play.y < image.height * 0.22) {
       return matches.play;
@@ -1295,6 +1569,16 @@ export class AdHandler {
     image: RgbaImage,
     known: { x: number; y: number } | null,
   ): Promise<"closed" | "acted" | "wait" | "skipped" | "aborted"> {
+    /**
+     * 预算耗尽就不再点页面找 Google Play。
+     *
+     * 这条路走的是 fastTap，**绕过了 tapChecked 的预算闸**。
+     * 真机实测（2026-12-18）：45 秒长倒计时结束后，这里连做两轮
+     * 「点页面 → 等 → 截图 → 找 Play」，把判定从 75 秒拖到 89.7 秒。
+     */
+    if (this.outOfBudget()) {
+      return "skipped";
+    }
     const screen = this.screen ?? { width: image.width, height: image.height };
     const pageX = Math.round(screen.width * 0.5);
     const pageY = Math.round(screen.height * 0.42);
@@ -1334,7 +1618,6 @@ export class AdHandler {
     this.revealCycles += 1;
     this.playTappedAt = Date.now();
     this.stats.usedGooglePlay = true;
-    this.revealStep = "wait";
     this.deps.logger.info("ad", "已点 Google Play，等待关闭按钮出现", {
       ...point,
       cycle: this.revealCycles,
@@ -1441,41 +1724,73 @@ export class AdHandler {
   }
 
   /**
-   * 第四层，或者放弃。
-   * 小游戏不点角落。普通广告每个角最多点一次。
+   * 所有已知样式都没匹配上时的收尾。
+   *
+   * ══ 用户规则 2（不可放宽）══
+   * 「遇到不在清单里、且找不到任何可点击跳过 / 关闭按钮的广告：
+   *   **不要盲目乱点**，判定为广告卡死，执行重启 App，重新走任务流程。」
+   *
+   * 因此这里**删掉了旧版的「四角保底点击」**。
+   * 旧版会在四个角各盲点一次，真机上把广告链接点开、跳进浏览器，
+   * 反而让状态更不可控，也违反用户「不要盲目乱点」的明确要求。
+   *
+   * 现在的做法：
+   *   - 加载宽限期内（前 6 秒）只等待，广告可能还没画出来；
+   *   - 小游戏 / 互动广告先给交互机会（规则 9：完成互动才出叉）；
+   *   - 其余情况直接判卡死，交由主循环重启并标注统一文案。
    */
   private async finishWithoutClose(
     nodes: UiNode[],
     image: RgbaImage,
+    elapsedMs: number,
   ): Promise<"closed" | "acted" | "wait" | "skipped" | "aborted"> {
+    if (this.outOfBudget()) {
+      return "skipped";
+    }
+    if (elapsedMs < TIMING.warmupMs) {
+      this.deps.logger.info("ad", "广告还在加载宽限期，先等待", { elapsedMs });
+      return "wait";
+    }
+
     const game = this.detectedKind === "game" || looksLikeMiniGame(nodes);
     if (game) {
+      /**
+       * 小游戏 / 互动广告：规则文档要求先完成互动才会出叉。
+       * 这里做小批量交互后立即交还主循环，X 一出现就能马上关掉。
+       */
+      if (this.gameInteractionsDone < TIMING.gameMaxInteractions) {
+        const acted = await this.handleGameAd(nodes, elapsedMs);
+        if (acted) {
+          return "acted";
+        }
+      }
       this.quietRounds += 1;
       this.deps.logger.info("ad", "小游戏还没有关闭入口", { quietRounds: this.quietRounds });
-      if (this.quietRounds >= 2) {
-        this.deps.logger.warn("ad", "小游戏多轮没有关闭入口，跳过本轮，不点角落");
+      if (this.quietRounds >= 3) {
+        this.deps.logger.warn("ad", "小游戏多轮没有关闭入口，按未知广告处理");
         return "skipped";
       }
       return "wait";
     }
 
-    if ((this.visionMisses >= 2 && this.fallbackTaps >= 1) || this.fallbackTaps >= 4) {
-      this.deps.logger.warn("ad", "关闭入口都没找到，准备重启应用", {
-        visionMisses: this.visionMisses,
-        fallbackTaps: this.fallbackTaps,
-      });
-      return "skipped";
+    /**
+     * 下载类广告：点一次下载按钮切到 endcard，露出 Google Play。
+     * 这是规则文档里的已知样式，不算盲点。
+     */
+    if (this.detectedKind === "download" && !this.downloadTapped) {
+      if (await this.handleDownloadAd(nodes)) {
+        return "acted";
+      }
     }
 
-    const point = fallbackCorner(image.width, image.height, this.fallbackTaps);
-    this.fallbackTaps += 1;
-    this.deps.logger.info("ad", "第4层 角落保底，本轮只点一次", {
-      x: point.x,
-      y: point.y,
-      attempt: this.fallbackTaps,
+    this.deps.logger.warn("ad", "已知样式都没匹配上，也没有任何关闭控件", {
+      elapsedMs,
+      visionMisses: this.visionMisses,
+      kind: this.detectedKind,
+      nodeCount: nodes.length,
+      imageSize: `${image.width}x${image.height}`,
     });
-    const tapped = await this.tapChecked(point.x, point.y, false, "角落保底");
-    return tapped === "same" ? "wait" : tapped;
+    return "skipped";
   }
 
   /**
@@ -1492,6 +1807,18 @@ export class AdHandler {
   ): Promise<"closed" | "acted" | "wait" | "aborted" | "same"> {
     if (this.deps.isStopped()) {
       return "aborted";
+    }
+    /**
+     * 预算耗尽就不再点击。
+     *
+     * 一次点击要走「截图 → 点 → 等跳转 → 再截图 → 再 dump」，实测十几秒。
+     * 真机那次正是这一步把 71.7 秒拖到 91.8 秒。到点必须立刻停手。
+     */
+    if (this.outOfBudget()) {
+      this.deps.logger.warn("ad", "75 秒预算已用尽，停止点击", { label });
+      // 返回 wait 而不是 aborted：aborted 会被上层当成用户中止而终止整个任务。
+      // wait 让主循环回到条件判断，自然走「超时 → 重启 → 重走流程」。
+      return "wait";
     }
     const before = await this.grabImage();
     // 关闭叉很小，前面若再空等十几秒，坐标就过期，一点就点进广告链接。
@@ -1571,95 +1898,9 @@ export class AdHandler {
     return "closed";
   }
 
-  /** 点击后确认是否真的关闭 */
-  private async confirmClosed(): Promise<boolean> {
-    await this.deps.humanPause(TIMING.afterTapMs);
-    return !(await this.isAdShowing());
-  }
-
   /* ---------------------------------------------------------------------- */
   /*                          策略 1：关闭按钮                                */
   /* ---------------------------------------------------------------------- */
-
-  /**
-   * 找关闭按钮并点击。
-   *
-   * ══ 两级策略（按置信度从高到低）══
-   *
-   * 1. **按 resource-id 精确匹配**（首选）
-   *    实测发现 Fyber 广告的关闭按钮是
-   *    `com.nwz.ichampclient:id/ia_clickable_close_button`，
-   *    clickable=true，位置 [1108,135][1236,263]。
-   *    有 id 就绝不靠猜——这是 100% 可靠的手段。
-   *
-   * 2. **几何猜法兜底**（未知 SDK）
-   *    无 id、无 text 时，用「右上角/左上角 + 面积小 + 可点击」组合定位。
-   *    这条路径脆弱，只在没有 id 可用时启用。
-   *
-   * 关键取舍：两条路都找不到就返回 false，**绝不盲点坐标**。
-   * 盲点会点进广告内容（跳转应用商店），反而让状态更不可控。
-   */
-  private async tryCloseButton(nodes: UiNode[]): Promise<boolean> {
-    if (nodes.length === 0) {
-      return false;
-    }
-
-    // ---- 第 1 级：按 resource-id 精确命中 ----
-    const byId = this.findCloseById(nodes);
-    if (byId) {
-      /**
-       * 红线校验不可省略。
-       *
-       * 即使 id 命中关闭按钮，也必须过一遍护栏：
-       * 万一某个 SDK 把投票入口的 id 起成 close 之类，
-       * 这里就是最后一道防线。护栏拒绝时退回几何路径。
-       */
-      const idDecision = VoteGuard.checkNode(byId, "ad");
-      if (!idDecision.allowed) {
-        this.deps.logger.warn("ad", "护栏拒绝按 id 命中的关闭按钮", {
-          reason: idDecision.reason,
-          id: byId.resourceId,
-        });
-      } else {
-        const c = nodeCenter(byId);
-        this.deps.logger.info("ad", "按 id 命中关闭按钮", {
-          id: byId.resourceId,
-          x: c.x,
-          y: c.y,
-        });
-        const tapped = await this.deps.humanTap(c.x, c.y, "dismiss-popup");
-        if (tapped) {
-          this.stats.closeIdHits += 1;
-        }
-        return tapped;
-      }
-    }
-
-    // 没有 close 字样时，四个角的小按钮都看，不限定右上角
-    const target = findCornerCloseNode(nodes);
-    if (!target) {
-      return false;
-    }
-
-    // 红线校验：使用 ad 场景（广告元素无 resource-id，白名单无法枚举）
-    const decision = VoteGuard.checkNode(target, "ad");
-    if (!decision.allowed) {
-      this.deps.logger.warn("ad", "护栏拒绝点击该元素", {
-        reason: decision.reason,
-        text: target.text,
-        id: target.resourceId,
-      });
-      return false;
-    }
-
-    const c = nodeCenter(target);
-    this.deps.logger.info("ad", "点击关闭按钮（几何定位）", {
-      x: c.x,
-      y: c.y,
-      size: `${target.width}x${target.height}`,
-    });
-    return this.deps.humanTap(c.x, c.y, "dismiss-popup");
-  }
 
   /**
    * 按 resource-id 查找关闭按钮。
@@ -1786,131 +2027,48 @@ export class AdHandler {
     return true;
   }
 
-  private async tryGooglePlayEndcard(nodes: UiNode[]): Promise<boolean> {
-    if (this.detectedKind === "quiz" || isPlayInstallSheet(nodes) || this.revealCycles >= 3) {
-      return false;
-    }
-
-    const screen = this.screen ?? estimateScreen(nodes);
-
-    // 选项菜单不是关闭按钮。先点页面空白处把它收起来，不要点 Report
-    if (isAdChoicesMenu(nodes)) {
-      const closed = await this.fastTap(
-        Math.round(screen.width * 0.5),
-        Math.round(screen.height * 0.48),
-        "点页面露出 Google Play",
-      );
-      if (!closed) {
-        return false;
-      }
-      await this.deps.humanPause(700);
-    }
-
-    if (await this.countdownStillRunning()) {
-      this.deps.logger.info("ad", "左下角倒计时还在，等它结束再点 Google Play");
-      await this.deps.humanPause(3_000);
-      return true;
-    }
-
-    if (this.revealStep === "page" || this.revealStep === "play") {
-      return this.tapPageThenPlay(screen);
-    }
-
-    if (Date.now() - this.playTappedAt < 5_000) {
-      return false;
-    }
-    this.revealCycles += 1;
-    this.revealStep = "page";
-    this.deps.logger.info("ad", "点了 Google Play 还没有关闭按钮，再点一次页面", {
-      cycle: this.revealCycles,
-    });
-    return false;
-  }
-
   /**
-   * 点页面让 Google Play 亮出来，并马上点它。
+   * 左下角那块深色底亮字的小块还在，说明游戏广告的倒计时没走完。
    *
-   * 这颗按钮没有节点，点一下页面后最多亮四五秒。
-   * 中间如果再去读界面，或者按平时那样等一两秒，点下去时它已经消失。
-   * 所以先截图把位置记住，再点一次页面，紧接着点记住的坐标。
+   * 规则文档里的游戏广告（Township）倒计时在**左下角**，
+   * 不在右上角，控件树里也没有它，只能靠像素认。
+   * 只在预算前段等；再往后左下角的深色亮点多半是游戏画面在动。
    */
-  private async tapPageThenPlay(screen: { width: number; height: number }): Promise<boolean> {
-    const pageX = Math.round(screen.width * 0.5);
-    const pageY = Math.round(screen.height * 0.48);
+  private countdownInCorner(image: RgbaImage, elapsedMs: number): boolean {
+    if (elapsedMs >= TIMING.countdownWaitUntilMs) {
+      return false;
+    }
+    if (!bottomLeftCountdown(image)) {
+      this.cornerCountdownStill = 0;
+      return false;
+    }
 
-    if (!this.learnedPlayPoint) {
-      const revealed = await this.fastTap(pageX, pageY, "点页面露出 Google Play");
-      if (!revealed) {
+    /**
+     * 画面必须还在动，否则那不是倒计时。
+     *
+     * ══ 真机实测的误判（2026-12-18）══
+     * CapCut 的 endcard 左下角有个很小的 ⓘ 图标，
+     * `bottomLeftCountdown` 的判据（暗底 + 少量亮点）完全命中它。
+     * 而 endcard 是**静止画面**，于是连续 5 轮都报「左下角倒计时还在」，
+     * 白等 35 秒直到 75 秒预算耗尽——真正的倒计时只有 7 秒且早已走完。
+     *
+     * 真倒计时的画面一定在变（数字递减、进度条推进）。
+     * 连续两帧几乎完全一致，说明画面停住了，那个「数字」是固定图案，
+     * 不能再等，必须继续往下找关闭控件或判卡死。
+     */
+    const previous = this.lastFrame;
+    if (previous && frameDistance(previous, image) < 2) {
+      this.cornerCountdownStill += 1;
+      if (this.cornerCountdownStill >= 2) {
+        this.deps.logger.info("ad", "左下角数字不动且画面静止，不是倒计时", {
+          stillFrames: this.cornerCountdownStill,
+        });
         return false;
       }
-      await this.deps.humanPause(700);
-      this.learnedPlayPoint = await this.capturePlayPoint();
-      this.deps.logger.info("ad", "记下 Google Play 的位置", {
-        point: this.learnedPlayPoint ?? playBadgePoint(screen.width, screen.height),
-      });
+    } else {
+      this.cornerCountdownStill = 0;
     }
-
-    const point = this.learnedPlayPoint ?? playBadgePoint(screen.width, screen.height);
-    const revealedAgain = await this.fastTap(pageX, pageY, "点页面露出 Google Play");
-    if (!revealedAgain) {
-      return false;
-    }
-    // 按钮需要一瞬间才画出来，但不能久等到它消失
-    await this.deps.humanPause(600);
-    const tapped = await this.fastTap(point.x, point.y, "点左上角 Google Play");
-    if (!tapped) {
-      return false;
-    }
-
-    this.revealStep = "wait";
-    this.playTappedAt = Date.now();
-    this.stats.usedGooglePlay = true;
-    this.deps.logger.info("ad", "已点 Google Play，等待关闭按钮出现", point);
-    await this.deps.humanPause(2_000);
     return true;
-  }
-
-  /** 点完页面立刻截图，只在左上角找那颗四色图标 */
-  private async capturePlayPoint(): Promise<{ x: number; y: number } | null> {
-    try {
-      const shot = await this.deps.driver.screenshot(this.deps.serial);
-      const image = decodePngRgba(shot.buffer);
-      if (!image) {
-        return null;
-      }
-      const point = findPlayBadge(image);
-      if (!point || point.x > image.width * 0.2 || point.y > image.height * 0.18) {
-        return null;
-      }
-      return point;
-    } catch (error) {
-      this.deps.logger.debug("ad", "截图找 Google Play 失败", {
-        reason: error instanceof Error ? error.message.slice(0, 60) : String(error),
-      });
-      return null;
-    }
-  }
-
-  /**
-   * 左下角那块倒计时还在，就先别点 Google Play。
-   *
-   * 只在开头一分半内等。再往后左下角仍有深色和亮点，
-   * 多半是游戏画面在动，不能因此一直不点。
-   */
-  private async countdownStillRunning(): Promise<boolean> {
-    if (this.adStartedAt > 0 && Date.now() - this.adStartedAt > 90_000) {
-      return false;
-    }
-    try {
-      const shot = await this.deps.driver.screenshot(this.deps.serial);
-      const image = decodePngRgba(shot.buffer);
-      if (!image) {
-        return false;
-      }
-      return bottomLeftCountdown(image);
-    } catch {
-      return false;
-    }
   }
 
   /** 不等待点击前后的长停顿。这颗按钮只亮几秒，慢一点就点空 */
@@ -2103,6 +2261,12 @@ export class AdHandler {
         break;
       }
       if (this.gameInteractionsDone >= TIMING.gameMaxInteractions) {
+        break;
+      }
+      // 每次交互约 5 秒，一批 2 次就是 12 秒。预算不够就立刻收手，
+      // 否则小游戏这条路最容易把 75 秒拖成 90 秒。
+      if (this.outOfBudget()) {
+        this.deps.logger.warn("ad", "预算已用尽，停止小游戏交互");
         break;
       }
 

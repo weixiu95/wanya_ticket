@@ -1,0 +1,752 @@
+/**
+ * 任务 4：看广告获取游戏券。
+ *
+ * ══ 真机实测的完整流程（2026-12-18，HONOR MLY-AN00 / 1236×2664）══
+ *
+ *   1. 首页「今日任務」第三个图标「小游戲」
+ *      → 进入 `com.tnk.gamesdk.GameShopActivity`
+ *   2. 页面顶部卡片：「今日剩余游戏券  4张」
+ *      下面一行按钮：「观看广告获取游戏券 (0/10)」
+ *   3. 点这一行 → 先弹「正在尋找最佳廣告」→ 进入广告
+ *      实测走 **Bigo Ads**：`sg.bigo.ads.api.CompanionAdActivity`
+ *   4. 关闭广告（右上角 `id/inter_btn_close` / `id/bigo_ad_btn_close`）
+ *   5. 弹出奖励弹窗：「广告观看完毕！」「已充值1张游戏券。」「确认」
+ *   6. 点确认 → 张数 4→5、进度 (0/10)→(1/10)
+ *
+ * ══ 关键实现约束 ══
+ *
+ * - 页面是 **Jetpack Compose**：文字节点 clickable=false，
+ *   点击挂在外层 View 上，必须找「包含文字的最小可点容器」。
+ * - 没有任何 resource-id 可用，只能靠文字定位（简繁折叠匹配）。
+ * - **完成一次 = 张数真的增加**，不是「广告关掉了」。
+ *   广告关掉但没加券（例如提前点叉、广告未播完）不计数，
+ *   这是用户规则 3「必须确认奖励可领取再执行领取」的落地。
+ * - 广告处理全部委托 AdHandler，本模块不自己关广告，
+ *   从而自动继承 75 秒预算、未知广告重启、拟人节奏与投票护栏。
+ */
+
+import type { UiNode } from "../../shared/api";
+import { hanTest } from "../text/han";
+import { VoteGuard } from "../safety/vote-guard";
+import { AdHandler, HOST_PACKAGE, leftHostApp, nodeCenter, parseUiNodes } from "./ad-handler";
+import { dismissAdCooldown, dismissNoMoreAds, NO_MORE_ADS_NOTICE } from "./ad-cooldown";
+import { isAdActivityDescription, NO_ADS_ERROR_MESSAGE, waitForAdStart } from "./ad-entry";
+import { recoverHome } from "./home-cleaner";
+import { AD_ACTIVITY_PATTERN } from "./ad-layers";
+import {
+  adFlowFinished,
+  findRewardPopup,
+  findTicketWatchRow,
+  isTicketPage,
+  readTicketProgress,
+} from "./ad-reward";
+import type { SkillDeps, SkillResult } from "./idolchamp-skills";
+
+/** 小游戏商店 Activity（真机实测） */
+const GAME_SHOP_ACTIVITY = /GameShopActivity/i;
+
+/** 首页「小游戲」图标中心比例。与轮盘图标同一行，取最右一个 */
+const GAME_ICON_X_RATIO = 0.812;
+const GAME_ICON_Y_RATIO = 0.733;
+
+/** 一次运行最多看几条（页面上限是 10，留一点余量给用户手动） */
+const DEFAULT_MAX_ROUNDS = 10;
+
+/** 连续几支广告没加券就停，避免在无效广告上耗光时间 */
+const MAX_NO_REWARD_ADS = 3;
+
+/**
+ * 连续几支广告卡死被重启就停。
+ *
+ * 必须设上限：skipped 分支会 `round -= 1` 重走同一轮，
+ * 若当前节点投放的广告普遍关不掉，就会无限重启循环。
+ */
+const MAX_STALLED_ADS = 3;
+
+/**
+ * 看广告获取游戏券。
+ *
+ * 每一轮：核对进度 → 点看广告 → 确认进入广告 → 关广告 →
+ * 确认奖励弹窗 → 点确认 → 核对张数增加。
+ */
+export class GameTicketSkill {
+  private readonly deps: SkillDeps;
+
+  /** 连续「广告关掉但没加券」的次数 */
+  private noRewardAds = 0;
+
+  /** 连续「广告卡死被重启」的次数 */
+  private stalledAds = 0;
+
+  constructor(deps: SkillDeps) {
+    this.deps = deps;
+  }
+
+  async run(maxRounds = DEFAULT_MAX_ROUNDS): Promise<SkillResult> {
+    const { logger, humanPause, isStopped } = this.deps;
+    const result: SkillResult = { completed: 0, gained: 0, aborted: false };
+
+    logger.info("ticket", "开始看广告获取游戏券", { maxRounds });
+    this.emit("prepare", 0, maxRounds, "打开小游戏入口");
+
+    /* ---- 1. 进入小游戏商店 ---- */
+    const opened = await this.openGameShop();
+    if (opened === "aborted") {
+      result.aborted = true;
+      return result;
+    }
+    if (!opened) {
+      result.errorMessage = "没有进入小游戏页面。请让手机停在 IdolChamp 首页后再试";
+      logger.error("ticket", result.errorMessage);
+      return result;
+    }
+
+    let progress = readTicketProgress(await this.getNodes());
+    logger.info("ticket", "游戏券初始进度", { ...progress });
+
+    /* ---- 2. 逐轮看广告 ---- */
+    let cooldownHits = 0;
+    for (let round = 1; round <= maxRounds; round += 1) {
+      if (isStopped()) {
+        result.aborted = true;
+        break;
+      }
+
+      // 今日次数已用满：正常结束，不算失败
+      if (progress.done !== null && progress.limit !== null && progress.done >= progress.limit) {
+        result.notice = "今日游戏券广告次数已用满";
+        logger.info("ticket", result.notice, { ...progress });
+        break;
+      }
+
+      this.emit("open", round, maxRounds, `第 ${round} 次 · 剩余 ${progress.left ?? "?"} 张`);
+
+      if (await this.stopIfNoMoreAds(result, round, maxRounds)) {
+        break;
+      }
+
+      const nodes = await this.getNodes();
+      if (!isTicketPage(nodes)) {
+        // 可能被奖励弹窗或广告残留挡住，先尝试回小游戏页
+        const back = await this.returnToGameShop(round, maxRounds);
+        if (back === "aborted") {
+          result.aborted = true;
+          break;
+        }
+        if (!back) {
+          result.errorMessage = "没有停在小游戏页面，游戏券任务已停止";
+          logger.error("ticket", result.errorMessage, { round });
+          break;
+        }
+      }
+
+      const row = findTicketWatchRow(await this.getNodes());
+      if (!row) {
+        if (await this.stopIfNoMoreAds(result, round, maxRounds)) {
+          break;
+        }
+        const cooled = await this.waitCooldown(round, maxRounds);
+        if (cooled === "aborted") {
+          result.aborted = true;
+          break;
+        }
+        if (cooled === "waited") {
+          round -= 1;
+          continue;
+        }
+        result.notice = "小游戏页面没有看广告获取游戏券入口，可能今日已看完";
+        logger.info("ticket", result.notice, { round });
+        break;
+      }
+
+      const before = readTicketProgress(await this.getNodes());
+      this.emit("spin", round, maxRounds, `第 ${round} 次看广告`);
+      if (!(await this.tapRow(row, "看广告获取游戏券"))) {
+        result.aborted = true;
+        break;
+      }
+
+      /* ---- 3. 确认广告真的进来了 ---- */
+      if (!(await humanPause(1_500))) {
+        result.aborted = true;
+        break;
+      }
+      const entered = await this.confirmAdEntry(round, maxRounds);
+      if (entered === "aborted") {
+        result.aborted = true;
+        break;
+      }
+      if (entered === "cooldown") {
+        cooldownHits += 1;
+        if (cooldownHits >= 4) {
+          logger.warn("ticket", "连续观看一直被拦住，游戏券先停");
+          break;
+        }
+        round -= 1;
+        continue;
+      }
+      if (entered === "exhausted") {
+        result.notice = NO_MORE_ADS_NOTICE;
+        break;
+      }
+      if (entered !== "ad") {
+        result.errorMessage = NO_ADS_ERROR_MESSAGE;
+        this.emit("spin", round, maxRounds, NO_ADS_ERROR_MESSAGE);
+        logger.warn("ticket", "没有进入游戏券广告", { round, state: entered });
+        break;
+      }
+      cooldownHits = 0;
+
+      /* ---- 4. 交给统一广告处理器（75 秒预算 / 未知广告重启） ---- */
+      this.emit("ad", round, maxRounds, "处理游戏券广告");
+      const outcome = await this.runAd(round, maxRounds);
+
+      if (outcome === "aborted") {
+        result.aborted = true;
+        break;
+      }
+      if (outcome === "exhausted") {
+        result.notice = NO_MORE_ADS_NOTICE;
+        break;
+      }
+      if (outcome === "cooldown") {
+        round -= 1;
+        continue;
+      }
+      if (outcome === "skipped") {
+        // 广告卡死，处理器已按规则 2/4 重启应用并把原因写上了进度条
+        this.stalledAds += 1;
+        logger.warn("ticket", "这支游戏券广告卡死，处理器已重启应用", {
+          round,
+          stalledAds: this.stalledAds,
+        });
+        if (this.stalledAds >= MAX_STALLED_ADS) {
+          result.errorMessage = `连续 ${MAX_STALLED_ADS} 支广告未能关闭，已停止`;
+          break;
+        }
+        // 等首页恢复后重新进小游戏页
+        const recovered = await this.recoverAndReopen(round, maxRounds);
+        if (recovered === "aborted") {
+          result.aborted = true;
+          break;
+        }
+        if (!recovered) {
+          result.errorMessage = "重启应用后没有回到小游戏页面，请检查手机后重试";
+          break;
+        }
+        progress = readTicketProgress(await this.getNodes());
+        round -= 1;
+        continue;
+      }
+
+      /* ---- 5. 确认奖励真的解锁并领取 ---- */
+      const claimed = await this.claimTicket(round, maxRounds, before.left);
+      if (claimed === "aborted") {
+        result.aborted = true;
+        break;
+      }
+      if (claimed > 0) {
+        result.completed += 1;
+        result.gained += claimed;
+        this.noRewardAds = 0;
+        this.stalledAds = 0;
+        logger.info("ticket", "游戏券到账", {
+          round,
+          gained: claimed,
+          total: result.gained,
+        });
+        this.emit("reward", round, maxRounds, `已充值 ${claimed} 张游戏券`);
+      } else {
+        this.noRewardAds += 1;
+        logger.warn("ticket", "广告关掉了但游戏券没有增加，本次不计数", {
+          round,
+          noRewardAds: this.noRewardAds,
+        });
+        this.emit("reward", round, maxRounds, "广告已结束但未见游戏券增加");
+        if (this.noRewardAds >= MAX_NO_REWARD_ADS) {
+          result.notice = `连续 ${MAX_NO_REWARD_ADS} 支广告没有发放游戏券，已停止`;
+          break;
+        }
+      }
+
+      progress = readTicketProgress(await this.getNodes());
+      if (!(await humanPause(1_500))) {
+        result.aborted = true;
+        break;
+      }
+    }
+
+    logger.info("ticket", "游戏券任务结束", {
+      completed: result.completed,
+      gained: result.gained,
+      aborted: result.aborted,
+    });
+    return result;
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /*                              入口定位                                    */
+  /* ---------------------------------------------------------------------- */
+
+  /**
+   * 打开小游戏商店。
+   *
+   * 与星星广告同样的教训：重启应用后首页弹层会晚几秒才出现，
+   * 这时按比例点图标会落在弹层上。因此先看 Activity，
+   * 没进入就清弹层再点，最多两次。
+   */
+  private async openGameShop(): Promise<boolean | "aborted"> {
+    const { logger, humanPause, isStopped } = this.deps;
+
+    const hosted = await this.ensureHostApp();
+    if (hosted === "aborted" || hosted === false) {
+      return hosted;
+    }
+    if (await this.isOnGameShop()) {
+      logger.info("ticket", "已经在小游戏页面", { via: "activity" });
+      return true;
+    }
+
+    /**
+     * 停在别的内页时先退回首页。
+     *
+     * `ensureHostApp` 只看包名、不管在哪个页面。若上一支任务结束后
+     * 手机停在星星商店页，这里按**首页比例**点小游戏图标就会点空
+     * （与星星任务真机踩过的坑完全一样）。按返回键退内页最稳，
+     * 不依赖页面文字，也不会误点内页自己的按钮。
+     */
+    for (let backTry = 0; backTry < 3; backTry += 1) {
+      const desc = await this.deps.driver
+        .getForegroundWindowDescription(this.deps.serial)
+        .catch(() => "");
+      if (!desc || /MainActivity/i.test(desc)) {
+        break;
+      }
+      if (isStopped()) {
+        return "aborted";
+      }
+      logger.info("ticket", "当前不在首页，按返回键退出内页", {
+        try: backTry + 1,
+        window: desc.slice(-60),
+      });
+      try {
+        await this.deps.driver.back(this.deps.serial);
+      } catch (error) {
+        logger.warn("ticket", "返回键失败", {
+          reason: error instanceof Error ? error.message.slice(0, 60) : "",
+        });
+        break;
+      }
+      if (!(await humanPause(1_200))) {
+        return "aborted";
+      }
+      if (await this.isOnGameShop()) {
+        logger.info("ticket", "返回后落在小游戏页面", { via: "activity" });
+        return true;
+      }
+    }
+
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      if (isStopped()) {
+        return "aborted";
+      }
+      const nodes = await this.getNodes();
+
+      // 控件树里有「小游戲」文字时优先按文字点，比比例坐标稳
+      const icon = nodes.find((node) => {
+        const text = node.text.trim();
+        return (text === "小游戏" || text === "小遊戲") && node.y > 0;
+      });
+      if (icon) {
+        const container = this.clickableContainer(nodes, icon) ?? icon;
+        const center = nodeCenter(container);
+        logger.info("ticket", "按文字点击小游戏图标", { ...center, attempt });
+        if (!(await this.deps.humanTap(center.x, center.y, "open-earn-entry"))) {
+          return "aborted";
+        }
+      } else {
+        const size = await this.screenSize();
+        const x = Math.round(size.width * GAME_ICON_X_RATIO);
+        const y = Math.round(size.height * GAME_ICON_Y_RATIO);
+        logger.info("ticket", "按比例点击小游戏图标", { x, y, attempt });
+        if (!(await this.deps.humanTap(x, y, "open-earn-entry"))) {
+          return "aborted";
+        }
+      }
+
+      if (!(await humanPause(2_500))) {
+        return "aborted";
+      }
+      if (await this.isOnGameShop()) {
+        return true;
+      }
+      if (isTicketPage(await this.getNodes())) {
+        return true;
+      }
+
+      logger.warn("ticket", "没有进入小游戏页面，清理首页弹层后重试", { attempt });
+      if (!(await humanPause(1_500))) {
+        return "aborted";
+      }
+    }
+
+    return false;
+  }
+
+  /** 前台是不是小游戏商店 Activity */
+  private async isOnGameShop(): Promise<boolean> {
+    try {
+      const desc = await this.deps.driver.getForegroundWindowDescription(this.deps.serial);
+      return GAME_SHOP_ACTIVITY.test(desc);
+    } catch {
+      return false;
+    }
+  }
+
+  /** 点偏跳到浏览器时把 IdolChamp 抬回前台 */
+  private async ensureHostApp(): Promise<boolean | "aborted"> {
+    const pkg = await this.deps.driver.getForegroundPackage(this.deps.serial).catch(() => null);
+    if (!leftHostApp(pkg)) {
+      return true;
+    }
+    this.deps.logger.warn("ticket", "不在 IdolChamp 里，先回到应用", { pkg });
+    try {
+      await this.deps.driver.bringAppToFront(this.deps.serial, HOST_PACKAGE);
+    } catch (error) {
+      this.deps.logger.warn("ticket", "回到应用失败", {
+        reason: error instanceof Error ? error.message.slice(0, 80) : "",
+      });
+      return false;
+    }
+    if (!(await this.deps.humanPause(1_500))) {
+      return "aborted";
+    }
+    return true;
+  }
+
+  /** 不在小游戏页时尝试回去（奖励弹窗残留、广告残留等） */
+  private async returnToGameShop(round: number, total: number): Promise<boolean | "aborted"> {
+    this.emit("prepare", round, total, "回到小游戏页面");
+    if (await this.isOnGameShop()) {
+      return true;
+    }
+    const opened = await this.openGameShop();
+    return opened;
+  }
+
+  /** 广告处理器重启应用后：等首页恢复 → 重新进小游戏页 */
+  private async recoverAndReopen(round: number, total: number): Promise<boolean | "aborted"> {
+    const screenshot = this.deps.screenshot;
+    if (!screenshot) {
+      this.deps.logger.error("ticket", "重启应用后无法检查首页（缺少截图能力）");
+      return false;
+    }
+    this.emit("prepare", round, total, "重启后等待首页恢复");
+    const recovered = await recoverHome(
+      {
+        foregroundPackage: () =>
+          this.deps.driver.getForegroundPackage(this.deps.serial).catch(() => null),
+        screenshot,
+        humanTap: this.deps.humanTap,
+        humanPause: this.deps.humanPause,
+        isStopped: this.deps.isStopped,
+        logger: this.deps.logger,
+      },
+      { onStatus: (message) => this.emit("prepare", round, total, message) },
+    );
+    if (recovered === "aborted") {
+      return "aborted";
+    }
+    if (recovered !== "ok") {
+      return false;
+    }
+    const opened = await this.openGameShop();
+    return opened;
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /*                              广告与奖励                                  */
+  /* ---------------------------------------------------------------------- */
+
+  /** 点了看广告之后确认广告真的开始了 */
+  private async confirmAdEntry(
+    round: number,
+    total: number,
+  ): Promise<"ad" | "cooldown" | "exhausted" | "no-ad" | "aborted"> {
+    try {
+      const desc = await this.deps.driver.getForegroundWindowDescription(this.deps.serial);
+      if (isAdActivityDescription(desc)) {
+        return "ad";
+      }
+    } catch {
+      // 读不到就继续走下面的判定
+    }
+
+    const nodes = await this.getNodes();
+    const limited = await dismissNoMoreAds(nodes, this.popupDeps(round, total, "spin"));
+    if (limited === "aborted") {
+      return "aborted";
+    }
+    if (limited === "exhausted") {
+      return "exhausted";
+    }
+
+    const cooled = await dismissAdCooldown(nodes, this.popupDeps(round, total, "spin"));
+    if (cooled === "aborted") {
+      return "aborted";
+    }
+    if (cooled === "waited") {
+      return "cooldown";
+    }
+
+    const entry = await waitForAdStart({
+      isStopped: this.deps.isStopped,
+      foregroundDescription: () =>
+        this.deps.driver.getForegroundWindowDescription(this.deps.serial),
+      dumpNodes: () => this.getNodes(),
+      ...(this.deps.screenshot ? { screenshot: this.deps.screenshot } : {}),
+      ...(this.deps.aiAdEntry ? { aiClassify: this.deps.aiAdEntry } : {}),
+      humanTap: this.deps.humanTap,
+      humanPause: this.deps.humanPause,
+      logger: this.deps.logger,
+      onStatus: (message) => this.emit("spin", round, total, message),
+    });
+    if (entry.state === "aborted") {
+      return "aborted";
+    }
+    return entry.state === "ad" ? "ad" : "no-ad";
+  }
+
+  /** 交给统一广告处理器 */
+  private async runAd(round: number, total: number): Promise<string> {
+    const handler = new AdHandler({
+      driver: this.deps.driver,
+      serial: this.deps.serial,
+      logger: this.deps.logger,
+      dumpUiXml: this.deps.dumpUiXml,
+      humanPause: this.deps.humanPause,
+      isStopped: this.deps.isStopped,
+      humanTap: this.deps.humanTap,
+      ...(this.deps.aiLook ? { aiLook: this.deps.aiLook } : {}),
+      onStatus: (message) => this.emit("ad", round, total, message),
+    });
+    const outcome = await handler.handle();
+    this.deps.logger.info("ticket", "游戏券广告处理结果", {
+      round,
+      outcome,
+      ...handler.getStats(),
+    });
+    return outcome;
+  }
+
+  /**
+   * 确认奖励已解锁并领取。
+   *
+   * ══ 规则 3 的落地 ══
+   * 只有看到「广告观看完毕」弹窗，或张数确实增加，才算完成。
+   * 广告刚关掉时奖励弹窗可能还没画出来，因此轮询等待而不是立刻判失败。
+   *
+   * @param beforeLeft 看广告之前的剩余张数，用于核对增量
+   * @returns 实际增加的张数；没增加返回 0
+   */
+  private async claimTicket(
+    round: number,
+    total: number,
+    beforeLeft: number | null,
+  ): Promise<number | "aborted"> {
+    this.emit("reward", round, total, "确认游戏券奖励");
+
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      if (this.deps.isStopped()) {
+        return "aborted";
+      }
+      const nodes = await this.getNodes();
+
+      /**
+       * ══ 规则 3 的硬闸 ══
+       *
+       * 广告流程没结束就绝不领奖。真机上出现过两种「看着像结束了其实没结束」：
+       *   1. AppLovin 点叉后广告换了一段素材，Activity 仍是广告页；
+       *   2. 控件树抓取成功但里面还挂着 inter_container / bigo_ad_btn_close。
+       * 这两种情况下去点「确认」会点到广告内容上，直接跳浏览器。
+       */
+      if (!(await this.adFlowEnded(nodes))) {
+        this.deps.logger.info("ticket", "广告流程尚未结束，继续等待，不领奖", { round, attempt });
+        this.emit("reward", round, total, "广告尚未结束，继续等待");
+        if (!(await this.deps.humanPause(2_000))) {
+          return "aborted";
+        }
+        continue;
+      }
+
+      const popup = findRewardPopup(nodes);
+      if (popup?.confirm) {
+        this.deps.logger.info("ticket", "看到奖励弹窗，确认领取", {
+          message: popup.message,
+          amount: popup.amount,
+        });
+        if (!(await this.tapRow(popup.confirm, "确认游戏券奖励", "claim-reward"))) {
+          return "aborted";
+        }
+        if (!(await this.deps.humanPause(1_800))) {
+          return "aborted";
+        }
+        break;
+      }
+      if (!(await this.deps.humanPause(2_000))) {
+        return "aborted";
+      }
+    }
+
+    // 核对张数：这是「奖励真的到账」的最终证据
+    const after = readTicketProgress(await this.getNodes());
+    if (beforeLeft !== null && after.left !== null && after.left > beforeLeft) {
+      return after.left - beforeLeft;
+    }
+    if (beforeLeft === null && after.done !== null && after.done > 0) {
+      // 读不到看之前的张数时，退一步用「已看次数」判断，只按 1 张计
+      this.deps.logger.info("ticket", "读不到看广告前的张数，按已看次数计 1 张", { ...after });
+      return 1;
+    }
+    return 0;
+  }
+
+  /**
+   * 广告流程是否真的结束了（可以进入领奖判定）。
+   *
+   * 与 AdHandler 用同一套判据（adFlowFinished + 统一的 Activity 正则），
+   * 避免两处规则漂移导致「处理器认为还在播、技能认为已结束」。
+   */
+  private async adFlowEnded(nodes: UiNode[]): Promise<boolean> {
+    let desc = "";
+    try {
+      desc = await this.deps.driver.getForegroundWindowDescription(this.deps.serial);
+    } catch {
+      // 读不到 Activity 时只靠控件树判断，adFlowFinished 内部已处理
+    }
+    return adFlowFinished(desc, nodes, AD_ACTIVITY_PATTERN);
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /*                                工具                                      */
+  /* ---------------------------------------------------------------------- */
+
+  private emit(stage: string, current: number, total: number, message: string): void {
+    this.deps.onProgress?.(stage, current, total, message);
+  }
+
+  private async getNodes(): Promise<UiNode[]> {
+    try {
+      const xml = await this.deps.dumpUiXml();
+      return xml ? parseUiNodes(xml) : [];
+    } catch (error) {
+      this.deps.logger.debug("ticket", "UI 树抓取失败", {
+        reason: error instanceof Error ? error.message.slice(0, 60) : String(error),
+      });
+      return [];
+    }
+  }
+
+  /** 找包含某个文字节点的最小可点容器（Compose 的点击挂在外层） */
+  private clickableContainer(nodes: UiNode[], label: UiNode): UiNode | null {
+    const cx = label.x + label.width / 2;
+    const cy = label.y + label.height / 2;
+    const containers = nodes
+      .filter(
+        (node) =>
+          node.clickable &&
+          node.enabled &&
+          cx >= node.x &&
+          cx <= node.x + node.width &&
+          cy >= node.y &&
+          cy <= node.y + node.height,
+      )
+      .sort((a, b) => a.width * a.height - b.width * b.height);
+    return containers[0] ?? null;
+  }
+
+  /** 点一个已找到的节点，先过投票红线 */
+  private async tapRow(
+    node: UiNode,
+    label: string,
+    purpose: "watch-ad" | "claim-reward" | "open-earn-entry" = "watch-ad",
+  ): Promise<boolean> {
+    const decision = VoteGuard.checkNode(node, "app");
+    if (!decision.allowed && decision.rule === "blacklist") {
+      this.deps.logger.error("ticket", "护栏拒绝点击（命中投票黑名单）", {
+        label,
+        reason: decision.reason,
+      });
+      return false;
+    }
+    const center = nodeCenter(node);
+    this.deps.logger.info("ticket", `点击${label}`, center);
+    return this.deps.humanTap(center.x, center.y, purpose);
+  }
+
+  private popupDeps(round: number, total: number, stage: string) {
+    return {
+      humanTap: this.deps.humanTap,
+      humanPause: this.deps.humanPause,
+      isStopped: this.deps.isStopped,
+      logger: this.deps.logger,
+      onStatus: (message: string) => this.emit(stage, round, total, message),
+    };
+  }
+
+  private async stopIfNoMoreAds(
+    result: SkillResult,
+    round: number,
+    total: number,
+  ): Promise<boolean> {
+    const limited = await dismissNoMoreAds(await this.getNodes(), this.popupDeps(round, total, "spin"));
+    if (limited === "aborted") {
+      result.aborted = true;
+      return true;
+    }
+    if (limited === "exhausted") {
+      result.notice = NO_MORE_ADS_NOTICE;
+      return true;
+    }
+    return false;
+  }
+
+  private async waitCooldown(round: number, total: number): Promise<"none" | "waited" | "aborted"> {
+    return dismissAdCooldown(await this.getNodes(), this.popupDeps(round, total, "spin"));
+  }
+
+  /** 屏幕尺寸：优先截图实际尺寸，退回控件树边界 */
+  private async screenSize(): Promise<{ width: number; height: number }> {
+    if (this.deps.screenshot) {
+      try {
+        const buffer = await this.deps.screenshot();
+        if (buffer.length > 24 && buffer[0] === 0x89) {
+          const width = buffer.readUInt32BE(16);
+          const height = buffer.readUInt32BE(20);
+          if (width > 100 && height > 100) {
+            return { width, height };
+          }
+        }
+      } catch {
+        // 截图失败就用下面的兜底
+      }
+    }
+    try {
+      const spec = await this.deps.driver.getSpec(this.deps.serial);
+      if (spec.width > 0 && spec.height > 0) {
+        return { width: spec.width, height: spec.height };
+      }
+    } catch {
+      // 读不到就用实测机型的默认值
+    }
+    return { width: 1236, height: 2664 };
+  }
+}
+
+/** 技能元信息里的 id，供 task-runner 分派 */
+export const GAME_TICKET_SKILL_ID = "idolchamp.game-ticket";
+
+/** 判断文本是不是小游戏入口（供测试与入口定位共用） */
+export function isGameIconLabel(text: string): boolean {
+  return hanTest(/^小[游遊][戏戲]$/, text.trim());
+}

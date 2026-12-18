@@ -26,6 +26,7 @@ import { decideWithAi, locateCloseInCrop, resolveDecision } from "../ai/ai-decid
 import { cleanHome } from "./home-cleaner";
 import { classifyAdEntryWithAi } from "./ad-entry";
 import { DonationSkill } from "./idolchamp-donation";
+import { GameTicketSkill } from "./idolchamp-ticket";
 import { IDOLCHAMP_PACKAGE, RouletteSkill, ROULETTE_SKILL_META } from "./idolchamp-roulette";
 import {
   IDOLCHAMP_SKILL_METAS,
@@ -56,7 +57,7 @@ export interface StartRunParams {
  *   4. 获取游戏券
  *   5. 小游戏：寻找相同卡片
  *   6. 小游戏：大家快坐好
- * 后三项当前只有占位提示，不会执行手机点击。
+ * 前四项已接入真机操作；后两项当前只有占位提示，不会执行手机点击。
  */
 export const AVAILABLE_SKILLS: SkillDescriptor[] = IDOLCHAMP_SKILL_METAS.map((meta) => ({
   id: meta.id,
@@ -72,6 +73,7 @@ const CLEAN_HOME_SKILLS = new Set([
   "idolchamp.roulette",
   "idolchamp.star-ad",
   "idolchamp.donation",
+  "idolchamp.game-ticket",
   "idolchamp.minigame",
   "idolchamp.star-exchange",
 ]);
@@ -559,6 +561,8 @@ export class TaskRunner {
         }).run();
         break;
       case "idolchamp.game-ticket":
+        outcome = await new GameTicketSkill(deps).run(maxSpins ?? 10);
+        break;
       case "idolchamp.match-cards":
       case "idolchamp.sit-down":
         outcome = {

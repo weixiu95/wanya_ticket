@@ -2,6 +2,33 @@ import type { UiNode } from "../../shared/api";
 import type { RgbaImage } from "./image-util";
 import { hanTest } from "../text/han";
 
+/**
+ * 广告 Activity 名特征。**全项目唯一来源**。
+ *
+ * ══ 为什么必须只有一份 ══
+ *
+ * 这个正则原来在 ad-handler 与 ad-entry 各写了一份，注释还写着「保持一致」。
+ * 结果 2026-12-18 给 ad-handler 补了 bigo / CompanionAd，ad-entry 那份没补：
+ * 点完「观看广告获取游戏券」后已经进到
+ * `sg.bigo.ads.api.CompanionAdActivity`，入口快判却返回 false，
+ * 白走一遍「广告不足 / 冷却」检查，最长多耗 60 秒。
+ *
+ * 两份规则必然漂移。放在 ad-layers（不依赖 ad-handler / ad-entry）里，
+ * 两边都从这里导入，改一处即可全局生效。
+ *
+ * 真机实测出现过的广告 Activity：
+ *   - com.fyber.inneractive.sdk.activities.InneractiveFullscreenAdActivity
+ *   - com.unity3d.ads.adplayer.FullScreenWebViewDisplay
+ *   - com.applovin.adview.AppLovinFullscreenActivity（Appier / Encar）
+ *   - sg.bigo.ads.api.CompanionAdActivity（Bigo Ads，游戏券与星星广告）
+ *
+ * 注意 SDK 的**类名前缀常与公司名不同**：Mintegral 的 Activity 叫
+ * `com.mbridge.msdk.reward.player.MBRewardVideoActivity`，
+ * 只写公司名 Mintegral 匹配不到，必须同时写 mbridge / MBReward。
+ */
+export const AD_ACTIVITY_PATTERN =
+  /AppLovin|FullscreenActivity|FullScreenWebViewDisplay|unity3d\.ads|Inneractive|Fyber|AdActivity|Interstitial|RewardedVideo|AdPlayer|bigo|CompanionAd|Pangle|TTFullScreen|MTG|IronSource|Vungle|Chartboost|AdColony|Tapjoy|Mintegral|mbridge|MBReward/i;
+
 /** 倒计时还在时不能点跳过。只认角落里的短数字，例如 3、12、3s */
 const COUNTDOWN_TEXT = /^\d{1,3}\s*s?$/i;
 

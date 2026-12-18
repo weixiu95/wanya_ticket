@@ -62,8 +62,8 @@ const SKILL_FLOWS: Record<string, FlowStep[]> = {
     { stage: "prepare", label: "清理首页弹窗", hint: "关掉活动弹窗，避免挡住任务入口", loop: false },
     { stage: "open", label: "打开轮盘页面", hint: "通过截图定位轮盘图标并进入", loop: false },
     { stage: "spin", label: "点击观看广告", hint: "找到「觀看廣告並玩輪盤」按钮并点击", loop: true },
-    { stage: "ad", label: "等待并关闭广告", hint: "识别广告类型，等出关闭按钮后点掉", loop: true },
-    { stage: "reward", label: "领取轮盘奖励", hint: "等转盘结算，读取奖励数量并确认", loop: true },
+    { stage: "ad", label: "等待并关闭广告", hint: "单条 75 秒预算，找不到关闭控件就重启重试", loop: true },
+    { stage: "reward", label: "领取轮盘奖励", hint: "先确认广告真的结束，再读奖励数量并确认", loop: true },
     { stage: "done", label: "收尾归还界面", hint: "关闭轮盘弹窗，把手机交还给你", loop: false },
   ],
 
@@ -82,8 +82,8 @@ const SKILL_FLOWS: Record<string, FlowStep[]> = {
     { stage: "prepare", label: "打开商店", hint: "点击首页右上角的商店图标", loop: false },
     { stage: "open", label: "进入免费", hint: "不在免费分页时先点「免费」", loop: false },
     { stage: "spin", label: "点击看视频得星", hint: "点 Watch a video and get Star", loop: true },
-    { stage: "ad", label: "观看并关闭广告", hint: "看完广告即可获得一颗星", loop: true },
-    { stage: "reward", label: "确认得星", hint: "核对星星数量是否增加", loop: true },
+    { stage: "ad", label: "观看并关闭广告", hint: "单条 75 秒预算，找不到关闭控件就重启重试", loop: true },
+    { stage: "reward", label: "确认得星", hint: "核对星星余额真的增加，关掉广告不等于得星", loop: true },
     { stage: "done", label: "收尾归还界面", hint: "退出该页面", loop: false },
   ],
 
@@ -97,13 +97,13 @@ const SKILL_FLOWS: Record<string, FlowStep[]> = {
     { stage: "done", label: "收尾", hint: "回到上一页", loop: false },
   ],
 
-  /* ---- 获取游戏券 ---- */
+  /* ---- 获取游戏券（真机实测：首页「小游戲」→ 观看广告获取游戏券）---- */
   "idolchamp.game-ticket": [
-    { stage: "prepare", label: "回到首页", hint: "确认停在 IdolChamp 首页", loop: false },
-    { stage: "open", label: "打开游戏券入口", hint: "找到可以换游戏机会的位置", loop: false },
-    { stage: "spin", label: "观看广告", hint: "看完一条广告换取游戏机会", loop: true },
-    { stage: "ad", label: "关闭广告", hint: "等关闭按钮出现后点掉", loop: true },
-    { stage: "reward", label: "确认次数增加", hint: "额外得到十次游戏机会", loop: true },
+    { stage: "prepare", label: "清理首页弹窗", hint: "关掉活动弹窗，避免挡住任务入口", loop: false },
+    { stage: "open", label: "打开小游戏页面", hint: "点首页「今日任務」里的「小游戲」", loop: false },
+    { stage: "spin", label: "点击观看广告获取游戏券", hint: "点顶部卡片里的看广告按钮", loop: true },
+    { stage: "ad", label: "等待并关闭广告", hint: "单条 75 秒预算，找不到关闭控件就重启重试", loop: true },
+    { stage: "reward", label: "确认游戏券到账", hint: "核对「今日剩余游戏券」张数真的增加", loop: true },
     { stage: "done", label: "收尾", hint: "把界面交还给你", loop: false },
   ],
 
