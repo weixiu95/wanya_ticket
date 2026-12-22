@@ -45,6 +45,19 @@ export type RunProgressEvent =
     }
   /** 正在停止（已收到停止请求，技能在收尾） */
   | { type: "stopping" }
+  /**
+   * 队列中某个节点结束：界面把结束原因标在该任务标题右侧。
+   * 用户要求（2026-12-22）：轮盘跑到「今天没有更多广告」等原因结束时，
+   * 原因必须显示在对应任务上，而不是只混在底部备注里。
+   */
+  | {
+      type: "step-end";
+      skillId: string;
+      /** 结束原因（人话），如「今天没有更多广告可以看了」 */
+      reason: string;
+      /** 该节点完成的轮数 */
+      completed: number;
+    }
   /** 任务结束 */
   | {
       type: "finished";

@@ -22,7 +22,7 @@ import type { DeviceService } from "../device/device-service";
 import { HumanPacer } from "../device/human";
 import type { TapPurpose } from "../safety/vote-guard";
 import type { AiConfigStore } from "../ai/config-store";
-import { decideWithAi, locateCloseInCrop, resolveDecision } from "../ai/ai-decider";
+import { answerVisualQuiz, decideWithAi, locateCloseInCrop, locateTextWithVision, resolveDecision } from "../ai/ai-decider";
 import { cleanHome } from "./home-cleaner";
 import { classifyAdEntryWithAi } from "./ad-entry";
 import { DonationSkill } from "./idolchamp-donation";
@@ -189,13 +189,21 @@ export class TaskRunner {
     const pacer = new HumanPacer();
     const driver = this.devices.getDriver();
 
+    /**
+     * 任务运行期间暂停设备轮询诊断（用户反馈 2026-12-22：
+     * 非广告节点动辄 10~20 秒）。诊断每 ~2.6 秒跑一轮 adb 命令，
+     * 和任务的截图/dump 抢同一条 USB 通道，把 screencap 从 2 秒
+     * 拖到 6 秒、dump 拖到 11.5 秒。任务结束（含异常）在 finally 恢复。
+     */
+    this.devices.pausePolling();
+
     try {
       /**
        * 拟人化点击：点击 → 动作后随机停顿。
        *
        * 点击本身立即执行（不再在点击前额外空等，避免叠加模型响应后太长），
-       * 点击后由 HumanPacer.afterAction() 停 0.5~1.5 秒；累计到 8~15 个动作时
-       * 这一次换成 2~7 秒长停顿并清零重抽。
+       * 点击后由 HumanPacer.afterAction() 停 0.1~0.8 秒；累计到 8~15 个动作时
+       * 这一次换成 1.5~4.5 秒长停顿并清零重抽。
        *
        * 封装成方法是为了让所有新增点击都自动带上同一套节奏，
        * 不会出现某个点击点漏掉延迟、或各写一套不同数值的问题。
@@ -292,6 +300,23 @@ export class TaskRunner {
         : undefined;
 
       /**
+       * 视觉答题兜底（Rapidata 这类图片选项题）。
+       * 传入的是已缩放的整屏截图，返回截图内像素坐标。
+       */
+      const aiQuiz = this.aiConfig
+        ? async (png: Buffer, screen: { width: number; height: number }) => {
+            if (this.stopRequested) {
+              return null;
+            }
+            const config = this.aiConfig?.load();
+            if (!config) {
+              return null;
+            }
+            return answerVisualQuiz(config, png, screen, logger);
+          }
+        : undefined;
+
+      /**
        * 广告入口画面识别：区分「正在寻找广告」「广告不足弹窗」「其它画面」。
        * 受 VPN / 网络影响时点了观看并不代表广告已经开始，要用它来确认。
        */
@@ -305,6 +330,27 @@ export class TaskRunner {
               return null;
             }
             return classifyAdEntryWithAi(config, png, logger);
+          }
+        : undefined;
+
+      /**
+       * 三层文字定位的第 3 层：固定按钮文案的视觉模型定位。
+       * DOM 打分与截图模板都没命中时，技能层（tapByText）才调到这里。
+       */
+      const aiLocateText = this.aiConfig
+        ? async (
+            png: Buffer,
+            keywords: string[],
+            screen: { width: number; height: number },
+          ) => {
+            if (this.stopRequested) {
+              return null;
+            }
+            const config = this.aiConfig?.load();
+            if (!config) {
+              return null;
+            }
+            return locateTextWithVision(config, png, keywords, screen, logger);
           }
         : undefined;
 
@@ -353,14 +399,16 @@ export class TaskRunner {
         driver,
         serial: params.serial,
         logger,
-        dumpUiXml: () => driver.dumpUiXml(params.serial),
+        dumpUiXml: (timeoutMs?: number) => driver.dumpUiXml(params.serial, timeoutMs),
         screenshot: () => this.devices.screenshotBuffer(params.serial),
         humanPause,
         humanTap,
         isStopped: () => this.stopRequested,
         ...(aiDecide ? { aiDecide } : {}),
         ...(aiLook ? { aiLook } : {}),
+        ...(aiQuiz ? { aiQuiz } : {}),
         ...(aiAdEntry ? { aiAdEntry } : {}),
+        ...(aiLocateText ? { aiLocateText } : {}),
         onProgress,
       };
 
@@ -378,11 +426,26 @@ export class TaskRunner {
         onProgress("prepare", completed, params.maxSpins ?? 0, `开始：${stepName}`);
 
         /**
+         * 用户规则（2026-12-22）：每一步任务开始前必须回到首页顶部。
+         * 上一个节点可能停在商店 / 小游戏 / 捐赠内页，甚至首页已经滑到中部，
+         * 直接跑下一个节点会找不到入口。先退到 MainActivity 再滑回顶部。
+         * 占位节点（match-cards / sit-down）不碰手机，跳过。
+         */
+        if (CLEAN_HOME_SKILLS.has(skillId)) {
+          await this.returnHomeTop(params.serial, driver, logger, () => this.stopRequested);
+        }
+
+        /**
          * 进入 IdolChamp 后先确保首页干净：冷启动/回首页经常弹活动、签到弹层，
          * 顶部蒙层会盖住「今日任務」三个图标。用截图判断图标是否完整可见，
          * 不全就点顶部蒙层，最多点 3 次，干净了才开始执行这个节点。
          * 占位节点不碰手机，不需要清理。
          */
+        /**
+         * 本节点开始前是否已完成首页弹层清理。
+         * 清理成功才置 true，轮盘技能据此跳过自己那份 cleanHome 预检。
+         */
+        let homePrepared = false;
         if (CLEAN_HOME_SKILLS.has(skillId)) {
           try {
             const foreground = await driver.getForegroundPackage(params.serial).catch(() => null);
@@ -395,7 +458,7 @@ export class TaskRunner {
                   humanPause,
                   isStopped: () => this.stopRequested,
                   logger,
-                  dumpUiXml: () => driver.dumpUiXml(params.serial),
+                  dumpUiXml: (timeoutMs?: number) => driver.dumpUiXml(params.serial, timeoutMs),
                 },
                 {
                   onStatus: (message) =>
@@ -406,7 +469,9 @@ export class TaskRunner {
                 aborted = true;
                 break;
               }
-              if (!cleaned.clean) {
+              if (cleaned.clean) {
+                homePrepared = true;
+              } else {
                 logger.warn("runner", "清理首页弹层后今日任务图标仍不完整，继续执行", {
                   skillId,
                   taps: cleaned.taps,
@@ -425,11 +490,25 @@ export class TaskRunner {
           }
         }
 
-        const step = await this.runSkill(skillId, params.maxSpins, deps);
+        const step = await this.runSkill(skillId, params.maxSpins, deps, homePrepared);
         completed += step.completed;
         heartsGained += step.heartsGained;
         if (step.notice) {
           notices.push(`${stepName}：${step.notice}`);
+        }
+        /**
+         * 节点结束：把该任务的具体结束原因标到界面任务标题右侧。
+         * 用户要求（2026-12-22）：轮盘跑到「今天没有更多广告」等原因结束时，
+         * 原因要显示在对应任务上，然后才能进入下一个任务。
+         */
+        const stepReason = step.notice ?? step.errorMessage;
+        if (stepReason) {
+          this.broadcast({
+            type: "step-end",
+            skillId,
+            reason: stepReason,
+            completed: step.completed,
+          });
         }
         if (step.aborted) {
           aborted = true;
@@ -492,6 +571,76 @@ export class TaskRunner {
     } finally {
       // 无论成败都重置中断标记，避免影响下一次任务
       pacer.reset();
+      // 恢复设备轮询，界面设备状态重新刷新
+      this.devices.resumePolling();
+    }
+  }
+
+  /**
+   * 节点开始前回到首页顶部。
+   *
+   * 两步：
+   * 1. 前台不是 MainActivity（停在商店/小游戏/捐赠内页）→ 连按返回键退出，
+   *    最多 5 次；仍退不出去就 launchApp 把应用拉回首页；
+   * 2. 已在首页后向下大幅滑动（内容往下走 = 回到顶部），重复 3 次，
+   *    覆盖上一个节点把列表滑到中下部的情况。
+   *
+   * 每步都检查停止标记，用户点停止时立刻放弃。
+   */
+  private async returnHomeTop(
+    serial: string,
+    driver: import("../device/adb").AdbDriver,
+    logger: ReturnType<typeof getLogger>,
+    isStopped: () => boolean,
+  ): Promise<void> {
+    try {
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        if (isStopped()) {
+          return;
+        }
+        const desc = await driver
+          .getForegroundWindowDescription(serial)
+          .catch(() => "");
+        if (!desc || /MainActivity/i.test(desc)) {
+          break;
+        }
+        logger.info("runner", "上一节点停在别的页面，按返回键回首页", {
+          attempt: attempt + 1,
+          window: desc.slice(-60),
+        });
+        await driver.back(serial).catch(() => undefined);
+        await sleepInterruptible(1_200, isStopped);
+      }
+      // 返回键退不出去（比如卡在广告页）：直接拉回应用首页
+      const foreground = await driver.getForegroundPackage(serial).catch(() => null);
+      if (foreground && foreground !== IDOLCHAMP_PACKAGE) {
+        logger.warn("runner", "返回键没能回应用，重新拉起 IdolChamp", { foreground });
+        await driver.launchApp(serial, IDOLCHAMP_PACKAGE).catch(() => undefined);
+        await sleepInterruptible(2_500, isStopped);
+      }
+      if (isStopped()) {
+        return;
+      }
+      /**
+       * 滑回页面顶部：手指从上往下拖（起点 25% → 终点 75%），
+       * 内容随手指向下移动 = 页面滚回顶部。滑 3 次足够覆盖长列表。
+       */
+      const { width, height } = await driver.getSpec(serial).catch(() => ({ width: 1236, height: 2664 }));
+      const cx = Math.round(width / 2);
+      for (let i = 0; i < 3; i += 1) {
+        if (isStopped()) {
+          return;
+        }
+        await driver
+          .swipe(serial, cx, Math.round(height * 0.25), cx, Math.round(height * 0.75), 350)
+          .catch(() => undefined);
+        await sleepInterruptible(400, isStopped);
+      }
+      logger.debug("runner", "已回到首页顶部");
+    } catch (error) {
+      logger.warn("runner", "回首页顶部异常，继续执行任务", {
+        reason: error instanceof Error ? error.message.slice(0, 80) : String(error),
+      });
     }
   }
 
@@ -503,6 +652,7 @@ export class TaskRunner {
     skillId: string,
     maxSpins: number | undefined,
     deps: SkillDeps,
+    homePrepared = false,
   ): Promise<{
     completed: number;
     heartsGained: number;
@@ -520,8 +670,11 @@ export class TaskRunner {
         humanPause: deps.humanPause,
         humanTap: deps.humanTap,
         isStopped: deps.isStopped,
+        // 队列路径已在节点开始前 returnHomeTop + cleanHome，技能层不必重复
+        homePrepared,
         ...(deps.aiDecide ? { aiDecide: deps.aiDecide } : {}),
         ...(deps.aiLook ? { aiLook: deps.aiLook } : {}),
+        ...(deps.aiQuiz ? { aiQuiz: deps.aiQuiz } : {}),
         ...(deps.aiAdEntry ? { aiAdEntry: deps.aiAdEntry } : {}),
         onProgress: (event) => {
           deps.onProgress?.(event.stage, event.current, event.total, event.message);

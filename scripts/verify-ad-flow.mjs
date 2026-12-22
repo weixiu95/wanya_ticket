@@ -90,8 +90,8 @@ async function shot(tag) {
 
 let serial = "";
 
-const dumpUiXml = async () => {
-  try { return await driver.dumpUiXml(serial); } catch { return ""; }
+const dumpUiXml = async (timeoutMs) => {
+  try { return await driver.dumpUiXml(serial, timeoutMs); } catch { return ""; }
 };
 /**
  * 截图并**每次都落盘**。
@@ -205,6 +205,11 @@ async function main() {
     humanPause, humanTap,
     isStopped: () => stopped,
     onProgress: (stage, current, total, message) => {
+      // RouletteSkill 传的是一个对象，其余技能传四个位置参数，两种都兼容
+      if (stage && typeof stage === "object") {
+        console.log("[" + stage.stage + " " + stage.current + "/" + stage.total + "] " + stage.message);
+        return;
+      }
       console.log("[" + stage + " " + current + "/" + total + "] " + message);
     },
   };

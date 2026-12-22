@@ -36,16 +36,21 @@ import type { Logger } from "../core/logger";
 import type { TapPurpose } from "../safety/vote-guard";
 import { VoteGuard } from "../safety/vote-guard";
 import { hanIncludes } from "../text/han";
-import { AdHandler, HOST_PACKAGE, leftHostApp, nodeCenter, parseUiNodes } from "./ad-handler";
+import { AdHandler, HOST_PACKAGE, clearLeftoverAdIfPresent, leftHostApp, nodeCenter, parseUiNodes } from "./ad-handler";
 import { AD_ACTIVITY_PATTERN, pageLooksLikeWebAd } from "./ad-layers";
 import { dismissAdCooldown, dismissNoMoreAds, NO_MORE_ADS_NOTICE } from "./ad-cooldown";
 import {
   isAdActivityDescription,
   NO_ADS_ERROR_MESSAGE,
-  waitForAdStart,
+  NO_ADS_RETRY_FAILED_MESSAGE,
+  waitForAdStartWithRetry,
   type AdEntryScreen,
 } from "./ad-entry";
 import { cleanHome, recoverHome } from "./home-cleaner";
+import { findButtonByText } from "./text-locator";
+import { loadTextTemplates, matchTextTemplate, resolveTextTemplateDir } from "./text-template";
+import { decodePngRgba } from "./play-badge";
+import type { ButtonTemplate } from "./template-match";
 import { adFlowFinished, findRewardPopup, readStarBalance } from "./ad-reward";
 import {
   findFreeTab,
@@ -64,10 +69,11 @@ const MAX_NO_REWARD_ADS = 3;
 /**
  * 连续几支广告「卡死被重启」就停。
  *
- * 与轮盘的 skippedAds 上限一致（3 支）：连续 3 支都关不掉说明当前节点
- * 投放的广告普遍有问题，继续重启只是白耗时间，应提示用户换节点。
+ * 与轮盘的 skippedAds 上限一致（5 支，用户规则 2026-12-22 二次调整）：
+ * 连续 5 支都关不掉说明当前节点投放的广告普遍有问题，
+ * 继续重启只是白耗时间，应提示用户换节点。
  */
-const MAX_STALLED_ADS = 3;
+const MAX_STALLED_ADS = 5;
 
 /* -------------------------------------------------------------------------- */
 /*                                  依赖                                       */
@@ -82,7 +88,7 @@ export interface SkillDeps {
   /** 日志器 */
   logger: Logger;
   /** 抓取 UI 树 XML，失败返回空串 */
-  dumpUiXml: () => Promise<string>;
+  dumpUiXml: (timeoutMs?: number) => Promise<string>;
   /**
    * 抓一张屏幕图。
    * 首页轮播时控件树经常是空的，要用图片尺寸算出商店图标的比例坐标。
@@ -112,6 +118,20 @@ export interface SkillDeps {
   } | null>;
   /** 判断广告入口画面（正在寻找广告 / 广告不足 / 其它），配置了视觉模型时才注入 */
   aiAdEntry?: (png: Buffer) => Promise<AdEntryScreen | null>;
+  /** 视觉答题兜底（Rapidata 这类图片选项题），配置了视觉模型时才注入 */
+  aiQuiz?: (
+    png: Buffer,
+    screen: { width: number; height: number },
+  ) => Promise<{ x: number; y: number; reason: string } | null>;
+  /**
+   * 三层文字定位第 3 层：整屏截图 + 候选文案 → 视觉模型给按钮中心坐标。
+   * 只有 DOM 严格匹配与模板都没命中才会被调用，配置了视觉模型才注入。
+   */
+  aiLocateText?: (
+    png: Buffer,
+    keywords: string[],
+    screen: { width: number; height: number },
+  ) => Promise<{ x: number; y: number; reason: string } | null>;
   /** 进度回调 */
   onProgress?: (stage: string, current: number, total: number, message: string) => void;
 }
@@ -200,9 +220,9 @@ async function stopIfNoMoreAds(
   return false;
 }
 
-async function getNodes(deps: SkillDeps): Promise<UiNode[]> {
+async function getNodes(deps: SkillDeps, timeoutMs = 6_000): Promise<UiNode[]> {
   try {
-    const xml = await deps.dumpUiXml();
+    const xml = await deps.dumpUiXml(timeoutMs);
     return xml ? parseUiNodes(xml) : [];
   } catch (error) {
     deps.logger.debug("skill", "UI 树抓取失败", {
@@ -215,11 +235,20 @@ async function getNodes(deps: SkillDeps): Promise<UiNode[]> {
 /**
  * 在节点中按文字/描述查找目标。
  *
+ * 2026-12-22 起改为「按钮化打分」优先（text-locator）：
+ * 精确匹配 / clickable / 短文案加分，轮播宣传语被扣分挡掉。
+ * 过线候选没有时退回旧的包含匹配兜底——有些按钮文案确实带后缀
+ * （如「观看广告获取游戏券 (0/10)」），旧逻辑还能接住。
+ *
  * @param nodes 当前界面节点
  * @param keywords 候选关键词（任一命中即可），已包含简繁与英文
  * @returns 命中的节点；没有则 null
  */
 function findByText(nodes: UiNode[], keywords: string[]): UiNode | null {
+  const strict = findButtonByText(nodes, keywords);
+  if (strict) {
+    return strict.node;
+  }
   return (
     nodes.find((n) => {
       const blob = `${n.text} ${n.desc}`.trim();
@@ -270,6 +299,11 @@ async function tapNode(
 /**
  * 语义点击：找到目标节点 → 过红线 → 拟人化点击。
  *
+ * 三层定位（用户 2026-12-22 要求，抗轮播误导）：
+ *   1. DOM 按钮化打分（findByText 内置严格匹配，失败退回包含匹配）；
+ *   2. DOM 没有 → 截图文字模板匹配（img/text-btns，离线零成本）；
+ *   3. 模板没有 → 视觉模型整屏定位（配置了才启用，最贵兜底）。
+ *
  * @returns true 表示已点击；false 表示没找到或被护栏拒绝
  */
 async function tapByText(
@@ -280,10 +314,135 @@ async function tapByText(
   label: string,
 ): Promise<boolean> {
   const target = findByText(nodes, keywords);
-  if (!target) {
+  if (target) {
+    return tapNode(deps, target, purpose, label);
+  }
+
+  /* ── 第 2 层：截图模板匹配 ── */
+  const viaTemplate = await locateTextByTemplate(deps, keywords, label);
+  if (viaTemplate) {
+    return tapCoord(deps, viaTemplate.x, viaTemplate.y, purpose, `${label}（模板）`);
+  }
+
+  /* ── 第 3 层：视觉模型兜底 ── */
+  const viaVision = await locateTextByVision(deps, keywords, label);
+  if (viaVision) {
+    return tapCoord(deps, viaVision.x, viaVision.y, purpose, `${label}（模型）`);
+  }
+  return false;
+}
+
+/** 文字按钮模板缓存：整份配置只从磁盘读一次 */
+let textTemplateCache: ButtonTemplate[] | null = null;
+let textTemplateCacheRead = false;
+
+function getTextTemplates(logger: Logger): ButtonTemplate[] {
+  if (textTemplateCacheRead) {
+    return textTemplateCache ?? [];
+  }
+  textTemplateCacheRead = true;
+  const dir = resolveTextTemplateDir();
+  textTemplateCache = dir ? loadTextTemplates(dir) : [];
+  if (textTemplateCache.length > 0) {
+    logger.info("skill", "载入文字按钮模板", { dir: dir ?? "", count: textTemplateCache.length });
+  }
+  return textTemplateCache;
+}
+
+/** 用截图模板在屏幕里找固定文字按钮（第 2 层） */
+async function locateTextByTemplate(
+  deps: SkillDeps,
+  keywords: string[],
+  label: string,
+): Promise<{ x: number; y: number } | null> {
+  if (!deps.screenshot) {
+    return null;
+  }
+  const templates = getTextTemplates(deps.logger);
+  if (templates.length === 0) {
+    return null;
+  }
+  try {
+    const png = await deps.screenshot();
+    const image = decodePngRgba(png);
+    if (!image) {
+      return null;
+    }
+    const hit = matchTextTemplate(image, templates);
+    if (!hit) {
+      return null;
+    }
+    deps.logger.info("skill", "文字按钮：模板命中", {
+      label,
+      name: hit.name,
+      score: Number(hit.score.toFixed(2)),
+      x: hit.x,
+      y: hit.y,
+    });
+    return { x: hit.x, y: hit.y };
+  } catch (error) {
+    deps.logger.debug("skill", "文字按钮：模板层异常", {
+      reason: error instanceof Error ? error.message.slice(0, 60) : String(error),
+    });
+    return null;
+  }
+}
+
+/** 用视觉模型在整屏截图里找固定文字按钮（第 3 层，最贵） */
+async function locateTextByVision(
+  deps: SkillDeps,
+  keywords: string[],
+  label: string,
+): Promise<{ x: number; y: number } | null> {
+  if (!deps.screenshot || !deps.aiLocateText) {
+    return null;
+  }
+  try {
+    const png = await deps.screenshot();
+    const image = decodePngRgba(png);
+    if (!image) {
+      return null;
+    }
+    const hit = await deps.aiLocateText(png, keywords, {
+      width: image.width,
+      height: image.height,
+    });
+    if (!hit) {
+      return null;
+    }
+    deps.logger.info("skill", "文字按钮：模型定位", {
+      label,
+      x: hit.x,
+      y: hit.y,
+      reason: hit.reason,
+    });
+    return { x: hit.x, y: hit.y };
+  } catch (error) {
+    deps.logger.debug("skill", "文字按钮：模型层异常", {
+      reason: error instanceof Error ? error.message.slice(0, 60) : String(error),
+    });
+    return null;
+  }
+}
+
+/**
+ * 点一个没有对应节点的屏幕坐标（模板/模型定位出来的中心点）。
+ * 过一遍坐标护栏，再走拟人化点击。
+ */
+async function tapCoord(
+  deps: SkillDeps,
+  x: number,
+  y: number,
+  purpose: TapPurpose,
+  label: string,
+): Promise<boolean> {
+  const decision = VoteGuard.checkRawCoords(purpose, [purpose]);
+  if (!decision.allowed) {
+    deps.logger.warn("skill", "护栏拒绝文字定位点击", { label, reason: decision.reason });
     return false;
   }
-  return tapNode(deps, target, purpose, label);
+  deps.logger.info("skill", `点击${label}`, { x, y });
+  return deps.humanTap(x, y, purpose);
 }
 
 /**
@@ -466,6 +625,7 @@ export class MiniGameSkill {
         humanTap: this.deps.humanTap,
         ...(this.deps.aiDecide ? { aiDecide: this.deps.aiDecide } : {}),
         ...(this.deps.aiLook ? { aiLook: this.deps.aiLook } : {}),
+        ...(this.deps.aiQuiz ? { aiQuiz: this.deps.aiQuiz } : {}),
         onStatus: (message) => this.deps.onProgress?.("ad", round, maxRounds, message),
       });
       const outcome = await adHandler.handle();
@@ -709,17 +869,29 @@ export class StarAdSkill {
 
         // 可能只是弹出「正在尋找最佳廣告，請再等一下!」或「抱歉。廣告不足。」，
         // 这两种都还没进入广告，不能切到「处理广告」，更不能去领星星。
-        const entry = await waitForAdStart({
-          isStopped,
-          foregroundDescription: () => this.deps.driver.getForegroundWindowDescription(this.deps.serial),
-          dumpNodes: () => getNodes(this.deps),
-          ...(this.deps.screenshot ? { screenshot: this.deps.screenshot } : {}),
-          ...(this.deps.aiAdEntry ? { aiClassify: this.deps.aiAdEntry } : {}),
-          humanTap: this.deps.humanTap,
-          humanPause,
-          logger,
-          onStatus: (message) => this.deps.onProgress?.("spin", round, maxRounds, message),
-        });
+        // 广告不足按 15s/30s/60s/3m/5m 五次梯度等待后重新点行重试（用户规则 2026-12-22）。
+        const entry = await waitForAdStartWithRetry(
+          {
+            isStopped,
+            foregroundDescription: () => this.deps.driver.getForegroundWindowDescription(this.deps.serial),
+            dumpNodes: () => getNodes(this.deps),
+            ...(this.deps.screenshot ? { screenshot: this.deps.screenshot } : {}),
+            ...(this.deps.aiAdEntry ? { aiClassify: this.deps.aiAdEntry } : {}),
+            humanTap: this.deps.humanTap,
+            humanPause,
+            logger,
+            onStatus: (message) => this.deps.onProgress?.("spin", round, maxRounds, message),
+          },
+          async () => {
+            const again = await this.findStarRow();
+            if (!again || again === "lost" || again === "aborted") {
+              logger.warn("skill", "广告不足重试时找不到看视频行", { round, state: again });
+              return false;
+            }
+            logger.info("skill", "广告不足重试：重新点击看视频得星", { round });
+            return tapNode(this.deps, again, "watch-ad", "看视频得星（重试）");
+          },
+        );
         adEntry = entry.state;
       }
 
@@ -729,8 +901,9 @@ export class StarAdSkill {
       }
       if (adEntry !== "ad") {
         logger.warn("skill", "没有进入星星广告，任务在这里结束", { round, state: adEntry });
-        result.errorMessage = NO_ADS_ERROR_MESSAGE;
-        this.deps.onProgress?.("spin", round, maxRounds, NO_ADS_ERROR_MESSAGE);
+        result.errorMessage =
+          adEntry === "no-ads" ? NO_ADS_RETRY_FAILED_MESSAGE : NO_ADS_ERROR_MESSAGE;
+        this.deps.onProgress?.("spin", round, maxRounds, result.errorMessage);
         break;
       }
       this.deps.onProgress?.("ad", round, maxRounds, "处理星星广告");
@@ -745,6 +918,7 @@ export class StarAdSkill {
         humanTap: this.deps.humanTap,
         ...(this.deps.aiDecide ? { aiDecide: this.deps.aiDecide } : {}),
         ...(this.deps.aiLook ? { aiLook: this.deps.aiLook } : {}),
+        ...(this.deps.aiQuiz ? { aiQuiz: this.deps.aiQuiz } : {}),
         onStatus: (message) => this.deps.onProgress?.("ad", round, maxRounds, message),
       });
       const outcome = await adHandler.handle();
@@ -825,6 +999,8 @@ export class StarAdSkill {
           result.completed += 1;
           result.gained += gained;
           noRewardAds = 0;
+          // 「连续」卡死上限：这一支正常关闭并到账，计数归零
+          stalledAds = 0;
           logger.info("skill", "星星到账", { round, gained, total: result.gained });
           this.deps.onProgress?.("reward", round, maxRounds, `获得 ${gained} 颗星星`);
         } else {
@@ -1005,6 +1181,31 @@ export class StarAdSkill {
     }
 
     /**
+     * 残留广告清场（真机实测 2026-12-21，用户截图取证）。
+     *
+     * 上一支广告超时重启后前台可能仍压着 Unity/Webview 广告页。
+     * 这种页面按返回键无效，而旧流程接着按「首页比例」盲点商店图标，
+     * 点在广告画面上，既进不了商店还可能触发广告跳转。
+     * 先交给 AdHandler 把它当一支正常广告处理掉（含 75 秒预算与重启兜底）。
+     */
+    const cleared = await clearLeftoverAdIfPresent({
+      driver: this.deps.driver,
+      serial: this.deps.serial,
+      logger,
+      dumpUiXml: this.deps.dumpUiXml,
+      humanPause,
+      isStopped,
+      humanTap: this.deps.humanTap,
+      ...(this.deps.aiDecide ? { aiDecide: this.deps.aiDecide } : {}),
+      ...(this.deps.aiLook ? { aiLook: this.deps.aiLook } : {}),
+      ...(this.deps.aiQuiz ? { aiQuiz: this.deps.aiQuiz } : {}),
+      onStatus: (message) => this.deps.onProgress?.("prepare", 0, 0, message),
+    });
+    if (cleared === "aborted") {
+      return "aborted";
+    }
+
+    /**
      * 停在别的内页时先退回首页。
      *
      * 真机实测（2026-12-18）：上一支任务结束后手机停在游戏券页
@@ -1051,7 +1252,39 @@ export class StarAdSkill {
       if (isStopped()) {
         return "aborted";
       }
-      const nodes = await getNodes(this.deps);
+      let nodes = await getNodes(this.deps);
+
+      /**
+       * 签到弹层预检（真机实测 2026-12-21）。
+       *
+       * 重启后「今天领签到 CHAMSIM」弹层压在首页上，直接点商店图标
+       * 会落在弹层上（点进 H5 拉起荣耀浏览器）。注意「關閉」对
+       * swipe 式按压点击完全无响应（80/300/600ms 均无效），
+       * 必须用原生 tap（tapNative）关闭——与轮盘/游戏券同款处理。
+       */
+      const popupClose = nodes.find(
+        (node) =>
+          node.resourceId.endsWith("iv_popup_close") ||
+          node.resourceId.endsWith("tv_popup_today_not_show"),
+      );
+      if (popupClose) {
+        const pc = nodeCenter(popupClose);
+        logger.info("skill", "首页压着签到弹层，用原生 tap 关掉再点商店图标", {
+          x: pc.x,
+          y: pc.y,
+          clickTry,
+        });
+        try {
+          await this.deps.driver.tapNative(this.deps.serial, pc.x, pc.y, "dismiss-popup");
+        } catch {
+          // 补点失败走后面的重试路径
+        }
+        if (!(await humanPause(1_500))) {
+          return "aborted";
+        }
+        nodes = await getNodes(this.deps);
+      }
+
       if (hosted === "returned" && pageLooksLikeWebAd(nodes)) {
         logger.warn("skill", "回到应用后还在广告页，先不点商店图标");
         return false;

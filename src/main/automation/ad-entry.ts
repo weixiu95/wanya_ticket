@@ -27,6 +27,21 @@ import { AD_ACTIVITY_PATTERN } from "./ad-layers";
 /** 无广告时给用户看的红字提示，也作为任务失败原因 */
 export const NO_ADS_ERROR_MESSAGE = "无广告，建议更换节点再重试";
 
+/**
+ * 「廣告不足」弹窗出现后的梯度等待（毫秒）。
+ *
+ * 用户实测（2026-12-22 二次调整）：广告不足多是 VPN 节点/网络临时没填充，
+ * 直接终止对用户不友好。梯度改为 5 次机会：
+ * 等 15 秒再点；仍不足等 30 秒再点；再不足等 1 分钟；
+ * 再不足等 3 分钟；再不足等 5 分钟。
+ * 五次都提示广告不足才关闭弹窗、红字终止，等用户换节点重跑。
+ */
+export const AD_INSUFFICIENT_WAITS_MS = [15_000, 30_000, 60_000, 180_000, 300_000];
+
+/** 五次梯度等待重试后仍无广告的红字 */
+export const NO_ADS_RETRY_FAILED_MESSAGE =
+  "五次等待点击尝试均无广告，建议更换节点再重试";
+
 /** 「正在尋找最佳廣告，請再等一下!」——广告正在加载，还没进入广告 */
 const AD_SEARCHING_PATTERN = /正在[尋寻][找找]最佳[廣广]告|最佳[廣广]告.{0,4}請再等一下|最佳[廣广]告.{0,4}请再等一下/;
 
@@ -84,6 +99,56 @@ export type AdStartResult =
   | { state: "no-ads" }
   | { state: "timeout" }
   | { state: "aborted" };
+
+/**
+ * 「广告不足」梯度重试外壳（用户规则 2026-12-22）。
+ *
+ * waitForAdStart 检测到「廣告不足」弹窗会先关弹窗再返回 no-ads，
+ * 本函数把它包成「等 15s → 让调用方重点一次按钮 → 再等广告」的循环，
+ * 依次 15s / 30s / 60s / 180s / 300s 共五轮；任何一轮进了广告就成功返回 ad，
+ * 五轮都弹「广告不足」才最终返回 no-ads 交调用方红字终止。
+ *
+ * @param deps waitForAdStart 的全部依赖（含 screenshot/aiClassify 等可选字段）
+ * @param retryTap 等待结束后重新点击「观看广告」按钮的动作；返回 false 表示点击失败或被中止
+ */
+export async function waitForAdStartWithRetry(
+  deps: AdStartDeps,
+  retryTap: () => Promise<boolean>,
+): Promise<AdStartResult> {
+  const { logger } = deps;
+  let attempt = 0;
+
+  for (;;) {
+    const result = await waitForAdStart(deps);
+    // 进广告 / 用户中止 / 超时（超时说明画面既不是广告也不是不足弹窗，
+    // 属于异常状态，不做梯度重试，交调用方按原有分支处理）直接返回
+    if (result.state !== "no-ads") {
+      return result;
+    }
+    attempt += 1;
+    if (attempt > AD_INSUFFICIENT_WAITS_MS.length) {
+      logger.warn("ad", "五次等待点击尝试均无广告，终止", { attempts: attempt - 1 });
+      return result;
+    }
+    const waitMs = AD_INSUFFICIENT_WAITS_MS[attempt - 1] ?? 300_000;
+    logger.info("ad", "广告不足，等待后重试点击", { attempt, waitMs });
+    deps.onStatus?.(`广告不足，${Math.round(waitMs / 1000)} 秒后重试（第 ${attempt}/${AD_INSUFFICIENT_WAITS_MS.length} 次）`);
+    if (deps.isStopped()) {
+      return { state: "aborted" };
+    }
+    if (!(await deps.humanPause(waitMs))) {
+      return { state: "aborted" };
+    }
+    const retapped = await retryTap();
+    if (!retapped) {
+      logger.warn("ad", "重试点击失败，按无广告处理", { attempt });
+      return result;
+    }
+    if (!(await deps.humanPause(1_500))) {
+      return { state: "aborted" };
+    }
+  }
+}
 
 /** 前台窗口描述是不是广告 Activity */
 export function isAdActivityDescription(desc: string): boolean {
@@ -296,6 +361,20 @@ export async function waitForAdStart(deps: AdStartDeps): Promise<AdStartResult> 
           sawSearching = true;
           logger.info("ad", "画面提示正在寻找最佳广告，继续等待，还没进入广告", { elapsedMs: elapsed });
           deps.onStatus?.("正在寻找广告，请稍等…");
+        }
+        /**
+         * 截图 + 视觉调用整段可能阻塞 1~15 秒（真机日志 2026-12-22：
+         * 点完观看按钮 11.6 秒后才拿到第一次判定结果），这期间广告
+         * 完全可能已经加载完成。立即复查前台 Activity，别让
+         * 「点击观看广告」节点白等下一轮循环。
+         * （insufficient 分支在上面已提前返回，走到这里只可能是其它状态）
+         */
+        {
+          const descAfter = await deps.foregroundDescription().catch(() => "");
+          if (isAdActivityDescription(descAfter)) {
+            logger.info("ad", "视觉判定期间已进入广告页面", { elapsedMs: now() - startedAt });
+            return { state: "ad" };
+          }
         }
       }
     }

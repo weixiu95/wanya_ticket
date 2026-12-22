@@ -23,7 +23,7 @@
  */
 
 import { createSuite } from "./helpers/assert";
-import { AdHandler, AD_TIMEOUT_NOTICE, UNKNOWN_AD_RESTART_NOTICE } from "../src/main/automation/ad-handler";
+import { AdHandler, AD_TIMEOUT_NOTICE, AD_TOTAL_TIMEOUT_MS, UNKNOWN_AD_RESTART_NOTICE } from "../src/main/automation/ad-handler";
 import type { AdHandlerDeps } from "../src/main/automation/ad-handler";
 import type { AdbDriver } from "../src/main/device/adb";
 import type { Logger } from "../src/main/core/logger";
@@ -247,7 +247,7 @@ test("找不到关闭控件时判卡死，并按用户原文标注原因", async
   }
 });
 
-test("倒计时永不走完时，在 75 秒预算边界判定超时", async () => {
+test("倒计时永不走完时，在预算边界判定超时", async () => {
   const h = harness(6_000, AD_XML_STUCK_COUNTDOWN);
   try {
     const outcome = await h.handler.handle();
@@ -262,7 +262,7 @@ test("倒计时永不走完时，在 75 秒预算边界判定超时", async () =
      * 但绝不允许像真机修复前那样超出 16.8 秒（91811ms）。
      */
     assert.ok(
-      elapsed! <= 75_000 + 3_500,
+      elapsed! <= AD_TOTAL_TIMEOUT_MS + 3_500,
       `判定耗时 ${elapsed}ms 超出 75 秒预算过多（真机修复前是 91811ms）`,
     );
     assert.ok(h.notices.includes(AD_TIMEOUT_NOTICE), "必须标注超时原因");
@@ -294,11 +294,11 @@ test("动作步长翻倍时超出量不随之线性膨胀（硬截止而非轮�
     const bigElapsed = big.verdictElapsed() ?? 0;
     assert.ok(bigElapsed >= 68_000, `判定耗时 ${bigElapsed}ms 太早，没走到超时路径`);
     assert.ok(
-      bigElapsed <= 75_000 + 13_000,
+      bigElapsed <= AD_TOTAL_TIMEOUT_MS + 13_000,
       `判定耗时 ${bigElapsed}ms：硬截止必须拦住长单轮`,
     );
-    const smallOver = Math.max(0, smallElapsed - 75_000);
-    const bigOver = Math.max(0, bigElapsed - 75_000);
+    const smallOver = Math.max(0, smallElapsed - AD_TOTAL_TIMEOUT_MS);
+    const bigOver = Math.max(0, bigElapsed - AD_TOTAL_TIMEOUT_MS);
     assert.ok(
       bigOver <= smallOver * 2 + 1_000,
       `超出量随步长膨胀：步长6s超${smallOver}ms，步长12s超${bigOver}ms`,
@@ -308,7 +308,7 @@ test("动作步长翻倍时超出量不随之线性膨胀（硬截止而非轮�
   }
 });
 
-test("广告页 dump 很慢时，判定仍停在 75 秒边界附近", async () => {
+test("广告页 dump 很慢时，判定仍停在预算边界附近", async () => {
   /**
    * 真机广告页 uiautomator 慢起来一次要好几秒，
    * 而单轮里 `isAdShowing()` 与主循环各 dump 一次。
@@ -322,7 +322,7 @@ test("广告页 dump 很慢时，判定仍停在 75 秒边界附近", async () =
     assert.ok(elapsed !== null, "必须记下判定时刻的耗时");
     assert.ok(elapsed! >= 68_000, `判定耗时 ${elapsed}ms 太早，没走到超时路径`);
     assert.ok(
-      elapsed! <= 75_000 + 18_000,
+      elapsed! <= AD_TOTAL_TIMEOUT_MS + 18_000,
       `判定耗时 ${elapsed}ms：慢 dump 不得把判定无限后移`,
     );
   } finally {
@@ -330,7 +330,7 @@ test("广告页 dump 很慢时，判定仍停在 75 秒边界附近", async () =
   }
 });
 
-test("关闭控件点了没反应且无其他手段时，立刻判未知广告重启，不干等 75 秒", async () => {
+test("关闭控件点了没反应且无其他手段时，立刻判未知广告重启，不干等到预算耗尽", async () => {
   /**
    * 真机 Bigo 插屏的结构：有 `bigo_ad_btn_close` 可点控件，但点下去页面不变。
    *
@@ -370,7 +370,7 @@ test("超时走的是「广告超时卡住」文案，不是「未知广告」",
   }
 });
 
-test("硬截止闸在 75 秒整点翻转为「预算耗尽」", async () => {
+test("硬截止闸在预算整点翻转为「预算耗尽」", async () => {
   /**
    * 直接验证闸门本身，不绕整条关闭流程。
    *
@@ -390,11 +390,11 @@ test("硬截止闸在 75 秒整点翻转为「预算耗尽」", async () => {
     assert.ok(elapsed !== null);
     // 步长小 → 单轮开销小 → 判定必须紧贴 75 秒，不允许明显滞后
     assert.ok(
-      elapsed! >= 75_000,
+      elapsed! >= AD_TOTAL_TIMEOUT_MS,
       `判定耗时 ${elapsed}ms 早于 75 秒，说明预算没用满就放弃了`,
     );
     assert.ok(
-      elapsed! <= 75_000 + 2_500,
+      elapsed! <= AD_TOTAL_TIMEOUT_MS + 2_500,
       `判定耗时 ${elapsed}ms：闸门应在 75 秒整点翻转，不该明显滞后`,
     );
   } finally {

@@ -329,10 +329,18 @@ function bestScore(
   meanT /= samples.length;
 
   let best: { score: number; x: number; y: number } | null = null;
-  // 顶部只看到 16% 高度。再往下是广告画面，上次把叉认成了画面上的圆，点在了 y=639
+  /**
+   * 顶部窗口 16% → 30%（2026-12-21 真机）。
+   *
+   * 原来「再往下是广告画面」的顾虑由两道闸兜底，不靠窗口高度硬挡：
+   * 1. 命中后 closeHitNearEdge 仍要求 x 贴左右边、y 在上 28% 或下 22%；
+   * 2. close/arrow 命中还要过 verifyGlyphAt 形状复核。
+   * 不扩窗口的话，TikTok 内嵌视频卡片样式的叉（实测 y ≈ 25%）
+   * 模板层和形状层都看不见，只能白烧预算。
+   */
   const windows = [
-    { x: 0, y: Math.floor(image.height * 0.02), w: Math.floor(image.width * 0.38), h: Math.floor(image.height * 0.16) },
-    { x: Math.floor(image.width * 0.62), y: Math.floor(image.height * 0.02), w: Math.floor(image.width * 0.38), h: Math.floor(image.height * 0.16) },
+    { x: 0, y: Math.floor(image.height * 0.02), w: Math.floor(image.width * 0.38), h: Math.floor(image.height * 0.3) },
+    { x: Math.floor(image.width * 0.62), y: Math.floor(image.height * 0.02), w: Math.floor(image.width * 0.38), h: Math.floor(image.height * 0.3) },
     { x: 0, y: Math.floor(image.height * 0.74), w: Math.floor(image.width * 0.38), h: Math.floor(image.height * 0.18) },
     { x: Math.floor(image.width * 0.62), y: Math.floor(image.height * 0.74), w: Math.floor(image.width * 0.38), h: Math.floor(image.height * 0.18) },
   ];

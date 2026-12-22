@@ -121,9 +121,47 @@ export function scanTaskIcons(png: Buffer): ScanResult {
       }
     }
 
+    /**
+     * ══ 真机实测的误点（2026-12-21 转盘任务）══
+     * 首页活动横幅压在任务卡上方，横幅里的蓝色字样与卡片图标
+     * 落在同一列簇内，minY 被横幅拉到上面，簇中心从 1889 偏到 1825。
+     * 按「垂直跨度中点」点下去点的是横幅（可点广告），直接拉起浏览器。
+     *
+     * 图标是一整块实心蓝，横幅文字只有稀疏笔画：
+     * 改用「蓝色最密集的一行段」的中心作为 cy，
+     * 取 140px 高的滑窗里蓝像素最多的一段。
+     */
+    const rowHits = new Int32Array(yEnd - yStart);
+    for (let y = yStart; y < yEnd; y += 1) {
+      const rowOffset = y * width * 4;
+      let hits = 0;
+      for (let x = runStart; x < endX; x += 1) {
+        const i = rowOffset + x * 4;
+        if (isBlue(data[i] ?? 0, data[i + 1] ?? 0, data[i + 2] ?? 0)) {
+          hits += 1;
+        }
+      }
+      rowHits[y - yStart] = hits;
+    }
+    const win = Math.min(140, rowHits.length);
+    let bestStart = 0;
+    let bestSum = -1;
+    let windowSum = 0;
+    for (let i = 0; i < rowHits.length; i += 1) {
+      windowSum += rowHits[i] ?? 0;
+      if (i >= win) {
+        windowSum -= rowHits[i - win] ?? 0;
+      }
+      if (i >= win - 1 && windowSum > bestSum) {
+        bestSum = windowSum;
+        bestStart = i - win + 1;
+      }
+    }
+    const denseCenter = yStart + bestStart + Math.floor(win / 2);
+
     blobs.push({
       cx: Math.round((runStart + endX) / 2),
-      cy: Math.round((minY + maxY) / 2),
+      cy: denseCenter,
     });
     runStart = -1;
   };
@@ -167,28 +205,29 @@ export function pickRouletteBlob(
     return null;
   }
 
-  // 三个图标：中间那个是轮盘
-  if (blobs.length >= 3) {
-    return blobs[Math.floor(blobs.length / 2)] ?? null;
-  }
-
-  // 两个图标：说明左侧有一张卡片没被识别，此时右侧那个更可能是轮盘
-  if (blobs.length === 2) {
-    return blobs[1] ?? null;
-  }
-
-  // 只有一个图标：必须确认它居中，否则很可能是「出勤」或「玩遊戲」
-  const only = blobs[0];
-  if (!only) {
-    return null;
-  }
+  /**
+   * ══ 真机实测的误点（2026-12-21 转盘任务）══
+   * 重启后首页挂着活动横幅「完成任務並獲得額外…」，
+   * 灰色文字的抗锯齿边缘被蓝判据扫出一个额外簇（688,1825），
+   * 簇数从 3 变 4。「取中间下标」在偶数个簇时恰好选中这个假簇，
+   * 点下去拉起荣耀浏览器。
+   *
+   * 轮盘卡片在三张卡的正中间，横坐标几乎等于屏幕中线。
+   * 正确规则是**取离屏幕中线最近的簇**（并要求在 ±12% 容差内），
+   * 与簇的数量奇偶无关。
+   */
   const centerX = screenWidth / 2;
-  // 允许 ±12% 屏幕宽度的偏差
   const tolerance = screenWidth * 0.12;
-  if (Math.abs(only.cx - centerX) <= tolerance) {
-    return only;
+  let best: BlueBlob | null = null;
+  for (const blob of blobs) {
+    if (Math.abs(blob.cx - centerX) > tolerance) {
+      continue;
+    }
+    if (!best || Math.abs(blob.cx - centerX) < Math.abs(best.cx - centerX)) {
+      best = blob;
+    }
   }
-  return null;
+  return best;
 }
 
 

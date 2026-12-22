@@ -28,9 +28,14 @@
 import type { UiNode } from "../../shared/api";
 import { hanTest } from "../text/han";
 import { VoteGuard } from "../safety/vote-guard";
-import { AdHandler, HOST_PACKAGE, leftHostApp, nodeCenter, parseUiNodes } from "./ad-handler";
+import { AdHandler, HOST_PACKAGE, clearLeftoverAdIfPresent, leftHostApp, nodeCenter, parseUiNodes } from "./ad-handler";
 import { dismissAdCooldown, dismissNoMoreAds, NO_MORE_ADS_NOTICE } from "./ad-cooldown";
-import { isAdActivityDescription, NO_ADS_ERROR_MESSAGE, waitForAdStart } from "./ad-entry";
+import {
+  isAdActivityDescription,
+  NO_ADS_ERROR_MESSAGE,
+  NO_ADS_RETRY_FAILED_MESSAGE,
+  waitForAdStartWithRetry,
+} from "./ad-entry";
 import { recoverHome } from "./home-cleaner";
 import { AD_ACTIVITY_PATTERN } from "./ad-layers";
 import {
@@ -60,8 +65,9 @@ const MAX_NO_REWARD_ADS = 3;
  *
  * 必须设上限：skipped 分支会 `round -= 1` 重走同一轮，
  * 若当前节点投放的广告普遍关不掉，就会无限重启循环。
+ * 上限与轮盘一致（5 支，用户规则 2026-12-22 二次调整）。
  */
-const MAX_STALLED_ADS = 3;
+const MAX_STALLED_ADS = 5;
 
 /**
  * 看广告获取游戏券。
@@ -190,8 +196,9 @@ export class GameTicketSkill {
         break;
       }
       if (entered !== "ad") {
-        result.errorMessage = NO_ADS_ERROR_MESSAGE;
-        this.emit("spin", round, maxRounds, NO_ADS_ERROR_MESSAGE);
+        result.errorMessage =
+          entered === "no-ad" ? NO_ADS_RETRY_FAILED_MESSAGE : NO_ADS_ERROR_MESSAGE;
+        this.emit("spin", round, maxRounds, result.errorMessage);
         logger.warn("ticket", "没有进入游戏券广告", { round, state: entered });
         break;
       }
@@ -308,6 +315,29 @@ export class GameTicketSkill {
     }
 
     /**
+     * 残留广告清场（与星星任务同款，真机实测 2026-12-21）。
+     *
+     * 上一支广告超时重启后前台可能仍压着广告页，按返回键无效；
+     * 直接按首页比例点图标会点在广告画面上。先交给 AdHandler 关掉。
+     */
+    const cleared = await clearLeftoverAdIfPresent({
+      driver: this.deps.driver,
+      serial: this.deps.serial,
+      logger,
+      dumpUiXml: this.deps.dumpUiXml,
+      humanPause,
+      isStopped,
+      humanTap: this.deps.humanTap,
+      ...(this.deps.aiDecide ? { aiDecide: this.deps.aiDecide } : {}),
+      ...(this.deps.aiLook ? { aiLook: this.deps.aiLook } : {}),
+      ...(this.deps.aiQuiz ? { aiQuiz: this.deps.aiQuiz } : {}),
+      onStatus: (message) => this.deps.onProgress?.("prepare", 0, 0, message),
+    });
+    if (cleared === "aborted") {
+      return "aborted";
+    }
+
+    /**
      * 停在别的内页时先退回首页。
      *
      * `ensureHostApp` 只看包名、不管在哪个页面。若上一支任务结束后
@@ -350,7 +380,37 @@ export class GameTicketSkill {
       if (isStopped()) {
         return "aborted";
       }
-      const nodes = await this.getNodes();
+      let nodes = await this.getNodes();
+
+      /**
+       * 签到弹层预检（与轮盘 openRoulette 同款，真机实测 2026-12-21）。
+       *
+       * 重启后「今天领签到 CHAMSIM」弹层压在首页上，此时点图标会落在
+       * 弹层/H5 活动页上拉起荣耀浏览器（游戏券任务真机就是这么跑飞的）。
+       * 「關閉」对 swipe 式按压点击完全无响应，必须用原生 tap 关。
+       */
+      const popupClose = nodes.find(
+        (node) =>
+          node.resourceId.endsWith("iv_popup_close") ||
+          node.resourceId.endsWith("tv_popup_today_not_show"),
+      );
+      if (popupClose) {
+        const pc = nodeCenter(popupClose);
+        logger.info("ticket", "首页压着签到弹层，用原生 tap 关掉再点图标", {
+          x: pc.x,
+          y: pc.y,
+          attempt,
+        });
+        try {
+          await this.deps.driver.tapNative(this.deps.serial, pc.x, pc.y, "dismiss-popup");
+        } catch {
+          // 补点失败走后面的重试路径
+        }
+        if (!(await humanPause(1_500))) {
+          return "aborted";
+        }
+        nodes = await this.getNodes();
+      }
 
       // 控件树里有「小游戲」文字时优先按文字点，比比例坐标稳
       const icon = nodes.find((node) => {
@@ -499,18 +559,33 @@ export class GameTicketSkill {
       return "cooldown";
     }
 
-    const entry = await waitForAdStart({
-      isStopped: this.deps.isStopped,
-      foregroundDescription: () =>
-        this.deps.driver.getForegroundWindowDescription(this.deps.serial),
-      dumpNodes: () => this.getNodes(),
-      ...(this.deps.screenshot ? { screenshot: this.deps.screenshot } : {}),
-      ...(this.deps.aiAdEntry ? { aiClassify: this.deps.aiAdEntry } : {}),
-      humanTap: this.deps.humanTap,
-      humanPause: this.deps.humanPause,
-      logger: this.deps.logger,
-      onStatus: (message) => this.emit("spin", round, total, message),
-    });
+    /**
+     * 广告不足按 15s/30s/60s/3m/5m 五次梯度等待后重新点行重试（用户规则 2026-12-22）。
+     * retryTap 重新定位「观看广告获取游戏券」行并点击。
+     */
+    const entry = await waitForAdStartWithRetry(
+      {
+        isStopped: this.deps.isStopped,
+        foregroundDescription: () =>
+          this.deps.driver.getForegroundWindowDescription(this.deps.serial),
+        dumpNodes: () => this.getNodes(),
+        ...(this.deps.screenshot ? { screenshot: this.deps.screenshot } : {}),
+        ...(this.deps.aiAdEntry ? { aiClassify: this.deps.aiAdEntry } : {}),
+        humanTap: this.deps.humanTap,
+        humanPause: this.deps.humanPause,
+        logger: this.deps.logger,
+        onStatus: (message) => this.emit("spin", round, total, message),
+      },
+      async () => {
+        const again = findTicketWatchRow(await this.getNodes());
+        if (!again) {
+          this.deps.logger.warn("ticket", "广告不足重试时找不到看广告行", { round });
+          return false;
+        }
+        this.deps.logger.info("ticket", "广告不足重试：重新点击看广告获取游戏券", { round });
+        return this.tapRow(again, "看广告获取游戏券（重试）");
+      },
+    );
     if (entry.state === "aborted") {
       return "aborted";
     }
@@ -528,6 +603,7 @@ export class GameTicketSkill {
       isStopped: this.deps.isStopped,
       humanTap: this.deps.humanTap,
       ...(this.deps.aiLook ? { aiLook: this.deps.aiLook } : {}),
+      ...(this.deps.aiQuiz ? { aiQuiz: this.deps.aiQuiz } : {}),
       onStatus: (message) => this.emit("ad", round, total, message),
     });
     const outcome = await handler.handle();
@@ -635,9 +711,9 @@ export class GameTicketSkill {
     this.deps.onProgress?.(stage, current, total, message);
   }
 
-  private async getNodes(): Promise<UiNode[]> {
+  private async getNodes(timeoutMs = 6_000): Promise<UiNode[]> {
     try {
-      const xml = await this.deps.dumpUiXml();
+      const xml = await this.deps.dumpUiXml(timeoutMs);
       return xml ? parseUiNodes(xml) : [];
     } catch (error) {
       this.deps.logger.debug("ticket", "UI 树抓取失败", {

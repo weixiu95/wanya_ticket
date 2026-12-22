@@ -33,6 +33,9 @@ export class DeviceService {
   /** 轮询定时器句柄 */
   private pollTimer: NodeJS.Timeout | null = null;
 
+  /** 任务运行期间暂停轮询的标志（在途 tick 收尾时检查，不再续期） */
+  private pollingPaused = false;
+
   /** 上一次诊断报告的设备签名，用于判断是否真的发生变化 */
   private lastSignature = "";
 
@@ -227,6 +230,7 @@ export class DeviceService {
 
   /** 启动定时轮询 */
   startPolling(): void {
+    this.pollingPaused = false;
     if (this.pollTimer) {
       return;
     }
@@ -241,6 +245,11 @@ export class DeviceService {
       } catch (error) {
         logger.error("device", "设备轮询失败", undefined, error);
       }
+      // 任务运行期间被暂停：不再挂下一次定时器，等 resumePolling 重启
+      if (this.pollingPaused) {
+        this.pollTimer = null;
+        return;
+      }
       this.pollTimer = setTimeout(() => {
         void tick();
       }, DEVICE_POLL_INTERVAL_MS);
@@ -251,8 +260,42 @@ export class DeviceService {
     void tick();
   }
 
+  /**
+   * 暂停轮询（任务运行期间调用）。
+   *
+   * ══ 真机实测（2026-12-22，用户指出非广告节点耗时 10~20 秒）══
+   * 诊断轮询每 ~2.6 秒跑一轮 adb 命令（getprop/dumpsys 等 7 条），
+   * 与任务的截图/UI dump 抢同一条 USB 通道：任务里一次 screencap
+   * 从 ~2 秒被拖到 6 秒，一次 uiautomator dump 拖到 11.5 秒。
+   * 任务期间设备状态不会变（就是那一台在跑），暂停轮询直接省掉竞争。
+   * 注意 stopPolling 只清定时器，在途的 tick 结束后仍会重挂，
+   * 必须用这个标志位让在途 tick 收尾时不再续期。
+   */
+  pausePolling(): void {
+    if (this.pollingPaused) {
+      return;
+    }
+    this.pollingPaused = true;
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
+    getLogger().debug("device", "任务运行中，暂停设备轮询");
+  }
+
+  /** 恢复轮询（任务结束后调用），并立刻补一次诊断刷新状态 */
+  resumePolling(): void {
+    if (!this.pollingPaused) {
+      return;
+    }
+    this.pollingPaused = false;
+    getLogger().debug("device", "任务结束，恢复设备轮询");
+    this.startPolling();
+  }
+
   /** 停止轮询 */
   stopPolling(): void {
+    this.pollingPaused = true;
     if (this.pollTimer) {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;

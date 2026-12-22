@@ -78,7 +78,7 @@ export interface DonationSkillDeps {
   /** 日志器 */
   logger: Logger;
   /** 抓取当前界面 UI 树 XML，失败时抛错 */
-  dumpUiXml: () => Promise<string>;
+  dumpUiXml: (timeoutMs?: number) => Promise<string>;
   /** 抓取当前屏幕 PNG 截图 */
   screenshot: () => Promise<Buffer>;
   /** 读取当前配置的大模型；未配置返回 null */

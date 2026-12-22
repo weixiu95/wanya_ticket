@@ -62,7 +62,7 @@ const SKILL_FLOWS: Record<string, FlowStep[]> = {
     { stage: "prepare", label: "清理首页弹窗", hint: "关掉活动弹窗，避免挡住任务入口", loop: false },
     { stage: "open", label: "打开轮盘页面", hint: "通过截图定位轮盘图标并进入", loop: false },
     { stage: "spin", label: "点击观看广告", hint: "找到「觀看廣告並玩輪盤」按钮并点击", loop: true },
-    { stage: "ad", label: "等待并关闭广告", hint: "单条 75 秒预算，找不到关闭控件就重启重试", loop: true },
+    { stage: "ad", label: "等待并关闭广告", hint: "单条 90 秒预算，找不到关闭控件就重启重试", loop: true },
     { stage: "reward", label: "领取轮盘奖励", hint: "先确认广告真的结束，再读奖励数量并确认", loop: true },
     { stage: "done", label: "收尾归还界面", hint: "关闭轮盘弹窗，把手机交还给你", loop: false },
   ],
@@ -82,7 +82,7 @@ const SKILL_FLOWS: Record<string, FlowStep[]> = {
     { stage: "prepare", label: "打开商店", hint: "点击首页右上角的商店图标", loop: false },
     { stage: "open", label: "进入免费", hint: "不在免费分页时先点「免费」", loop: false },
     { stage: "spin", label: "点击看视频得星", hint: "点 Watch a video and get Star", loop: true },
-    { stage: "ad", label: "观看并关闭广告", hint: "单条 75 秒预算，找不到关闭控件就重启重试", loop: true },
+    { stage: "ad", label: "观看并关闭广告", hint: "单条 90 秒预算，找不到关闭控件就重启重试", loop: true },
     { stage: "reward", label: "确认得星", hint: "核对星星余额真的增加，关掉广告不等于得星", loop: true },
     { stage: "done", label: "收尾归还界面", hint: "退出该页面", loop: false },
   ],
@@ -102,7 +102,7 @@ const SKILL_FLOWS: Record<string, FlowStep[]> = {
     { stage: "prepare", label: "清理首页弹窗", hint: "关掉活动弹窗，避免挡住任务入口", loop: false },
     { stage: "open", label: "打开小游戏页面", hint: "点首页「今日任務」里的「小游戲」", loop: false },
     { stage: "spin", label: "点击观看广告获取游戏券", hint: "点顶部卡片里的看广告按钮", loop: true },
-    { stage: "ad", label: "等待并关闭广告", hint: "单条 75 秒预算，找不到关闭控件就重启重试", loop: true },
+    { stage: "ad", label: "等待并关闭广告", hint: "单条 90 秒预算，找不到关闭控件就重启重试", loop: true },
     { stage: "reward", label: "确认游戏券到账", hint: "核对「今日剩余游戏券」张数真的增加", loop: true },
     { stage: "done", label: "收尾", hint: "把界面交还给你", loop: false },
   ],
@@ -240,8 +240,10 @@ interface TaskTimelineProps {
    * 未选技能时传 null，退回通用流程。
    */
   skillId?: string | null;
-  /** 进度条下保留的备注，例如今天没有更多广告 */
-  remarks?: string[];
+  /**
+   * 备注已改挂到对应任务标题右侧（TaskPanel FlowTrack），
+   * 时间线内部不再渲染浮动备注，避免队列流转后备注还挂在下一个任务下面。
+   */
   /** 各节点累计用时（毫秒），由 useTaskRun 统计 */
   stageTimings?: StageTimings | null;
   /** 失败原因，失败后以红字显示在进度条下方（例如“无广告，建议更换节点再重试”） */
@@ -255,7 +257,6 @@ export function TaskTimeline({
   plannedTotal,
   failed,
   skillId = null,
-  remarks = [],
   stageTimings = null,
   failureText = null,
 }: TaskTimelineProps): React.JSX.Element {
@@ -368,14 +369,11 @@ export function TaskTimeline({
           ))}
       </div>
 
-      {progress?.message.includes("已用") && (
-        <p className="timeline-elapsed">{progress.message}</p>
-      )}
-      {remarks.map((remark) => (
-        <p className="timeline-note" key={remark}>
-          {remark}
-        </p>
-      ))}
+      {/*
+        这里曾渲染「关闭广告 · 已用 X 秒」：节点右侧本来就有实时计时，
+        同一信息重复出现还会顶掉细节文案（用户 2026-12-21 指出），已删。
+        备注（今天没有更多广告）已改挂对应任务标题右侧，不再在这里浮动显示。
+      */}
       {/* 失败原因用红字留在进度条下方，任务停下后仍能看到为什么停、下一步怎么做 */}
       {!running && failed && failureText && (
         <p className="timeline-note timeline-note--error" role="alert">

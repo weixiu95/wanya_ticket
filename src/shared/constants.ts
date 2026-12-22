@@ -43,10 +43,17 @@ export const DEV_SERVER_PORT = 1217;
 export const ADB_DEFAULT_TIMEOUT_MS = 20_000;
 
 /** 截屏类命令较慢（大屏机型单张可达 3 秒），单独放宽超时 */
-export const ADB_SCREENSHOT_TIMEOUT_MS = 45_000;
+export const ADB_SCREENSHOT_TIMEOUT_MS = 15_000;
 
-/** uiautomator dump 在页面动画时容易 idle 超时，需更长窗口 */
-export const ADB_DUMP_TIMEOUT_MS = 40_000;
+/**
+ * uiautomator dump 的单次超时窗口。
+ *
+ * 原来 40 秒：动画页会走「could not get idle state」快速失败分支，
+ * 根本用不到这么长的窗口；真正慢的页面 15 秒也拿得下来。
+ * 40 秒只会让失败的重试链（普通 → 压缩）把一轮拖到一分多钟，
+ * 真机进度截图「清理首页弹层 70 秒」大半是这么烧掉的（2026-12-21）。
+ */
+export const ADB_DUMP_TIMEOUT_MS = 15_000;
 
 /** 设备列表轮询间隔（毫秒），用于检测插拔 */
 export const DEVICE_POLL_INTERVAL_MS = 1_500;
@@ -54,17 +61,17 @@ export const DEVICE_POLL_INTERVAL_MS = 1_500;
 /** 设备离线后自动重连的最大尝试次数 */
 export const DEVICE_RECONNECT_MAX_ATTEMPTS = 3;
 
-/** 普通动作等待区间（毫秒）：按用户要求随机在 0.5–1.5 秒内 */
-export const HUMAN_DELAY_MIN_MS = 500;
-export const HUMAN_DELAY_MAX_MS = 1_500;
+/** 普通动作等待区间（毫秒）：按用户要求随机在 0.1–0.8 秒内 */
+export const HUMAN_DELAY_MIN_MS = 100;
+export const HUMAN_DELAY_MAX_MS = 800;
 
-/** 普通动作等待的高斯参数：均值 1.0 秒、标准差 0.28 秒（裁剪到 0.5–1.5 秒） */
-export const HUMAN_DELAY_MEAN_MS = 1_000;
-export const HUMAN_DELAY_SD_MS = 280;
+/** 普通动作等待的高斯参数：均值 0.45 秒、标准差 0.18 秒（裁剪到 0.1–0.8 秒） */
+export const HUMAN_DELAY_MEAN_MS = 450;
+export const HUMAN_DELAY_SD_MS = 180;
 
-/** 连续动作数达到随机阈值后插入的长停顿范围：2–7 秒 */
-export const HUMAN_IDLE_MIN_MS = 2_000;
-export const HUMAN_IDLE_MAX_MS = 7_000;
+/** 连续动作数达到随机阈值（8–15）后插入的长停顿范围：1.5–4.5 秒 */
+export const HUMAN_IDLE_MIN_MS = 1_500;
+export const HUMAN_IDLE_MAX_MS = 4_500;
 export const HUMAN_IDLE_ACTION_MIN = 8;
 export const HUMAN_IDLE_ACTION_MAX = 15;
 

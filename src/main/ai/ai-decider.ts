@@ -338,3 +338,126 @@ export async function locateCloseInCrop(
     reason: typeof parsed.reason === "string" ? parsed.reason.slice(0, 80) : "",
   };
 }
+
+/**
+ * 按固定文字让模型在整屏截图里定位按钮（三层文字定位的第 3 层）。
+ *
+ * 只在 DOM 严格匹配和模板匹配都失败后调用，一次任务最多问几次。
+ * 模型返回的是整屏像素坐标（截图与屏幕同尺寸），调用方直接可点。
+ * 找不到、解析失败、坐标离谱 → 一律返回 null 静默回退。
+ */
+export async function locateTextWithVision(
+  config: AiConfig,
+  png: Buffer,
+  keywords: string[],
+  screen: { width: number; height: number },
+  logger: Logger,
+): Promise<{ x: number; y: number; reason: string } | null> {
+  const prompt =
+    `这是一张手机全屏截图。请在图里找文字按钮，目标文案是以下候选之一（简繁/英文等价）：\n` +
+    keywords.map((k) => `- ${k}`).join("\n") +
+    `\n要求：\n` +
+    `1. 只选「可以点的按钮」，不要选轮播图/横幅/宣传语里出现的相同文字。\n` +
+    `2. 坐标给按钮中心点在整张截图里的像素值，左上角是 0,0。\n` +
+    `3. 图里确实没有可点的目标按钮就输出 {"found":false}。\n` +
+    `只输出 JSON：{"found":true,"x":0,"y":0,"reason":"简短理由"}`;
+
+  const result = await callVision(
+    config,
+    [
+      { type: "text", text: prompt },
+      { type: "image_url", image_url: { url: `data:image/png;base64,${png.toString("base64")}` } },
+    ],
+    logger,
+    12_000,
+    "你在给自动化脚本定位屏幕上的按钮，只输出 JSON。",
+  );
+  if (!result.ok) {
+    logger.info("skill", "文字定位：模型没看图", { reason: result.reason.slice(0, 60) });
+    return null;
+  }
+  const parsed = extractJsonObject(result.content);
+  if (!parsed || parsed.found === false) {
+    return null;
+  }
+  const x = typeof parsed.x === "number" ? parsed.x : Number(parsed.x);
+  const y = typeof parsed.y === "number" ? parsed.y : Number(parsed.y);
+  if (
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    x < 0 ||
+    y < 0 ||
+    x > screen.width ||
+    y > screen.height
+  ) {
+    logger.info("skill", "文字定位：模型坐标离谱，弃用", { x, y });
+    return null;
+  }
+  return {
+    x: Math.round(x),
+    y: Math.round(y),
+    reason: typeof parsed.reason === "string" ? parsed.reason.slice(0, 60) : "",
+  };
+}
+
+/**
+ * 视觉答题广告（Rapidata 这类「哪个徽标不包含自行车？」）。
+ *
+ * 题干在网页里、选项是图片，DOM 词库路径完全接不住，
+ * 只能把整屏截图交给视觉模型读题并选出正确答案区域。
+ * 返回的是**所给截图内部**的像素坐标，调用方负责换算回屏幕坐标。
+ * 读不到题、判断不了答案 → {"found":false} → 返回 null 静默回退。
+ */
+export async function answerVisualQuiz(
+  config: AiConfig,
+  png: Buffer,
+  screen: { width: number; height: number },
+  logger: Logger,
+): Promise<{ x: number; y: number; reason: string } | null> {
+  const prompt =
+    "这是一张「答题类广告」的手机截图。屏幕上有一道题目和若干选项（选项通常是图片）。\n" +
+    "请先读出题目，再判断哪个选项是**正确答案**。\n" +
+    "要求：\n" +
+    `1. 返回正确选项图片中心点在整张截图里的像素坐标（左上角是 0,0，截图尺寸 ${screen.width}x${screen.height}）。\n` +
+    "2. 只选选项本身，不要选题干文字、底部「继续」按钮或顶部状态栏。\n" +
+    "3. 读不出题目、看不清选项或无法判断答案，就输出 {\"found\":false}。\n" +
+    "只输出 JSON：{\"found\":true,\"x\":0,\"y\":0,\"reason\":\"简短理由\"}";
+
+  const result = await callVision(
+    config,
+    [
+      { type: "text", text: prompt },
+      { type: "image_url", image_url: { url: `data:image/png;base64,${png.toString("base64")}` } },
+    ],
+    logger,
+    12_000,
+    "你在帮自动化脚本回答广告里的视觉问答题，只输出 JSON。",
+  );
+  if (!result.ok) {
+    logger.info("ad", "视觉答题：模型没看图", { reason: result.reason.slice(0, 60) });
+    return null;
+  }
+  const parsed = extractJsonObject(result.content);
+  if (!parsed || parsed.found === false) {
+    logger.info("ad", "视觉答题：模型答不了，回退常规流程");
+    return null;
+  }
+  const x = typeof parsed.x === "number" ? parsed.x : Number(parsed.x);
+  const y = typeof parsed.y === "number" ? parsed.y : Number(parsed.y);
+  if (
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    x < 0 ||
+    y < 0 ||
+    x > screen.width ||
+    y > screen.height
+  ) {
+    logger.info("ad", "视觉答题：坐标越界，弃用", { x, y });
+    return null;
+  }
+  return {
+    x: Math.round(x),
+    y: Math.round(y),
+    reason: typeof parsed.reason === "string" ? parsed.reason.slice(0, 60) : "",
+  };
+}

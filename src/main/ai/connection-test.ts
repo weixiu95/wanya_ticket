@@ -17,6 +17,8 @@
  * ═══════════════════════════════════════════════════════════════════════════
  */
 
+import { thinkingParams } from "./llm-client";
+
 /** 测试参数 */
 export interface AiTestParams {
   /** 接口地址，形如 https://api.openai.com/v1 */
@@ -120,6 +122,10 @@ export async function testAiConnection(params: AiTestParams): Promise<AiTestResu
         messages: [{ role: "user", content: "hi" }],
         // 只取 1 个 token，把成本压到最低
         max_tokens: 1,
+        // 与正式调用一致：思考模式默认关闭。
+        // qwen3.8-flash 在兼容模式下开思考 + 非流式可能直接 400，
+        // 测试请求必须和真实请求走同样的参数，否则「测试通过、一跑就挂」
+        ...thinkingParams(),
       }),
     });
 

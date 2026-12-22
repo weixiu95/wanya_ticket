@@ -36,6 +36,44 @@ export type ChatResult =
 const CALL_TIMEOUT_MS = 15_000;
 
 /**
+ * ══ 思考模式全局开关（默认关闭）══
+ *
+ * 背景：模型换成 qwen3.8-flash 后，Qwen3 系在 DashScope 的
+ * OpenAI 兼容模式下**默认开启思考**（enable_thinking 缺省为 true）。
+ * 对本项目这是纯负担：
+ *   1. 广告决策走的是「截图 → 判断 → 点击」的短时限链路，
+ *      callChat 超时 15s、callVision 超时 20s，思考动辄多花
+ *      5~10 秒，直接把兜底率拉高；
+ *   2. 兼容模式下非流式调用（本项目全部是非流式）开启思考
+ *      可能被服务端直接拒绝（400: enable_thinking 需配合 stream）。
+ *
+ * 规则（用户 2026-12-22 明确要求）：
+ * **所有模型一律关闭思考，除非手动打开。**
+ * 手动打开的方式有两种，都不需要改代码：
+ *   - 环境变量 WANYA_ENABLE_THINKING=1（调试用）
+ *   - 运行期调用 setThinkingEnabled(true)
+ *
+ * enable_thinking 是 DashScope 兼容模式的字段，OpenAI / DeepSeek /
+ * Kimi 等其它后端会忽略未知字段，统一带上是安全的。
+ */
+let thinkingEnabled = process.env.WANYA_ENABLE_THINKING === "1";
+
+/** 打开/关闭思考模式（全局生效，影响后续所有 chat 与 vision 请求） */
+export function setThinkingEnabled(on: boolean): void {
+  thinkingEnabled = on;
+}
+
+/** 当前思考模式状态 */
+export function isThinkingEnabled(): boolean {
+  return thinkingEnabled;
+}
+
+/** 每次请求体都要合并的思考控制字段（connection-test 也复用，保证三处出口一致） */
+export function thinkingParams(): Record<string, boolean> {
+  return { enable_thinking: thinkingEnabled };
+}
+
+/**
  * 补全 chat/completions 的完整地址。
  *
  * 用户可能填 `https://api.x.com`、`.../v1`、甚至完整路径，
@@ -85,6 +123,8 @@ export async function callChat(
         temperature: 0.1,
         // 限制长度，避免模型长篇大论浪费 token
         max_tokens: 500,
+        // 思考模式默认关闭（见 thinkingEnabled 注释），防止 15s 超时被思考吃光
+        ...thinkingParams(),
       }),
     });
 
@@ -173,6 +213,9 @@ export async function callVision(
         ],
         temperature: 0.1,
         max_tokens: maxTokens,
+        // 视觉请求同样显式关闭思考：qwen3.8-flash 默认开思考，
+        // 非流式调用会拖慢甚至被拒；广告处理等不起思考时间
+        ...thinkingParams(),
       }),
     });
 

@@ -518,7 +518,7 @@ export class AdbDriver {
    * 现在对动画页快速失败：识别到 could not get idle state 直接抛错，
    * 不再重试，由上层立即改走截图 / 像素定位；其它偶发失败仍保留压缩重试。
    */
-  async dumpUiXml(serial: string): Promise<string> {
+  async dumpUiXml(serial: string, timeoutMs: number = ADB_DUMP_TIMEOUT_MS): Promise<string> {
     // 每次用不同文件名，避免和另一次抓取写到同一个路径
     const remotePath = `/sdcard/wanya_ui_${Date.now()}_${dumpSerial}.xml`;
     dumpSerial += 1;
@@ -527,11 +527,22 @@ export class AdbDriver {
     try {
       for (let attempt = 0; attempt < 3; attempt += 1) {
         // 首页轮播会让第一次 dump 写不出 XML，压缩模式对动画更宽容
-        const wrote = await this.writeUiDump(serial, remotePath, attempt > 0);
+        const wrote = await this.writeUiDump(serial, remotePath, attempt > 0, timeoutMs);
         if (!wrote.ok) {
           if (wrote.idleState) {
             // 动画页快速失败：不再重试，立刻交给截图/像素定位
             lastHead = "ERROR: could not get idle state.";
+            break;
+          }
+          if (wrote.timedOut) {
+            /**
+             * 超时说明 uiautomator 进程本身挂死（动画页等不到 idle 是同一症状），
+             * 换压缩模式再跑一遍只会把节点耗时翻倍。
+             * 真机日志（2026-12-22 16:38）：星星任务连续 3 次 12 秒 dump 失败
+             * 白耗 36 秒——exec 被 timeout kill 后 catch 拿不到错误文字，
+             * 旧逻辑判不成 idleState 走了重试路径。
+             */
+            lastHead = "ERROR: dump timed out";
             break;
           }
           if (attempt < 2) {
@@ -543,7 +554,7 @@ export class AdbDriver {
 
         let xml = "";
         try {
-          xml = await this.execText(["-s", serial, "exec-out", "cat", remotePath], ADB_DUMP_TIMEOUT_MS);
+          xml = await this.execText(["-s", serial, "exec-out", "cat", remotePath], timeoutMs);
         } catch {
           xml = "";
         }
@@ -578,27 +589,35 @@ export class AdbDriver {
     serial: string,
     remotePath: string,
     compressed: boolean,
-  ): Promise<{ ok: boolean; idleState: boolean }> {
+    timeoutMs: number = ADB_DUMP_TIMEOUT_MS,
+  ): Promise<{ ok: boolean; idleState: boolean; timedOut: boolean }> {
     const args = ["-s", serial, "shell", "uiautomator", "dump"];
     if (compressed) {
       args.push("--compressed");
     }
     args.push(remotePath);
     try {
-      const result = await this.exec(args, { timeout: ADB_DUMP_TIMEOUT_MS });
+      const result = await this.exec(args, { timeout: timeoutMs });
       // adb shell 在 uiautomator 出错时退出码仍可能是 0，错误文字在 stdout 里
       const text = `${result.stdout}\n${result.stderr}`;
       if (/could not get idle state/i.test(text)) {
-        return { ok: false, idleState: true };
+        return { ok: false, idleState: true, timedOut: false };
       }
       if (/\bERROR\b/i.test(text)) {
-        return { ok: false, idleState: false };
+        return { ok: false, idleState: false, timedOut: false };
       }
-      return { ok: true, idleState: false };
+      return { ok: true, idleState: false, timedOut: false };
     } catch (error) {
       const stderr = (error as { stderr?: string }).stderr ?? "";
       const text = `${error instanceof Error ? error.message : String(error)}\n${stderr}`;
-      return { ok: false, idleState: /could not get idle state/i.test(text) };
+      // execFile 到 timeout 会 SIGTERM 杀掉进程：cause.killed 为真。
+      // 这类挂死与 idle-state 失败同源（动画页），换模式重试只是双倍烧时间。
+      const killed = Boolean((error as { cause?: { killed?: boolean } }).cause?.killed);
+      return {
+        ok: false,
+        idleState: /could not get idle state/i.test(text),
+        timedOut: killed,
+      };
     }
   }
 
@@ -636,6 +655,34 @@ export class AdbDriver {
 
     await this.exec(
       ["-s", serial, "shell", "input", "swipe", String(x), String(y), String(x), String(y), String(pressDurationMs)],
+      { timeout: ADB_DEFAULT_TIMEOUT_MS },
+    );
+  }
+
+  /**
+   * 原生点按（input tap），作为 {@link tap} 的兜底。
+   *
+   * ══ 真机实测（2026-12-21 签到弹层）══
+   * IdolChamp 重启后的「今天领签到 CHAMSIM」弹层，其「關閉」按钮
+   * (iv_popup_close) 对 `input swipe x y x y 80/300/600`（同点按压式
+   * 点击，本框架 humanTap 的默认实现）完全不响应——弹层原地不动；
+   * 而 `input tap` 同坐标立即关闭。怀疑该控件把手指完全静止的
+   * MOVE 序列当成了拖动/忽略。
+   *
+   * 因此保留 tap 的拟人实现不动，另提供本方法：调用方在 swipe
+   * 点击后校验目标未消失时，用原生 tap 补一次。
+   * 用途白名单同样强制，防止绕过投票红线。
+   */
+  async tapNative(
+    serial: string,
+    x: number,
+    y: number,
+    purpose: TapPurpose,
+  ): Promise<void> {
+    assertTapPurpose(purpose);
+
+    await this.exec(
+      ["-s", serial, "shell", "input", "tap", String(x), String(y)],
       { timeout: ADB_DEFAULT_TIMEOUT_MS },
     );
   }

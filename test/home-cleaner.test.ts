@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { createSuite } from "./helpers/assert";
-import { cleanHome, homeLooksClean, recoverHome, scanTaskIcons } from "../src/main/automation/home-cleaner";
+import { cleanHome, homeLooksClean, pickRouletteBlob, recoverHome, scanTaskIcons } from "../src/main/automation/home-cleaner";
 import { encodePngRgba, type RgbaImage } from "../src/main/automation/image-util";
 import type { Logger } from "../src/main/core/logger";
 
@@ -241,6 +241,54 @@ test("重启恢复：一直停在非目标应用，超时返回 timeout", async 
     },
   );
   assert.equal(result, "timeout");
+});
+
+/**
+ * 轮盘簇挑选。
+ *
+ * ══ 真机回归（2026-12-21）══
+ * 首页活动横幅的文字笔画被扫成第 4 个簇（x=688，屏宽 1236），
+ * 旧规则「取中间下标」在偶数簇时选中假簇，点下去拉起浏览器。
+ * 新规则取离屏幕中线最近的簇：假簇 688 距中线 618 差 70，
+ * 真轮盘 621 差 3，必须选 621。
+ */
+test("轮盘挑选：偶数个簇时取离中线最近的，不取中间下标", () => {
+  const blobs = [
+    { cx: 189, cy: 1889 },
+    { cx: 621, cy: 1889 },
+    { cx: 688, cy: 1825 },
+    { cx: 1047, cy: 1889 },
+  ];
+  const picked = pickRouletteBlob(blobs, 1236);
+  assert.ok(picked);
+  assert.equal(picked.cx, 621);
+});
+
+test("轮盘挑选：三个标准簇取中间", () => {
+  const blobs = [
+    { cx: 189, cy: 1889 },
+    { cx: 618, cy: 1889 },
+    { cx: 1047, cy: 1889 },
+  ];
+  const picked = pickRouletteBlob(blobs, 1236);
+  assert.ok(picked);
+  assert.equal(picked.cx, 618);
+});
+
+test("轮盘挑选：唯一簇偏离中线时放弃，不点出勤", () => {
+  const picked = pickRouletteBlob([{ cx: 189, cy: 1889 }], 1236);
+  assert.equal(picked, null);
+});
+
+test("轮盘挑选：两个簇时仍要求有居中的候选", () => {
+  const picked = pickRouletteBlob(
+    [
+      { cx: 189, cy: 1889 },
+      { cx: 1047, cy: 1889 },
+    ],
+    1236,
+  );
+  assert.equal(picked, null);
 });
 
 void suite.run();

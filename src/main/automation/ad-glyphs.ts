@@ -51,13 +51,19 @@ interface Blob {
  *
  * 关闭叉与跳转箭头都贴着画面边缘。画面正中的白色图形是广告内容
  * （按钮文字、游戏道具、logo），一律不看——这是上次误点浏览器的直接原因。
+ *
+ * ══ 顶部窗口高度 20% → 30%（2026-12-21 真机）══
+ * TikTok 网页广告是「内嵌视频卡片」样式：视频居中、上下留黑边，
+ * 关闭叉画在**卡片**右上角（实测 y ≈ 24%），不在屏幕顶边。
+ * 20% 的窗口够不着它，形状层整轮空手而归，75 秒预算白烧。
+ * 30% 仍能把画面正中（30%–70%）留给「不看」的保护区。
  */
 export function cornerWindows(
   width: number,
   height: number,
 ): Array<{ x: number; y: number; width: number; height: number }> {
   const w = Math.round(width * 0.34);
-  const topH = Math.round(height * 0.2);
+  const topH = Math.round(height * 0.3);
   const bottomH = Math.round(height * 0.18);
   return [
     { x: 0, y: 0, width: w, height: topH },
@@ -171,8 +177,9 @@ function binarize(image: RgbaImage, box: number): { ink: Uint8Array; width: numb
         integral[y0 * (width + 1) + x0]!;
       const localMean = sum / area;
       const gray = grayAt(image, x, y);
+      const localDelta = Math.abs(gray - localMean);
       if (
-        Math.abs(gray - localMean) >= 42 &&
+        localDelta >= 42 &&
         Math.abs(gray - background) >= 60 &&
         saturationAt(image, x, y) < 0.3
       ) {
@@ -268,6 +275,47 @@ function toGrid(ink: Uint8Array, width: number, blob: Blob, size = 16): number[]
     grid.push(row);
   }
   return grid;
+}
+
+/**
+ * 在「整块判不出」的连通块内部滑窗找叉。
+ *
+ * ══ 真机实测的漏检（2026-12-21）══
+ * TikTok 网页广告的关闭叉紧挨着白色 "Tok" 文字，二值化后连成一个
+ * 45×53 的大块。整块归一化出来的网格里，字母笔画把对角线、镜像、
+ * 四角墨量全部搅乱，形状门禁 0 分——明明有叉却看不见，
+ * 75 秒预算白烧到重启。
+ *
+ * 但只取大块右上角 30×30 的窗口，网格立刻是标准的叉（0.89 分）。
+ * 所以整块判失败后，再在大块的外接矩形里滑一个方形窗口，
+ * 逐窗过一遍叉的门禁。窗口尺寸限制在图标尺寸范围内，
+ * 步长 4px；命中阈值比整块更高（0.6），压住文字误报。
+ */
+function scanBlobForClose(
+  ink: Uint8Array,
+  width: number,
+  blob: Blob,
+  minSize: number,
+): { x: number; y: number; size: number; score: number } | null {
+  const w = blob.maxX - blob.minX + 1;
+  const h = blob.maxY - blob.minY + 1;
+  const maxSide = Math.min(w, h);
+  if (maxSide < minSize) {
+    return null;
+  }
+  let best: { x: number; y: number; size: number; score: number } | null = null;
+  for (let side = maxSide; side >= minSize; side -= 8) {
+    for (let oy = blob.minY; oy + side - 1 <= blob.maxY; oy += 6) {
+      for (let ox = blob.minX; ox + side - 1 <= blob.maxX; ox += 6) {
+        const sub: Blob = { minX: ox, minY: oy, maxX: ox + side - 1, maxY: oy + side - 1, pixels: 0 };
+        const score = scoreCloseGlyph(toGrid(ink, width, sub));
+        if (score >= 0.75 && (!best || score > best.score)) {
+          best = { x: ox + Math.floor(side / 2), y: oy + Math.floor(side / 2), size: side, score };
+        }
+      }
+    }
+  }
+  return best;
 }
 
 function gridSum(grid: number[][], x0: number, x1: number, y0: number, y1: number): number {
@@ -738,12 +786,78 @@ export function findAdGlyphs(image: RgbaImage, minRatio = 0.02, maxRatio = 0.11)
         const score = scoreCloseGlyph(grid);
         if (score >= 0.55) {
           hits.push({ kind: "close", x: centerX, y: centerY, size: Math.max(w, h), score });
+          continue;
+        }
+        /**
+         * 整块判不出叉：可能是叉和旁边的 logo 文字连成了一体
+         * （TikTok 网页广告的叉紧挨白色 "Tok"）。滑窗再扫一遍。
+         */
+        const sub = scanBlobForClose(binary.ink, binary.width, blob, minSize);
+        if (sub) {
+          hits.push({
+            kind: "close",
+            x: window.x + sub.x,
+            y: window.y + sub.y,
+            size: sub.size,
+            score: sub.score,
+          });
         }
       }
     }
   }
 
   return hits.sort((a, b) => b.score - a.score);
+}
+
+/** 调试用：导出四角窗口的二值化与连通块结果（排查识别漏检） */
+export function debugCornerBlobs(image: RgbaImage): string {
+  const minSize = Math.max(12, Math.round(image.width * 0.02));
+  const maxSize = Math.max(minSize + 4, Math.round(image.width * 0.11));
+  const box = Math.max(16, Math.round(image.width * 0.06));
+  const lines: string[] = [];
+  for (const [i, window] of cornerWindows(image.width, image.height).entries()) {
+    const crop = cropRegion(image, window);
+    const binary = binarize(crop, box);
+    if (!binary) {
+      lines.push(`win${i} ${window.x},${window.y} ${window.width}x${window.height} binarize=null`);
+      continue;
+    }
+    const blobs = findBlobs(binary.ink, binary.width, binary.height, minSize, maxSize);
+    lines.push(
+      `win${i} ${window.x},${window.y} ${window.width}x${window.height} ink=${binary.ink.reduce((a, b) => a + b, 0)} blobs=` +
+        blobs
+          .map(
+            (b) =>
+              `[${window.x + b.minX},${window.y + b.minY}~${window.x + b.maxX},${window.y + b.maxY} p${b.pixels} sq${(Math.min(b.maxX - b.minX, b.maxY - b.minY) / Math.max(1, Math.max(b.maxX - b.minX, b.maxY - b.minY))).toFixed(2)}]`,
+          )
+          .join(""),
+    );
+  }
+  return lines.join("\n");
+}
+
+/** 调试用：导出某个点附近连通块的 16×16 网格与各项打分（排查漏检） */
+export function debugGridNear(image: RgbaImage, hx: number, hy: number, size: number): string {
+  const pad = Math.max(6, Math.round(size * 0.35));
+  const side = size + pad * 2;
+  const crop = cropRegion(image, { x: hx - side / 2, y: hy - side / 2, width: side, height: side });
+  const box = Math.max(12, Math.round(side * 0.8));
+  const binary = binarize(crop, box);
+  if (!binary) {
+    return "binarize=null";
+  }
+  const blobs = findBlobs(binary.ink, binary.width, binary.height, Math.max(8, Math.round(size * 0.4)), Math.round(size * 2.2));
+  const lines: string[] = [];
+  for (const blob of blobs) {
+    const w = blob.maxX - blob.minX + 1;
+    const h = blob.maxY - blob.minY + 1;
+    const grid = toGrid(binary.ink, binary.width, blob);
+    lines.push(
+      `blob ${w}x${h} sq=${(Math.min(w, h) / Math.max(w, h)).toFixed(2)} gate=${(glyphShapeGate(grid, false) ?? 0).toFixed(2)} close=${scoreCloseGlyph(grid).toFixed(2)} arrow=${scoreArrowGlyph(grid).toFixed(2)}`,
+    );
+    lines.push(grid.map((row) => row.map((v) => (v ? "#" : ".")).join("")).join("\n"));
+  }
+  return lines.join("\n") || "no blobs";
 }
 
 /** 裁出一块（不越界） */

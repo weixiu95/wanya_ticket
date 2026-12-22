@@ -59,7 +59,7 @@ const FLOW_STEPS: Array<{
   {
     id: "idolchamp.game-ticket",
     name: "获取游戏券",
-    description: "手机操作尚未接入，当前会提示并跳过",
+    description: "首页「小游戲」里点「观看广告获取游戏券」，每看一条充 1 张，每日上限 10 次",
     estimatedTime: "约 8 分钟",
   },
   {
@@ -104,20 +104,36 @@ function buildFlow(skills: UseTaskRunResult["skills"]): UseTaskRunResult["skills
 function FlowTrack({
   skills,
   selectedId,
+  runningId,
+  stepReasons,
+  remarks,
   busy,
   running,
   onSelect,
 }: {
   skills: UseTaskRunResult["skills"];
   selectedId: string | null;
+  /** 队列当前实际执行到哪个节点；运行中高亮跟它走 */
+  runningId: string | null;
+  /** 各节点结束原因（标在标题右侧） */
+  stepReasons: Record<string, string>;
+  /** 各节点的备注（skillId → 备注列表），如「今天没有更多广告」，标在对应任务标题右侧 */
+  remarks: Record<string, string[]>;
   busy: boolean;
   running: boolean;
   onSelect: (skillId: string) => void;
 }): React.JSX.Element {
   const steps = buildFlow(skills);
+  /**
+   * 高亮位置：运行中/停止中用队列实际推进到的节点，
+   * 空闲时回到用户选中的节点。
+   * 真机实测（2026-12-22）：轮盘结束流转后下方已是星星流程，
+   * 上方仍高亮用户点击的轮盘——必须用 runningId 修正。
+   */
+  const focusId = running && runningId ? runningId : selectedId;
   const activeIndex = Math.max(
     0,
-    steps.findIndex((step) => step.id === selectedId),
+    steps.findIndex((step) => step.id === focusId),
   );
   const percent = Math.round(((activeIndex + 1) / steps.length) * 100);
 
@@ -138,6 +154,8 @@ function FlowTrack({
           const active = index === activeIndex;
           const passed = index < activeIndex;
           const stateClass = active ? "flow-node--active" : passed ? "flow-node--done" : "";
+          const reason = stepReasons[step.id];
+          const note = remarks[step.id]?.[0] ?? null;
           return (
             <li key={step.id} className="flow-item">
               <button
@@ -154,7 +172,22 @@ function FlowTrack({
                 <span className="flow-body">
                   <span className="flow-head">
                     <span className="flow-name">{step.name}</span>
-                    <span className="badge badge--neutral">{step.estimatedTime}</span>
+                    {/*
+                      标题右侧徽标优先级：备注（如今天没有更多广告）>
+                      结束原因 > 预估耗时。备注属于产生它的任务，
+                      队列流到下一个任务也不会跑到下一个标题那里。
+                    */}
+                    {note ? (
+                      <span className="badge badge--warning flow-reason" title={note}>
+                        {note.replace(/^备注：/, "").replace(/，这一阶段结束$/, "")}
+                      </span>
+                    ) : reason ? (
+                      <span className="badge badge--warning flow-reason" title={reason}>
+                        {reason}
+                      </span>
+                    ) : (
+                      <span className="badge badge--neutral">{step.estimatedTime}</span>
+                    )}
                   </span>
                   <span className="flow-desc">{step.description}</span>
                 </span>
@@ -235,6 +268,9 @@ export function TaskPanel({
           <FlowTrack
             skills={task.skills}
             selectedId={task.selectedSkillId}
+            runningId={task.runningSkillId}
+            stepReasons={task.stepReasons}
+            remarks={task.remarks}
             busy={busy}
             running={busy}
             onSelect={task.selectSkill}
@@ -328,7 +364,6 @@ export function TaskPanel({
           plannedTotal={task.maxSpins}
           failed={Boolean(task.lastResult?.errorMessage)}
           skillId={task.progress?.skillId ?? task.stageTimings.lastSkillId ?? task.selectedSkillId}
-          remarks={task.remarks}
           stageTimings={task.stageTimings}
           failureText={task.lastResult?.errorMessage ?? null}
         />

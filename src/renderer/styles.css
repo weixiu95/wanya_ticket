@@ -1438,6 +1438,15 @@ button:disabled {
   gap: var(--space-3);
 }
 
+/* 任务结束原因徽标：文案较长，限宽省略，完整内容看 title */
+.flow-reason {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .flow-name {
   font-size: var(--text-base);
   font-weight: 600;
