@@ -1,197 +1,173 @@
+<div align="center">
+
+<img src="src/renderer/assets/logo-round.png" alt="wanyaAuto" width="128" />
+
 # wanyaAuto
 
-看广告攒心自动化助手。Windows 桌面程序，用数据线连接安卓手机后，
-自动在各投票 App 内完成「看广告攒心」等重复操作。
+**IdolChamp Daily Assistant**
 
-面向非技术用户设计：双击打开、插线、点开始，其余交给程序。
+插上手机，打开程序，日常看广告攒心交给它。
+
+<p>
+  <img alt="version" src="https://img.shields.io/badge/version-1.0.6-ff6b9d" />
+  <img alt="platform" src="https://img.shields.io/badge/platform-Windows-0078D6" />
+  <img alt="electron" src="https://img.shields.io/badge/Electron-45-47848F" />
+  <img alt="react" src="https://img.shields.io/badge/React-19-61DAFB" />
+  <img alt="typescript" src="https://img.shields.io/badge/TypeScript-7-3178C6" />
+  <img alt="adb" src="https://img.shields.io/badge/ADB-built--in-3DDC84" />
+</p>
+
+<p>
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#日常任务">日常任务</a> ·
+  <a href="#它怎么工作">它怎么工作</a> ·
+  <a href="#开发">开发</a>
+</p>
+
+面向非技术用户的 Windows 桌面程序。电脑用数据线连接安卓手机后，程序通过内置 ADB 在 IdolChamp 里完成看广告、领奖励、捐赠星星等重复操作。手机端不用安装任何东西。
+
+</div>
+
+> **双击打开、插线、点开始。** 连接引导、任务进度、失败原因都写在界面上。大模型密钥由你自己填写，程序不内置任何密钥。
+
+<p align="center">
+  <img src="docs/evidence/首页任务区.png" alt="IdolChamp 首页任务区" width="280" />
+  &nbsp;&nbsp;
+  <img src="docs/evidence/轮盘弹窗.png" alt="观看广告并玩轮盘" width="280" />
+</p>
+
+<p align="center"><sub>左：首页「今日任務」入口　　右：轮盘页「觀看廣告並玩輪盤」</sub></p>
 
 ---
 
-## 当前进度
+<div align="center">
 
-**M1 已完成**：设备连接层 + 小白可视化引导。
-后续里程碑见 `.ai_progress.md`。
+## 看广告、等结束、领奖励
 
-| 能力 | 状态 |
+程序按日常任务顺序往下跑。每一步先确认页面，再点击，广告关掉并核对奖励后才进入下一次。
+
+</div>
+
+### 日常任务
+
+| 任务 | 做什么 | 状态 |
+| :--- | :--- | :--- |
+| 轮盘抽奖 | 看广告转轮盘，最多 10 次，随机获得粉色爱心 | 已接入 |
+| 星星广告 | 首页右上角商店的「免费」里看视频，每看一个给一颗黄星 | 已接入 |
+| 明星捐赠 | 首页滑到底，进第一个专区，按黄星数量填 5 的倍数并确认 | 已接入 |
+| 获取游戏券 | 首页「小游戲」里看广告，每看一条充 1 张，每日上限 10 次 | 已接入 |
+| 寻找相同卡片 | 用游戏券进入，找出相同的卡片 | 尚未接入 |
+| 大家快坐好 | 用游戏券进入，按提示把角色安排坐好 | 尚未接入 |
+
+Podoal、Mubeat 入口已留在首页，当前会提示「开发中，敬请期待」。
+
+### 使用时你会看到
+
+- **连接向导**：按小米、华为、荣耀、OPPO、vivo、三星、一加、realme、魅族给出分步设置说明。
+- **设备状态**：识别已授权、未授权、掉线，以及其它 adb 占用手机的情况。
+- **任务时间线**：从上往下显示当前节点、第几次、用时和失败原因。
+- **配置专区**：填写大模型接口、模型和密钥，并测试连通。密钥用 Windows DPAPI 加密保存在本机。
+
+---
+
+## 快速开始
+
+1. 下载并打开 `wanyaAuto.exe`。未签名程序可能弹出 SmartScreen，点「更多信息 → 仍要运行」。
+2. 用能传输数据的数据线连接安卓手机，打开「开发者选项」和「USB 调试」。
+3. 手机上出现「允许 USB 调试」时，勾选「一律允许」并点允许。
+4. 打开 IdolChamp，确认已登录，停在首页，并连上 VPN / 加速器。
+5. 在配置专区保存可用的视觉模型，然后选择任务并点开始。
+
+数据只存在本机 `%APPDATA%\wanyaAuto\`，不会上传到作者的服务器。
+
+---
+
+## 它怎么工作
+
+```text
+界面（Electron + React）
+        ↓
+任务调度：轮盘 → 星星广告 → 明星捐赠 → 游戏券
+        ↓
+识别当前页面：控件树 / 截图 / 必要时询问你配置的视觉模型
+        ↓
+内置 ADB（端口 1317）→ 点击、滑动、截图
+        ↓
+安卓手机上的 IdolChamp
+```
+
+- **手机零安装**：截图、读界面、点击都走安卓系统自带的 ADB 能力。
+- **独立端口**：内置 adb 使用 `1317`，避免和电脑上其它工具的默认 `5037` 抢端口。
+- **拟人节奏**：动作间隔随机落在 0.1–0.8 秒，并带坐标抖动、按压时长变化；每 8–15 次动作插入一次 1.5–4.5 秒停顿。
+- **投票红线**：任何点击都会先过投票护栏，命中投票相关文字就拒绝执行。
+- **广告关不掉就跳过**：单条广告有时间上限。找不到关闭入口时重启应用，再继续后面的次数，避免一直卡在广告页。
+
+---
+
+## 开发
+
+### 环境
+
+| 工具 | 要求 |
 | :--- | :--- |
-| 内置 adb（独立端口 5038，与本机其它 adb 共存） | ✅ |
-| 设备识别 / 授权状态诊断 / 掉线检测 | ✅ |
-| 按机型的分步设置引导（小米/华为/荣耀/OPPO/vivo/三星/一加/realme/魅族） | ✅ |
-| 冲突 adb 进程检测与一键处理 | ✅ |
-| 截图抓取 / UI 树读取与裁剪 / 元素定位 | ✅ |
-| 拟人化动作（高斯延迟 1–6s、坐标抖动、按压时长、走神停顿） | ✅ |
-| 本地 SQLite 记录运行历史与每日统计 | ✅ |
-| 敏感信息脱敏日志 | ✅ |
-| 强制更新（引导壳 + 载荷分离） | ⬜ M6 |
-| IdolChamp 各技能（轮盘 / 星星 / 兑换 / 捐赠） | ⬜ M4 |
-| 大模型兜底与密钥配置 | ⬜ M5 |
+| Node.js | ≥ 20 |
+| npm | ≥ 10 |
+| Python | ≥ 3.9，只用于数据库结构校验 |
+| Android Platform-Tools | 首次用 `npm run sync-adb` 同步到 `resources/platform-tools` |
 
----
+```bash
+npm install
+npm run sync-adb
+npm run db:validate
+npm run dev
+```
 
-## 技术栈
+开发模式界面在 `http://localhost:1217`，内置 adb 端口是 `1317`。
+
+| 命令 | 作用 |
+| :--- | :--- |
+| `npm run dev` | 开发模式启动桌面端 |
+| `npm run build` | 构建主进程和界面 |
+| `npm run typecheck` | 主进程与渲染层类型检查 |
+| `npm test` | 单元测试 |
+| `npm run package` | 打包 Windows 便携版 `wanyaAuto.exe` |
+| `npm run db:validate` | 校验本地数据库结构 |
+
+### 技术栈
 
 | 层 | 选型 |
 | :--- | :--- |
 | 桌面外壳 | Electron 45 |
-| 界面 | React 19 + TypeScript + 手写 CSS（无 UI 组件库） |
-| 主进程构建 | esbuild（单文件产物，毫秒级） |
-| 界面构建 | Vite 8 |
-| 设备控制 | 内置 adb + uiautomator（手机端无需安装任何东西） |
-| 本地存储 | SQLite（better-sqlite3，N-API 免重编译） |
-| 数据库校验 | `db/schema.sql` + `db_manager.py` |
+| 界面 | React 19 + TypeScript + 手写 CSS |
+| 主进程 | TypeScript，esbuild 打包 |
+| 设备控制 | 内置 adb + uiautomator |
+| 本地存储 | SQLite（better-sqlite3） |
+| 大模型 | 用户自备的 OpenAI 兼容接口 |
 
----
+### 目录
 
-## 开发环境准备
-
-### 前置要求
-
-| 工具 | 版本 | 说明 |
-| :--- | :--- | :--- |
-| Node.js | ≥ 20（实测 22.18） | |
-| npm | ≥ 10 | 按 package.json 判断，本项目用 npm |
-| Python | ≥ 3.9（实测 3.12） | 仅用于数据库结构校验 |
-| Android SDK Platform-Tools | 任意近期版本 | 首次需从中同步 adb.exe |
-
-### 首次安装
-
-```bash
-# 1. 安装依赖
-npm install
-
-# 2. 从本机 Android SDK 同步 adb 组件到 resources/platform-tools
-npm run sync-adb
-
-# 3. 校验数据库结构
-npm run db:validate
-```
-
-> `sync-adb` 会从 `ANDROID_HOME`、`%LOCALAPPDATA%\Android\Sdk` 等位置查找 platform-tools。
-> 若提示找不到，请先安装 [Platform-Tools](https://developer.android.com/tools/releases/platform-tools)。
-
----
-
-## 常用命令
-
-| 命令 | 作用 |
-| :--- | :--- |
-| `npm run dev` | 开发模式（自动清理 3000 端口 → 构建主进程 → 启 Vite → 拉起 Electron） |
-| `npm run build` | 完整构建（主进程 + 预加载 + 界面） |
-| `npm run typecheck` | 主进程与渲染层分别做严格类型检查 |
-| `npm test` | 单元测试 |
-| `npm run smoke` | 界面冒烟测试：启动程序截图验证，输出 `dist/smoke.png` |
-| `npm run db:validate` | 校验本地数据库结构与 `db/schema.sql` 是否一致 |
-| `npm run db:info` | 查看数据库表与行数 |
-| `npm start` | 直接运行已构建的产物 |
-
----
-
-## 目录结构
-
-```
-wanya_ticket/
-├── src/
-│   ├── main/                    主进程
-│   │   ├── index.ts             入口：单实例锁 → 路径 → 日志 → 数据库 → 窗口 → IPC → 轮询
-│   │   ├── core/
-│   │   │   ├── app-meta.ts      版本号解析（不依赖 app.getVersion）
-│   │   │   ├── db.ts            SQLite 建表与数据访问
-│   │   │   ├── error-page.ts    加载失败兜底页
-│   │   │   ├── logger.ts        按天切分 + 脱敏 + 环形缓冲
-│   │   │   └── paths.ts         路径解析（多候选探测 adb）
-│   │   ├── device/
-│   │   │   ├── adb.ts           adb 驱动：截图/UI树/点击/滑动/包名
-│   │   │   ├── device-service.ts 设备会话 + 轮询 + 事件广播
-│   │   │   ├── diagnostics.ts   诊断引擎 + 冲突检测（含缓存）
-│   │   │   ├── human.ts         拟人化延迟与动作
-│   │   │   ├── ui-parser.ts     UI 树解析、裁剪、定位
-│   │   │   └── vendor-guides.ts 各厂商设置引导文案
-│   │   └── ipc/handlers.ts      IPC 处理器（来源校验 + 参数白名单）
-│   ├── preload/index.ts         contextBridge 白名单暴露
-│   ├── renderer/                界面
-│   │   ├── App.tsx              页面骨架
-│   │   ├── components/          顶部栏/设备卡片/引导/调试/环境面板
-│   │   ├── hooks/               诊断数据钩子
-│   │   └── styles.css           设计令牌 + 全局样式
-│   └── shared/                  主进程与界面共享的类型契约
-│       ├── api.ts               window.wanya 接口定义
-│       ├── constants.ts         端口、超时、延迟区间等常量
-│       ├── ipc.ts               IPC 通道名
-│       └── types.ts             领域类型
-├── db/schema.sql                表结构唯一权威定义
-├── db_manager.py                结构应用与校验工具
-├── resources/platform-tools/    adb.exe + DLL（git 忽略，由 sync-adb 生成）
-├── scripts/
-│   ├── build.mjs                主进程 + preload 构建
-│   ├── dev.mjs                  开发模式启动
-│   ├── smoke.mjs                界面冒烟测试
-│   ├── sync-adb.mjs             同步 platform-tools
-│   └── test.mjs                 测试运行器
-├── test/                        单元测试
-├── .ai_progress.md              项目规划与进度（唯一管理载体）
-└── test_case.md                 测试用例与执行进度
+```text
+src/main/          主进程：设备、任务、广告、更新、数据库
+src/renderer/      界面
+src/preload/       白名单 IPC
+db/schema.sql      表结构
+docs/evidence/     真机截图
+resources/         打包用的 adb（由 sync-adb 生成）
 ```
 
 ---
 
-## 关键设计决策
+## 安全与限制
 
-### 为什么内置 adb 用 5038 端口
-
-Windows 下同一 USB 设备只能被一个进程独占。用户电脑上很可能已跑着
-Android Studio、豌豆荚、其它自动化工具的 adb。用默认 5037 会直接冲突，
-因此程序用 `-P 5038` 独立起服务，并在检测不到设备时提示关闭冲突程序。
-
-### 为什么手机端不装任何东西
-
-`uiautomator dump` 与 `input` 都是安卓系统自带能力。相比 uiautomator2 / Airtest
-方案（需要往手机装 APK、要 Python 环境、打包后易被杀软误报），
-这条路对技术小白最友好——插线即可用。
-
-### 为什么延迟用高斯分布而非均匀随机
-
-需求是「1–6 秒随机」。但均匀分布本身就是机器指纹：真人不会每次都
-精确均匀地落在区间里。程序用均值 3 秒、标准差 1.2 秒的高斯分布裁剪到
-[1, 6] 秒，并叠加坐标抖动、随机按压时长、每 8–15 次动作插入一次走神停顿。
-
-### 为什么版本号不用 app.getVersion()
-
-在非标准入口下它会回落到 Electron 自身版本（实测显示成 45.7.0），
-导致界面信息错误、更新判断失效。改为显式读 package.json。
+- adb 命令按参数数组执行，不拼接 shell 字符串。
+- SQL 使用占位符。渲染层不能直接访问 Node，只暴露白名单接口。
+- 日志落盘前会去掉密钥、Token、手机号和邮箱。
+- 自动化看激励广告可能被 App 判定为异常流量，存在账号受限风险。请控制单日次数，不要全天挂着跑。
+- 部分广告截图会全黑，或没有关闭按钮。这类情况程序会跳过并尝试恢复，不保证每一支都能关掉。
+- IdolChamp 改版后，按钮文字或位置可能变化，需要跟着更新识别规则。
 
 ---
 
-## 数据库
-
-数据全部存在用户本机 `%APPDATA%\wanyaAuto\wanya.db`，不上传任何服务器。
-
-| 表 | 用途 |
-| :--- | :--- |
-| `task_run` | 一次完整运行的记录（应用、设备、时长、动作数、获得心数、状态） |
-| `task_step` | 运行中的步骤明细，用于失败复盘 |
-| `daily_stat` | 按天聚合统计，用于今日产出展示与每日上限控制 |
-
-修改表结构时**必须同时更新** `src/main/core/db.ts` 与 `db/schema.sql`，
-然后执行 `npm run db:validate` 确认一致。
-
----
-
-## 安全约定
-
-- 所有 adb 命令以参数数组传给 `execFile`，不经过 shell 拼接，杜绝命令注入
-- 所有 SQL 使用 `?` 占位符，不拼接字符串
-- IPC 校验发送方 URL，参数做白名单校验（序列号格式、厂商枚举、外链仅 https）
-- 渲染层 `contextIsolation: true` + `nodeIntegration: false`，仅暴露白名单方法
-- 日志写盘前脱敏：密钥、Bearer Token、手机号、邮箱
-- 密钥将由 Electron `safeStorage`（Windows DPAPI）加密存储，不落明文
-
----
-
-## 使用限制与风险提示
-
-- 自动化看激励广告，从广告主角度属于无效曝光，从 App 角度属于异常流量。
-  **存在账号被限制的风险**，建议控制单日次数、保持随机化、不要 7×24 常驻运行。
-- 部分激励视频用 `FLAG_SECURE` 渲染，截图全黑、UI 树为空。
-  程序在广告期间只做定时等待，不读屏幕。
-- 未签名的 exe 会触发 SmartScreen 警告，需要引导用户点「更多信息 → 仍要运行」。
-- 投票 App 改版会导致选择器失效，后续通过远程下发的选择器 JSON 热修，不需重新发版。
+<div align="center">
+<sub>wanyaAuto 1.0.6 · Windows 桌面程序 · 当前支持 IdolChamp</sub>
+</div>
