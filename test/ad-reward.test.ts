@@ -113,6 +113,23 @@ test("游戏券页能读出剩余张数与 (已看/上限)", () => {
   assert.equal(after.done, 1);
 });
 
+test("「已用满」判定只认按钮上的 (N/N)：10/10 读出 done=10", () => {
+  // 用户规则（2026-12-24）：只有按钮明确显示 10/10（或弹窗告知）
+  // 才算今日看完；冷却文案「距離下一條廣告還有N秒」没有 (N/N)，
+  // done 必须是 null，绝不能被当成已用满。
+  const full = readTicketProgress(ticketPage("14张", 10));
+  assert.equal(full.done, 10);
+  assert.equal(full.limit, 10);
+
+  const cooling = readTicketProgress([
+    node({ text: "今日剩余游戏券", x: 96, y: 713, width: 938, height: 72 }),
+    node({ text: "9张", x: 1034, y: 707, width: 106, height: 84 }),
+    node({ text: "距離下一條廣告還有18秒", x: 320, y: 857, width: 597, height: 72 }),
+  ]);
+  assert.equal(cooling.done, null);
+  assert.equal(cooling.limit, null);
+});
+
 test("繁体界面的游戏券页同样能读出来", () => {
   const nodes = ticketPage("5張", 1).map((item) => ({
     ...item,

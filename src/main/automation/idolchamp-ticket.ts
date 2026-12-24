@@ -146,22 +146,38 @@ export class GameTicketSkill {
         }
       }
 
-      const row = findTicketWatchRow(await this.getNodes());
+      let row = findTicketWatchRow(await this.getNodes());
+      /**
+       * ══ 真机实测（2026-12-24 16:57 第 6 轮，用户截图取证）══
+       * 第 5 次领奖后按钮变灰显示「距離下一條廣告還有N秒」，十几秒后
+       * 自动换回「观看广告获取游戏券 (5/10)」。旧代码「查按钮」和
+       * 「查冷却」是相隔 4~6 秒的两次独立 dump：查按钮那一帧还在冷却，
+       * 等查冷却那一帧倒计时恰好结束、按钮已恢复 → 两边都落空 →
+       * 误报「可能今日已看完」，其实还剩 5 次没看。
+       * 修成重查循环（reacquireWatchRow）：最多 3 轮，期间任一帧看到
+       * 按钮就继续、看到冷却就等完再重查；全部落空才放弃，且放弃前
+       * 把页面真实文案记进日志——没有「今日已看完」弹窗或 10/10
+       * 这类凭证，绝不下「已看完」的结论。
+       */
       if (!row) {
-        if (await this.stopIfNoMoreAds(result, round, maxRounds)) {
-          break;
-        }
-        const cooled = await this.waitCooldown(round, maxRounds);
-        if (cooled === "aborted") {
+        const retry = await this.reacquireWatchRow(round, maxRounds);
+        if (retry.status === "aborted") {
           result.aborted = true;
           break;
         }
-        if (cooled === "waited") {
-          round -= 1;
-          continue;
+        if (retry.status === "exhausted") {
+          result.notice = NO_MORE_ADS_NOTICE;
+          break;
         }
-        result.notice = "小游戏页面没有看广告获取游戏券入口，可能今日已看完";
-        logger.info("ticket", result.notice, { round });
+        row = retry.row;
+      }
+      if (!row) {
+        const texts = (await this.getNodes())
+          .map((node) => node.text.trim())
+          .filter((text) => text.length > 0)
+          .slice(0, 12);
+        result.notice = "小游戏页面反复找不到看广告获取游戏券入口，已停止（未见次数用尽或今日已看完凭证）";
+        logger.warn("ticket", result.notice, { round, visibleTexts: texts });
         break;
       }
 
@@ -809,6 +825,64 @@ export class GameTicketSkill {
 
   private async waitCooldown(round: number, total: number): Promise<"none" | "waited" | "aborted"> {
     return dismissAdCooldown(await this.getNodes(), this.popupDeps(round, total, "spin"));
+  }
+
+  /**
+   * 找不到「观看广告获取游戏券」按钮时的重查循环。
+   *
+   * 旧实现「查一次按钮 + 查一次冷却」两次 dump 相隔数秒，冷却帧和
+   * 按钮恢复帧错开就两头落空，误报「今日已看完」（2026-12-24 真机）。
+   * 现在把两件事放进同一个「取帧 → 判按钮 → 判弹窗 → 判冷却」循环：
+   * 每轮重新抓一帧控件树，按钮出现即返回；额度用完弹窗即 exhausted；
+   * 冷却倒计时则原地等完再抓新帧重查。3 轮都落空返回 missing，
+   * 由调用方记日志放弃——绝不替 App 下「已看完」的结论。
+   */
+  private async reacquireWatchRow(
+    round: number,
+    total: number,
+  ): Promise<{ status: "found" | "aborted" | "exhausted" | "missing"; row: UiNode | null }> {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (this.deps.isStopped()) {
+        return { status: "aborted", row: null };
+      }
+      // 冷却一般十几秒，先等一小段再抓帧，给按钮恢复留时间
+      if (!(await this.deps.humanPause(2_500))) {
+        return { status: "aborted", row: null };
+      }
+      const nodes = await this.getNodes();
+      if (nodes.length === 0) {
+        // dump 失败/动画页空树：不能拿空树当「没有入口」，等下一帧
+        this.deps.logger.info("ticket", "重查时控件树为空，本帧不作数，继续等", {
+          round,
+          attempt,
+        });
+        continue;
+      }
+      const again = findTicketWatchRow(nodes);
+      if (again) {
+        this.deps.logger.info("ticket", "重查后找到了看广告入口，继续", { round, attempt });
+        return { status: "found", row: again };
+      }
+      const limited = await dismissNoMoreAds(nodes, this.popupDeps(round, total, "spin"));
+      if (limited === "aborted") {
+        return { status: "aborted", row: null };
+      }
+      if (limited === "exhausted") {
+        return { status: "exhausted", row: null };
+      }
+      const cooled = await dismissAdCooldown(nodes, this.popupDeps(round, total, "spin"));
+      if (cooled === "aborted") {
+        return { status: "aborted", row: null };
+      }
+      if (cooled === "waited") {
+        // 冷却等完，立刻再抓一帧：按钮多半已经恢复
+        const after = findTicketWatchRow(await this.getNodes());
+        if (after) {
+          return { status: "found", row: after };
+        }
+      }
+    }
+    return { status: "missing", row: null };
   }
 
   /** 屏幕尺寸：优先截图实际尺寸，退回控件树边界 */

@@ -120,6 +120,25 @@ test("没有「重試」字样的 4 秒不是冷却", () => {
   assert.equal(hit, null);
 });
 
+/* ── 小游戏页按钮冷却「距離下一條廣告還有N秒」（2026-12-23 真机） ── */
+
+test("小游戏页「距離下一條廣告還有18秒」是冷却倒计时，按显示秒数等", () => {
+  const hit = readAdCooldown([
+    node("今日剩余游戏券", 120, 420, 320, 60, false),
+    node("9张", 700, 420, 100, 60, false),
+    node("距離下一條廣告還有18秒", 300, 520, 600, 90, false),
+  ]);
+  assert.ok(hit);
+  assert.equal(hit.seconds, 18);
+  assert.equal(hit.confirm, null);
+});
+
+test("简体「距离下一条广告还有6秒」同样认出，数字 6 按 6 秒等", () => {
+  const hit = readAdCooldown([node("距离下一条广告还有6秒", 300, 520, 600, 90, false)]);
+  assert.ok(hit);
+  assert.equal(hit.seconds, 6);
+});
+
 test("识别到页面冷却倒计时：只按显示秒数等待，不点击也不当成进入广告", async () => {
   let tapped = 0;
   let waited = -1;
