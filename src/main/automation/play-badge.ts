@@ -134,7 +134,16 @@ export function findPlayBadge(image: RgbaImage): { x: number; y: number } | null
   const { width, height, data } = image;
   // 只看最左上角。再往右是游戏自己的资源图标，上次就误认成了 (402, 442)
   const maxX = Math.floor(width * 0.22);
-  const maxY = Math.floor(height * 0.2);
+  /**
+   * y 上限 20% → 9%（2026-12-24 真机，用户截图取证）：
+   * Míntegral 试玩广告游戏 UI 挤在左上 15%~20% 高度一带
+   * （蓝色招牌+绿草地+红建筑+黄色$600），恰好凑出「四色同现」，
+   * 早检路连点 (242,450)/(186,410)/(203,261) 三个假位，
+   * 最后一个点进「前往应用市场」弹窗跳了商店。
+   * 真 Play 徽标固定贴屏幕顶端状态条（实测 y < 8%），
+   * 搜索域收到 9% 即可排除游戏内容区。
+   */
+  const maxY = Math.floor(height * 0.09);
   const box = Math.max(28, Math.min(52, Math.floor(width * 0.08)));
   let best: { x: number; y: number; score: number } | null = null;
 
@@ -187,7 +196,14 @@ export function findPlayBadge(image: RgbaImage): { x: number; y: number } | null
 export function findInstallPill(image: RgbaImage): { x: number; y: number } | null {
   const { width, height, data } = image;
   const yStart = Math.floor(height * 0.03);
-  const yEnd = Math.floor(height * 0.2);
+  /**
+   * 20% → 14%（2026-12-24 真机，同 findPlayBadge 的收紧理由）：
+   * Míntegral 广告左上角的蓝色「MY SUPERMARKET」招牌在 8%~13% 高度，
+   * 又宽又扁、纯蓝，正好命中本函数所有形状闸，早检路照着它点下去
+   * 触发了商店跳转。真正的 INSTALL 蓝条贴屏幕顶端（y < 10%），
+   * 收到 14% 保留余量又能排除游戏 UI 内容区。
+   */
+  const yEnd = Math.floor(height * 0.14);
   const xEnd = Math.floor(width * 0.5);
   let minX = width;
   let minY = height;
@@ -250,6 +266,90 @@ export function findInstallPill(image: RgbaImage): { x: number; y: number } | nu
 function isInstallBlue(r: number, g: number, b: number): boolean {
   // 截图被压缩后蓝色会发白，所以红不能卡得太死；天空的红更高，草地的绿比蓝高
   return b > 145 && r < 160 && g > 40 && g < 220 && b > r + 35 && b > g + 10;
+}
+
+/**
+ * 顶部「白底 + 彩色小三角 + 黑字」的 Google Play 胶囊。
+ *
+ * ══ 真机实测（2026-12-23 轮盘任务，用户截图取证）══
+ * zeta 试玩广告倒计时结束后，屏幕最顶端出现一颗白色圆角胶囊：
+ * 左边一颗标准四色播放三角，右边黑色「Google Play」字样。
+ * 它不是暗底胶囊（findPlayCapsule 要求暗底 ≥50%，白底直接不匹配），
+ * 不是蓝条（findInstallPill），四色三角又被 findPlayBadge 的
+ * x < 22% 屏宽搜索域排除（实测三角中心约在 23% 处）。
+ * 结果徽标亮了两次程序都「看不见」，干等 5 轮判超时。
+ *
+ * 判据（滑窗限定在屏幕顶端带内，游戏海报内容都在更下方）：
+ *   1. y < 14% 屏高：这颗胶囊固定贴在状态条位置；
+ *   2. 窗口内四色三角像素同现（蓝≥5、黄≥4、红≥4）——
+ *      海报上的草地/天空/水果凑不出四色挤在 48px 窗里的组合；
+ *   3. 白底像素占比 ≥25%：胶囊是亮底，进一步排除深色游戏元素。
+ * 误判风险由假点黑名单（同点 ≥2 次无效拉黑）兜底。
+ *
+ * @returns 三角中心（整颗胶囊可点，点三角即可）；找不到返回 null
+ */
+export function findPlayTopBadge(image: RgbaImage): { x: number; y: number } | null {
+  const { width, height, data } = image;
+  const maxX = Math.floor(width * 0.7);
+  /**
+   * 14% → 9%（2026-12-24 真机，同 findPlayBadge 收紧理由）：
+   * Míntegral 试玩广告左上游戏 UI（蓝招牌/红建筑/白 PLAY 按钮）
+   * 在 10%~14% 高度凑出「四色+白底」假命中 (203,261)，
+   * 点下去跳进应用市场。真徽标贴在状态条一带（y < 8%）。
+   */
+  const maxY = Math.floor(height * 0.09);
+  const box = 48;
+  let best: { x: number; y: number; score: number } | null = null;
+
+  for (let y = 0; y + box <= maxY; y += 6) {
+    for (let x = 0; x + box <= maxX; x += 6) {
+      let blue = 0;
+      let green = 0;
+      let yellow = 0;
+      let red = 0;
+      let white = 0;
+
+      for (let dy = 0; dy < box; dy += 2) {
+        for (let dx = 0; dx < box; dx += 2) {
+          const index = ((y + dy) * width + (x + dx)) * 4;
+          const r = data[index] ?? 0;
+          const g = data[index + 1] ?? 0;
+          const b = data[index + 2] ?? 0;
+          if (r > 225 && g > 225 && b > 225) {
+            white += 1;
+            continue;
+          }
+          const kind = playHue(r, g, b);
+          if (kind === "blue") {
+            blue += 1;
+          } else if (kind === "green") {
+            green += 1;
+          } else if (kind === "yellow") {
+            yellow += 1;
+          } else if (kind === "red") {
+            red += 1;
+          }
+        }
+      }
+
+      if (blue < 5 || yellow < 4 || red < 4) {
+        continue;
+      }
+      const total = (box / 2) * (box / 2);
+      if (white / total < 0.25) {
+        continue;
+      }
+      const score = blue + yellow + red + white / 2;
+      if (!best || score > best.score) {
+        best = { x: x + box / 2, y: y + box / 2, score };
+      }
+    }
+  }
+
+  if (!best) {
+    return null;
+  }
+  return { x: Math.round(best.x), y: Math.round(best.y) };
 }
 
 /**

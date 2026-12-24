@@ -197,8 +197,10 @@ export interface WanyaApi {
 export interface RunResult {
   /** 完成次数 */
   completed: number;
-  /** 累计获得心数 */
+  /** 累计获得心数（仅爱心类；游戏券/黄星见 rewardSummary） */
   heartsGained: number;
+  /** 按奖励类型分组的获得量，如 [{unit:"张游戏券",amount:2}] */
+  rewardSummary?: Array<{ unit: string; amount: number }>;
   /** 是否被中止 */
   aborted: boolean;
   /** 失败原因（若有） */

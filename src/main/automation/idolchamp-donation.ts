@@ -577,7 +577,7 @@ function interruptibleDelay(ms: number, isStopped: () => boolean): Promise<boole
 /**
  * 明星捐赠自己的节奏控制器（与全局 HumanPacer 的节奏规则保持一致）：
  *   每个动作后随机 0.5~1.5 秒；
- *   累计 8~15 个动作插入一次 2~7 秒长停顿，然后计数清零重抽。
+ *   累计 8~15 个动作插入一次 1.5~4.5 秒长停顿，然后计数清零重抽。
  * 单独保留是因为它接收动作回调，只统计捐赠流程里的点击/滑动/返回等动作。
  */
 class DonationPacer {
@@ -592,7 +592,8 @@ class DonationPacer {
     this.actions += 1;
     let pauseMs: number;
     if (this.actions >= this.nextLongAt) {
-      pauseMs = 2000 + this.rng() * 5000;
+      // 用户统一节奏（2026-12-23）：长停顿 1.5~4.5 秒，与全局 HumanPacer 一致
+      pauseMs = 1_500 + this.rng() * 3_000;
       logger.debug("skill", "捐赠长停顿", {
         label,
         actionCount: this.actions,
@@ -601,7 +602,8 @@ class DonationPacer {
       this.actions = 0;
       this.nextLongAt = 8 + Math.floor(this.rng() * 8);
     } else {
-      pauseMs = 500 + this.rng() * 1000;
+      // 用户统一节奏：动作后 0.1~0.8 秒（旧值 0.5~1.5 秒偏慢，导致节点超时 10 秒）
+      pauseMs = 100 + this.rng() * 700;
       logger.debug("skill", "捐赠动作停顿", {
         label,
         actionCount: this.actions,
@@ -824,7 +826,9 @@ export class DonationSkill {
   /** 抓一次界面树；抓不到（首页动画页等）返回 null，交给视觉通道 */
   private async getUiNodes(): Promise<UiNode[] | null> {
     try {
-      const xml = await this.deps.dumpUiXml();
+      // 与其他节点技能一致用 6 秒短超时：动画页 dump 常挂死，
+      // 默认 15 秒会把节点总时长拖过 10 秒（用户要求）
+      const xml = await this.deps.dumpUiXml(6_000);
       if (!xml || !xml.trim()) {
         return null;
       }

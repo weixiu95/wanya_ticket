@@ -123,6 +123,11 @@ export interface SkillDeps {
     png: Buffer,
     screen: { width: number; height: number },
   ) => Promise<{ x: number; y: number; reason: string } | null>;
+  /** 视觉模型找「Google Play」按钮（像素识别器换皮肤失灵时的样式无关兜底） */
+  aiPlayLocate?: (
+    png: Buffer,
+    screen: { width: number; height: number },
+  ) => Promise<{ x: number; y: number; reason: string } | null>;
   /**
    * 三层文字定位第 3 层：整屏截图 + 候选文案 → 视觉模型给按钮中心坐标。
    * 只有 DOM 严格匹配与模板都没命中才会被调用，配置了视觉模型才注入。
@@ -140,8 +145,14 @@ export interface SkillDeps {
 export interface SkillResult {
   /** 完成次数 */
   completed: number;
-  /** 累计获得心数 */
+  /** 累计获得奖励数（单位见 rewardUnit） */
   gained: number;
+  /**
+   * 奖励单位（用户反馈 2026-12-23）：不同节点拿的东西不一样，
+   * 轮盘=粉色爱心、星星广告=黄色星星、游戏券=张游戏券，
+   * 界面汇总不能再一律写成「颗心」。缺省按「颗心」处理（轮盘旧路径）。
+   */
+  rewardUnit?: string;
   /** 是否被中止 */
   aborted: boolean;
   /** 失败原因 */
@@ -545,6 +556,8 @@ export class MiniGameSkill {
     }
 
     let cooldownHits = 0;
+    /** 小游戏广告连续卡死次数：回退轮次重打，但必须设上限防死循环 */
+    let stalledRounds = 0;
     for (let round = 1; round <= maxRounds; round += 1) {
       if (isStopped()) {
         result.aborted = true;
@@ -626,6 +639,8 @@ export class MiniGameSkill {
         ...(this.deps.aiDecide ? { aiDecide: this.deps.aiDecide } : {}),
         ...(this.deps.aiLook ? { aiLook: this.deps.aiLook } : {}),
         ...(this.deps.aiQuiz ? { aiQuiz: this.deps.aiQuiz } : {}),
+        ...(this.deps.aiPlayLocate ? { aiPlayLocate: this.deps.aiPlayLocate } : {}),
+        ...(this.deps.aiLocateText ? { aiLocateText: this.deps.aiLocateText } : {}),
         onStatus: (message) => this.deps.onProgress?.("ad", round, maxRounds, message),
       });
       const outcome = await adHandler.handle();
@@ -649,8 +664,16 @@ export class MiniGameSkill {
       }
       cooldownHits = 0;
       if (outcome === "skipped") {
-        // 广告卡死，处理器已重启应用。这一轮不计完成，直接进下一轮重进小游戏。
-        logger.warn("skill", "广告卡死，处理器已重启应用，本轮放弃", { round });
+        // 广告卡死，处理器已重启应用。这一轮不计完成，轮次回退重打
+        // （用户规则 2026-12-23：卡死/重启不算看完一轮）。
+        stalledRounds += 1;
+        logger.warn("skill", "广告卡死，处理器已重启应用，本轮重打", { round, stalledRounds });
+        if (stalledRounds >= MAX_STALLED_ADS) {
+          result.errorMessage = `连续 ${MAX_STALLED_ADS} 支广告未能关闭，已停止`;
+          logger.warn("skill", result.errorMessage, { round });
+          break;
+        }
+        round -= 1;
         continue;
       }
 
@@ -660,6 +683,8 @@ export class MiniGameSkill {
 
       if (played) {
         result.completed += 1;
+        // 「连续卡死」计数只在连续失败时累加，成功一轮归零
+        stalledRounds = 0;
         logger.info("skill", "小游戏一轮结束", { round });
       }
 
@@ -752,7 +777,7 @@ export class StarAdSkill {
 
   async run(maxRounds = 5): Promise<SkillResult> {
     const { logger, humanPause, isStopped } = this.deps;
-    const result: SkillResult = { completed: 0, gained: 0, aborted: false };
+    const result: SkillResult = { completed: 0, gained: 0, aborted: false, rewardUnit: "颗黄星" };
 
     logger.info("skill", "开始星星广告任务", { maxRounds });
     this.deps.onProgress?.("prepare", 0, maxRounds, "打开商店");
@@ -919,6 +944,8 @@ export class StarAdSkill {
         ...(this.deps.aiDecide ? { aiDecide: this.deps.aiDecide } : {}),
         ...(this.deps.aiLook ? { aiLook: this.deps.aiLook } : {}),
         ...(this.deps.aiQuiz ? { aiQuiz: this.deps.aiQuiz } : {}),
+        ...(this.deps.aiPlayLocate ? { aiPlayLocate: this.deps.aiPlayLocate } : {}),
+        ...(this.deps.aiLocateText ? { aiLocateText: this.deps.aiLocateText } : {}),
         onStatus: (message) => this.deps.onProgress?.("ad", round, maxRounds, message),
       });
       const outcome = await adHandler.handle();
@@ -955,6 +982,13 @@ export class StarAdSkill {
           logger.warn("skill", result.errorMessage, { round });
           break;
         }
+        /**
+         * 用户规则（2026-12-23）：超时卡死 / 重启应用 / 广告异常都
+         * 不算看完一轮。轮次必须回退重打这一轮，界面上的「第 N 次」
+         * 才是真实进度（真机实测：3 次卡死/无奖励后界面显示第 4 轮，
+         * 实际 completed=0）。
+         */
+        round -= 1;
         // 等冷启动完成、清掉再次出现的启动弹层再继续，
         // 不然首页还没渲染好就去点商店图标，必然进不去商店。
         const screenshot = this.deps.screenshot;
@@ -965,6 +999,13 @@ export class StarAdSkill {
         const recovered = await recoverHome(
           {
             foregroundPackage: () => this.deps.driver.getForegroundPackage(this.deps.serial).catch(() => null),
+            bringToFront: () => this.deps.driver.bringAppToFront(this.deps.serial, HOST_PACKAGE),
+            forceStopForeign: (foreign) => this.deps.driver.forceStopApp(this.deps.serial, foreign),
+            restartApp: async () => {
+              await this.deps.driver.forceStopApp(this.deps.serial, HOST_PACKAGE);
+              await new Promise((r) => setTimeout(r, 1_200));
+              await this.deps.driver.launchApp(this.deps.serial, HOST_PACKAGE);
+            },
             screenshot,
             humanTap: this.deps.humanTap,
             humanPause,
@@ -1004,15 +1045,31 @@ export class StarAdSkill {
           logger.info("skill", "星星到账", { round, gained, total: result.gained });
           this.deps.onProgress?.("reward", round, maxRounds, `获得 ${gained} 颗星星`);
         } else {
+          /**
+           * 用户规则（2026-12-23 补丁）：星星「关掉了但没加星」
+           * 不回退重打，算完整一轮。
+           *
+           * 该 App 商店免费分页有刷新 bug：广告看完星已到账，
+           * 但页面余额不刷新，退出去重进才会 +1（日志里表现为
+           * 看一条广告却「多出了两颗星」——上一轮延迟刷新叠进
+           * 这一轮的读数，实际每条广告只加一颗）。
+           * 因此余额没动 ≠ 没拿到星，回退重打反而会多刷广告。
+           */
           noRewardAds += 1;
-          logger.warn("skill", "广告关掉了但星星没有增加，本次不计数", {
+          result.completed += 1;
+          logger.warn("skill", "广告关掉了但星星余额没刷新，按 App 已知刷新 bug 计一轮（不回退）", {
             round,
             starsBefore,
             noRewardAds,
           });
-          this.deps.onProgress?.("reward", round, maxRounds, "广告已结束但未见星星增加");
+          this.deps.onProgress?.(
+            "reward",
+            round,
+            maxRounds,
+            "广告已结束，页面未刷新到新增星星，按一轮计",
+          );
           if (noRewardAds >= MAX_NO_REWARD_ADS) {
-            result.notice = `连续 ${MAX_NO_REWARD_ADS} 支广告没有发放星星，已停止`;
+            result.notice = `连续 ${MAX_NO_REWARD_ADS} 支广告余额都没变化，已停止（可能被整体发放异常）`;
             break;
           }
         }
@@ -1199,6 +1256,8 @@ export class StarAdSkill {
       ...(this.deps.aiDecide ? { aiDecide: this.deps.aiDecide } : {}),
       ...(this.deps.aiLook ? { aiLook: this.deps.aiLook } : {}),
       ...(this.deps.aiQuiz ? { aiQuiz: this.deps.aiQuiz } : {}),
+      ...(this.deps.aiPlayLocate ? { aiPlayLocate: this.deps.aiPlayLocate } : {}),
+      ...(this.deps.aiLocateText ? { aiLocateText: this.deps.aiLocateText } : {}),
       onStatus: (message) => this.deps.onProgress?.("prepare", 0, 0, message),
     });
     if (cleared === "aborted") {
@@ -1474,7 +1533,7 @@ export class StarExchangeSkill {
 
   async run(maxRounds = 10): Promise<SkillResult> {
     const { logger, humanPause, isStopped } = this.deps;
-    const result: SkillResult = { completed: 0, gained: 0, aborted: false };
+    const result: SkillResult = { completed: 0, gained: 0, aborted: false, rewardUnit: "颗心" };
 
     logger.info("skill", "开始星星兑换任务", { maxRounds });
     this.deps.onProgress?.("prepare", 0, maxRounds, "查找兑换入口");
@@ -1586,7 +1645,7 @@ export const IDOLCHAMP_SKILL_METAS = [
   {
     id: "idolchamp.game-ticket",
     name: "获取游戏券",
-    description: "首页「小游戲」里点「观看广告获取游戏券」，每看一条充 1 张，每日上限 10 次",
+    description: "首页「小游戲」里点「观看广告获取游戏券」，每看一条充 1 张",
     estimatedTime: "约 8 分钟",
     rewardHint: "每广告 1 张券",
     packageName: "com.nwz.ichampclient",

@@ -360,6 +360,7 @@ export function useTaskRun(): UseTaskRunResult {
           setLastResult({
             completed: event.completed,
             heartsGained: event.heartsGained,
+            ...(event.rewardSummary ? { rewardSummary: event.rewardSummary } : {}),
             aborted: event.aborted,
             errorMessage: event.errorMessage,
             notice: event.notice,

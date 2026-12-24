@@ -28,7 +28,10 @@ import {
   isAdChoicesMenu,
   closeHitNearEdge,
   leftHostApp,
+  hasRetentionDialog,
+  findRetentionContinueNode,
 } from "../src/main/automation/ad-handler";
+import { findCountdownTextNode } from "../src/main/automation/ad-layers";
 import { findHostTaskId } from "../src/main/device/adb";
 import { VoteGuard } from "../src/main/safety/vote-guard";
 
@@ -350,8 +353,14 @@ test("button_fullscreen_close 和写着叉的按钮都算关闭", () => {
 });
 
 test("左上角四色挤在一起时认成 Google Play，单独的蓝色不算", () => {
+  /**
+   * 搜索域收紧（2026-12-24）：y 上限 20% → 9%。
+   * Míntegral 试玩广告左上游戏 UI 在 10%~20% 高度凑出假命中，
+   * 连点三个假位跳进应用市场；真徽标固定贴状态条（y < 8%）。
+   * 测试图形同步挪到顶端带内。
+   */
   const width = 160;
-  const height = 220;
+  const height = 400;
   const data = new Uint8Array(width * height * 4);
   const paint = (x: number, y: number, r: number, g: number, b: number): void => {
     const index = (y * width + x) * 4;
@@ -361,12 +370,12 @@ test("左上角四色挤在一起时认成 Google Play，单独的蓝色不算",
     data[index + 3] = 255;
   };
 
-  for (let y = 30; y < 70; y += 1) {
+  for (let y = 100; y < 140; y += 1) {
     for (let x = 90; x < 130; x += 1) {
       paint(x, y, 40, 90, 210);
     }
   }
-  for (let y = 16; y < 44; y += 1) {
+  for (let y = 2; y < 30; y += 1) {
     for (let x = 12; x < 40; x += 1) {
       const kind = (x + y) % 3;
       if (kind === 0) {
@@ -380,13 +389,13 @@ test("左上角四色挤在一起时认成 Google Play，单独的蓝色不算",
   }
 
   const point = findPlayBadge({ width, height, data });
-  assert.ok(point, "四色图标应该被找到");
+  assert.ok(point, "顶端带内的四色图标应该被找到");
   assert.ok(point.x < 70, "位置应在左上角图标上，而不是右边那片蓝色");
-  assert.ok(point.y < 90);
+  assert.ok(point.y < 36, "命中必须落在 y < 9% 屏高的顶端带内");
 
   // 游戏画面上方的资源图标在更靠中间的位置，不能当成 Google Play
   const hud = new Uint8Array(width * height * 4);
-  for (let y = 30; y < 70; y += 1) {
+  for (let y = 100; y < 140; y += 1) {
     for (let x = 50; x < 100; x += 1) {
       const index = (y * width + x) * 4;
       const kind = (x + y) % 3;
@@ -397,9 +406,29 @@ test("左上角四色挤在一起时认成 Google Play，单独的蓝色不算",
     }
   }
   assert.equal(findPlayBadge({ width, height, data: hud }), null, "靠中间的彩色图标不是 Google Play");
+
+  // 10%~20% 高度带的彩色块（Míntegral 游戏 UI 的位置）现在必须被排除
+  const gameUi = new Uint8Array(width * height * 4);
+  for (let y = 50; y < 78; y += 1) {
+    for (let x = 12; x < 40; x += 1) {
+      const index = (y * width + x) * 4;
+      const kind = (x + y) % 3;
+      gameUi[index] = kind === 0 ? 220 : kind === 1 ? 230 : 40;
+      gameUi[index + 1] = kind === 0 ? 50 : kind === 1 ? 190 : 90;
+      gameUi[index + 2] = kind === 0 ? 50 : kind === 1 ? 40 : 220;
+      gameUi[index + 3] = 255;
+    }
+  }
+  assert.equal(findPlayBadge({ width, height, data: gameUi }), null, "10%~20% 高度的游戏 UI 彩色块不是 Google Play");
 });
 
 test("顶部横着的蓝色 INSTALL 要认出来，画面中间的蓝块不算", () => {
+  /**
+   * 搜索域收紧（2026-12-24）：y 上限 20% → 14%。
+   * Míntegral 广告 8%~13% 高度的蓝色「MY SUPERMARKET」招牌
+   * 又宽又扁纯蓝，被旧搜索域误认成 INSTALL 条，点下去跳商店。
+   * 真 INSTALL 蓝条贴屏幕顶端，测试图形同步挪到带内。
+   */
   const width = 200;
   const height = 400;
   const data = new Uint8Array(width * height * 4);
@@ -409,7 +438,7 @@ test("顶部横着的蓝色 INSTALL 要认出来，画面中间的蓝块不算",
     data[index + 2] = 70;
     data[index + 3] = 255;
   }
-  for (let y = 56; y < 72; y += 1) {
+  for (let y = 20; y < 36; y += 1) {
     for (let x = 16; x < 78; x += 1) {
       const index = (y * width + x) * 4;
       data[index] = 50;
@@ -418,9 +447,22 @@ test("顶部横着的蓝色 INSTALL 要认出来，画面中间的蓝块不算",
     }
   }
   const pill = findInstallPill({ width, height, data });
-  assert.ok(pill, "左上方的蓝色长条应该被找到");
+  assert.ok(pill, "顶端带内的蓝色长条应该被找到");
   assert.ok(pill.x < 90);
-  assert.ok(pill.y < 90);
+  assert.ok(pill.y < 56, "命中必须落在 y < 14% 屏高的顶端带内");
+
+  // 15%~19% 高度的蓝条（旧搜索域内、新搜索域外）现在必须被排除
+  const signboard = new Uint8Array(width * height * 4);
+  for (let y = 60; y < 76; y += 1) {
+    for (let x = 16; x < 78; x += 1) {
+      const index = (y * width + x) * 4;
+      signboard[index] = 50;
+      signboard[index + 1] = 140;
+      signboard[index + 2] = 240;
+      signboard[index + 3] = 255;
+    }
+  }
+  assert.equal(findInstallPill({ width, height, data: signboard }), null, "14% 以下的蓝条不再当作 INSTALL（游戏招牌区）");
 
   const middle = new Uint8Array(width * height * 4);
   for (let y = 180; y < 200; y += 1) {
@@ -473,6 +515,45 @@ test("识别不出特征时返回 unknown 而不是抛异常", () => {
 </hierarchy>`);
   assert.equal(detectAdKindOf(nodes), "unknown");
   assert.equal(detectAdKindOf([]), "unknown", "空节点也必须安全返回");
+});
+
+/* -------------------------------------------------------------------------- */
+/*                    挽留弹窗：确认关闭？→ 继续观看                            */
+/* -------------------------------------------------------------------------- */
+
+const RETENTION_XML = `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="" resource-id="android:id/content" class="android.widget.FrameLayout" clickable="false" enabled="true" bounds="[0,0][1236,2664]" />
+  <node index="1" text="確認關閉？" resource-id="" class="android.widget.TextView" clickable="false" enabled="true" bounds="[420,1180][816,1260]" />
+  <node index="2" text="關閉後您將不會獲得任何獎勵" resource-id="" class="android.widget.TextView" clickable="false" enabled="true" bounds="[280,1320][956,1390]" />
+  <node index="3" text="確認關閉" resource-id="com.nwz.ichampclient:id/btn_cancel" class="android.widget.Button" clickable="true" enabled="true" bounds="[300,1500][560,1600]" />
+  <node index="4" text="繼續觀看" resource-id="com.nwz.ichampclient:id/btn_ok" class="android.widget.Button" clickable="true" enabled="true" bounds="[660,1500][940,1600]" />
+</hierarchy>`;
+
+test("挽留弹窗必须认出「繼續觀看」，绝不能把它漏掉", () => {
+  const nodes = parseUiNodes(RETENTION_XML);
+  assert.equal(hasRetentionDialog(nodes), true, "「關閉後您將不會…」文案要能识别为挽留弹窗");
+  const btn = findRetentionContinueNode(nodes);
+  assert.ok(btn, "必须找到继续观看按钮");
+  assert.match(`${btn.text}${btn.desc}`, /觀看|观看/, "找到的必须是「继续观看」而不是「确认关闭」");
+});
+
+test("没有挽留文案时，孤零零的「继续」按钮不算（游戏内继续不能被误点）", () => {
+  const nodes = parseUiNodes(`<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="继续" resource-id="com.nwz.ichampclient:id/btn_resume" class="android.widget.Button" clickable="true" enabled="true" bounds="[500,1200][740,1320]" />
+</hierarchy>`);
+  assert.equal(hasRetentionDialog(nodes), false);
+  assert.equal(findRetentionContinueNode(nodes), null, "没有「关闭后不会获得」弹窗文案时不许误认");
+});
+
+test("「9s后可获得奖励」解锁提示要当倒计时认（奖励没解锁不许点叉）", () => {
+  const nodes = parseUiNodes(`<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="9s后可获得奖励" resource-id="" class="android.widget.TextView" clickable="false" enabled="true" bounds="[40,180][420,260]" />
+</hierarchy>`);
+  const cd = findCountdownTextNode(nodes, 2664);
+  assert.ok(cd, "解锁提示必须命中倒计时闸，否则形状层会提前点叉弹挽留弹窗");
 });
 
 void suite.run();

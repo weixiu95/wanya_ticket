@@ -30,7 +30,7 @@ import type { UiNode } from "../../shared/api";
 import type { AdbDriver } from "../device/adb";
 import type { Logger } from "../core/logger";
 import { VoteGuard, type TapPurpose } from "../safety/vote-guard";
-import { bottomLeftCountdown, decodePngRgba, findInstallPill, findPlayBadge, findPlayCapsule } from "./play-badge";
+import { bottomLeftCountdown, decodePngRgba, findInstallPill, findPlayBadge, findPlayCapsule, findPlayTopBadge } from "./play-badge";
 import { cropImage, downscaleImage, encodePngRgba, frameDistance, type RgbaImage } from "./image-util";
 import {
   AD_ACTIVITY_PATTERN,
@@ -49,7 +49,7 @@ import {
   type ButtonTemplate,
   type TemplateHit,
 } from "./template-match";
-import { findAdGlyphs, hasNotificationBanner } from "./ad-glyphs";
+import { findAdGlyphs, hasNotificationBanner, type GlyphHit } from "./ad-glyphs";
 import { dismissAdCooldown, dismissNoMoreAds } from "./ad-cooldown";
 import { hanIncludes, hanTest } from "../text/han";
 
@@ -164,6 +164,30 @@ export interface AdHandlerDeps {
     png: Buffer,
     screen: { width: number; height: number },
   ) => Promise<{ x: number; y: number; reason: string } | null>;
+  /**
+   * 视觉模型找「Google Play」文字按钮（可选）。
+   *
+   * ══ 为什么需要 ══
+   * 像素识别器按样式写：暗底胶囊、白底胶囊、蓝色 INSTALL 条……
+   * 广告平台每换一次皮肤就要补一个识别器（2026-12-23 用户指出）。
+   * 模型读「Google Play」字样不关心按钮长什么样，是样式无关的兜底。
+   * 只在像素识别连续落空时调用，一支广告限 3 次。
+   */
+  aiPlayLocate?: (
+    png: Buffer,
+    screen: { width: number; height: number },
+  ) => Promise<{ x: number; y: number; reason: string } | null>;
+  /**
+   * 通用「截图 + 候选文案 → 按钮中心坐标」视觉定位（可选）。
+   *
+   * 挽留弹窗（确认关闭？/ 继续观看）的按钮经常不在控件树里，
+   * DOM 路径接不住时走这里。与 aiPlayLocate 同一实现，只是文案不同。
+   */
+  aiLocateText?: (
+    png: Buffer,
+    keywords: string[],
+    screen: { width: number; height: number },
+  ) => Promise<{ x: number; y: number; reason: string } | null>;
   /** 把这一支广告已经花了多久告诉进度条 */
   onStatus?: (message: string) => void;
 }
@@ -195,6 +219,19 @@ const TIMING = {
   /** 单轮轮询间隔（用户要求缩短节奏：2s → 1.2s） */
   pollIntervalMs: 1_200,
   /**
+   * 「未知广告」最早允许判定时刻。
+   *
+   * ══ 真机实测（2026-12-24 轮盘第 1 支，用户截图取证）══
+   * klook 视频广告才播 23.6 秒、两层采样各一轮，所有识别器都没命中，
+   * 就直接判「未知广告，未找到关闭控件」重启了——可视频根本没播完，
+   * 叉和 Play 徽标本来就是播完才出现的东西。
+   * 视频广告常见 30~60 秒，60 秒前一律继续轮询等待；60 秒后仍
+   * 一无所获才按「未知广告」提前放弃。
+   * 注意：见过倒计时的广告不适用——那是明确在播的正常广告，
+   * 要等满预算按「超时卡住」判（ad-budget 既有契约）。
+   */
+  unknownAdGiveUpMs: 60_000,
+  /**
    * 单条广告总预算。
    *
    * 用户规定（2026-12-18）原为 75 秒；真机实测（2026-12-22）发现
@@ -216,6 +253,36 @@ const TIMING = {
    * 随总预算从 68 放宽到 82。
    */
   countdownWaitUntilMs: 82_000,
+  /**
+   * 多段广告每确认进入新的一段，预算顺延的毫秒数。
+   *
+   * ══ 真机实测（2026-12-23 16:13 星星第 6 次，用户截图取证）══
+   * ShopBack 三段式广告：第一段烧掉 70 秒，点箭头进第二段后
+   * 新倒计时 9→4 还在走、Play 刚找到并点下（16:13:23），
+   * 两秒后 90.45 秒预算到点被强制重启——叉就差一步出现了。
+   * 90 秒对单段广告够用，对多段广告是结构性不够。
+   * 规则：点跳转箭头且页面确实变化（= 进入新段）才顺延，
+   * 每次 45 秒，最多 2 次（总上限 180 秒），防止假箭头无限续命。
+   */
+  segmentExtendMs: 45_000,
+  /** 多段广告预算顺延次数上限 */
+  maxSegmentExtensions: 2,
+  /**
+   * 「预算跟着 SDK 倒计时走」的收尾余量。
+   *
+   * ══ 真机实测（2026-12-24 15:07 星星第 1 支，用户质疑 135 秒不够）══
+   * 这支 Míntegral 试玩广告的 SDK 倒计时开局就报「107s后即可获得奖励」——
+   * 比 90 秒基础预算还长。82 秒等待闸一到期，程序提前去点叉 →
+   * 弹挽留 → 点继续观看 → 顺延 45 秒；等 126 秒倒计时真归零时，
+   * 预算只剩 6 秒，唤醒循环一占轮就在 135.9 秒判超时——
+   * 而广告自始至终在正常播，纯粹是预算结构性不够。
+   * 规则：DOM 读到还在走秒的倒计时时，若「已用时 + 剩余秒数 +
+   * 本余量」超过当前预算，把预算顺延到倒计时走完后再留足关窗时间；
+   * 封顶 countdownBudgetCapMs，防止假倒计时无限续命。
+   */
+  countdownBudgetMarginMs: 25_000,
+  /** 倒计时自适应后的单条广告总预算硬顶 */
+  countdownBudgetCapMs: 180_000,
   /**
    * 主动把 Google Play 叫出来的时机。
    *
@@ -378,6 +445,56 @@ function looksLikeClose(node: UiNode): boolean {
     return false;
   }
   return CLOSE_MARK_PATTERN.test(label) || hanTest(CLOSE_WORD_PATTERN, label);
+}
+
+/**
+ * 「确认关闭？关闭后您将不会获得任何奖励」挽留弹窗。
+ *
+ * ══ 真机实测（2026-12-24 13:34 轮盘第 2 支 MBridge 试玩广告）══
+ * 左上角「9s后可获得奖励」还在走，形状层把右上角 0.97 分的叉点了，
+ * 弹出这个确认框。之后整整一分钟程序原地打转：
+ * 弹窗里的「确认关闭」按钮文字带「关闭」二字，每轮都被 findCloseNode
+ * 认成关闭入口（close:true），再被 VoteGuard 白名单拦下（拦得对，
+ * 绝不能点确认关闭）；可代码里没有任何「继续观看」的识别逻辑，
+ * 形状层只扫四角看不见中央弹窗，模型层反复报弹窗后面那个点不动的叉。
+ * 正确动作：见到这个弹窗就点「继续观看」，等倒计时走完再点叉。
+ */
+const RETAIN_DIALOG_PATTERN = /关闭后.{0,12}(?:不会|不會|无法|無法|不得)/;
+
+/** 挽留弹窗里的「继续观看」按钮文案（简繁/英文） */
+const CONTINUE_WATCH_PATTERN = /继续观看|繼續觀看|继续播放|繼續播放|继续看|繼續看|continue watching|keep watching|继续|繼續/i;
+
+/**
+ * 找挽留弹窗里的「继续观看」按钮（纯函数，便于测试）。
+ *
+ * 前提：画面里必须同时存在「关闭后…不会获得…」样式的弹窗文案，
+ * 避免把游戏画面里孤零零的「继续」按钮误当成挽留弹窗。
+ */
+export function findRetentionContinueNode(nodes: UiNode[]): UiNode | null {
+  const blob = nodes.map((node) => `${node.text} ${node.desc}`).join("\n");
+  if (!hanTest(RETAIN_DIALOG_PATTERN, blob)) {
+    return null;
+  }
+  const candidates = nodes
+    .filter((node) => {
+      const label = `${node.text} ${node.desc}`.trim();
+      if (!label || label.length > 12) {
+        return false;
+      }
+      if (!hanTest(CONTINUE_WATCH_PATTERN, label)) {
+        return false;
+      }
+      /** 全屏容器里也常带「继续」字样，按钮本体不会超过这个面积 */
+      return node.width * node.height > 0 && node.width * node.height < 300_000;
+    })
+    .sort((a, b) => a.width * a.height - b.width * b.height);
+  return candidates[0] ?? null;
+}
+
+/** 画面里是否存在挽留弹窗文案（按钮不在控件树时的视觉兜底触发条件） */
+export function hasRetentionDialog(nodes: UiNode[]): boolean {
+  const blob = nodes.map((node) => `${node.text} ${node.desc}`).join("\n");
+  return hanTest(RETAIN_DIALOG_PATTERN, blob);
 }
 
 export function findCloseNode(nodes: UiNode[]): UiNode | null {
@@ -672,6 +789,11 @@ export function isPlayInstallSheet(nodes: UiNode[]): boolean {
  *
  * 这台手机的截图里，叉大约在宽度 90%、高度 16% 的位置。
  * 点偏了只在屏幕上方挪一挪。底下两角是广告链接，点下去会跳出浏览器。
+ *
+ * ══ 真机实测的乱点（2026-12-23 10:37 zeta 广告第 4 次）══
+ * 旧候选表第 4 位是左上角 (0.1, 0.16)，而左上角恰恰是 Google Play
+ * 徽标的常驻位置——点它等于把 Play 又唤醒一遍，绝不是关闭。
+ * 关闭叉只会出现在右上角，第 4 位换成右上角更靠边的一档。
  */
 export function installSheetClosePoint(
   width: number,
@@ -682,7 +804,7 @@ export function installSheetClosePoint(
     { xRatio: 0.9, yRatio: 0.16 },
     { xRatio: 0.84, yRatio: 0.14 },
     { xRatio: 0.94, yRatio: 0.12 },
-    { xRatio: 0.1, yRatio: 0.16 },
+    { xRatio: 0.96, yRatio: 0.18 },
   ];
   const index = Math.min(Math.max(attempt, 0), spots.length - 1);
   const spot = spots[index] ?? { xRatio: 0.9, yRatio: 0.16 };
@@ -762,6 +884,12 @@ export class AdHandler {
   /** 倒计时刚消失，lookAtCorners 下一帧要立刻走唤醒路径 */
   private wakeAfterCountdown = false;
 
+  /** 上一轮 DOM 读到的倒计时文字（复读闸用） */
+  private lastDomCountdown = "";
+
+  /** DOM 倒计时文字连续重复轮数 */
+  private domCountdownRepeats = 0;
+
   /** 最近一次点左上角 Google Play 的时间 */
   private playTappedAt = 0;
 
@@ -823,6 +951,20 @@ export class AdHandler {
    * Rapidata 这类广告一般 2~3 题，3 次封顶防止每题都烧 token。
    */
   private quizVisionTries = 0;
+  /** 视觉模型找 Play 按钮的次数（每支广告限 3 次，见 locatePlayWithVision） */
+  private playVisionTries = 0;
+
+  /** 挽留弹窗视觉找「继续观看」已尝试次数（每支广告限 2 次） */
+  private retentionVisTries = 0;
+
+  /**
+   * 奖励锁定期截止时间戳。
+   *
+   * 点过一次「继续观看」就说明右上角那个叉现在点下去只会再次弹出
+   * 挽留弹窗（奖励还没解锁）。锁定期内跳过顶部的叉，等倒计时走完。
+   * 每处理一次弹窗续 15 秒；到点仍未解锁则再给一次机会点叉试探。
+   */
+  private retentionHoldUntil = 0;
 
   /** 已经戳过几个角。四个角各一次，然后就停 */
   private fallbackTaps = 0;
@@ -877,6 +1019,24 @@ export class AdHandler {
   private arrowTappedAt = 0;
 
   /**
+   * 点过但页面纹丝不动的「箭头」位置（2026-12-24 真机：中屏假箭头
+   * (882,323) 点了没换段）。同一位置不再重复点，也不再为它顺延预算。
+   */
+  private failedArrowPoints: Array<{ x: number; y: number }> = [];
+
+  private arrowAlreadyFailed(x: number, y: number): boolean {
+    return this.failedArrowPoints.some(
+      (p) => Math.abs(p.x - x) < 90 && Math.abs(p.y - y) < 90,
+    );
+  }
+
+  /** 已给预算顺延的次数（多段广告，上限 maxSegmentExtensions） */
+  private segmentExtensions = 0;
+
+  /** 累计顺延的毫秒数——倒计时等待闸随预算同步放宽 */
+  private segmentExtendedMs = 0;
+
+  /**
    * 进度条卡住时补点屏幕的次数。
    *
    * 规则文档：「进度条中途会突然停止，需再次点击屏幕才继续」。
@@ -917,6 +1077,111 @@ export class AdHandler {
    */
   private outOfBudget(): boolean {
     return this.deadlineAt > 0 && Date.now() >= this.deadlineAt;
+  }
+
+  /**
+   * 「倒计时还在就先等」的等待上限，随多段顺延同步放宽。
+   * 基础值 82 秒是按 90 秒预算定的；每顺延 45 秒，
+   * 新一段广告的倒计时同样要等得完。
+   */
+  private countdownWaitLimit(): number {
+    return TIMING.countdownWaitUntilMs + this.segmentExtendedMs;
+  }
+
+  /**
+   * 确认进入多段广告的新一段 → 预算顺延 45 秒（最多 2 次）。
+   *
+   * ══ 真机实测（2026-12-23 16:24 ShopBack，用户截图取证）══
+   * 这支广告换段不是走右上角箭头：形状层 0.88 的「叉」(963,389)
+   * 点下去页面确实变了，但前台还压在 AppLovin Activity，紧接着
+   * DOM 又冒出倒计时 "1"——这就是进了新一段。旧代码只在箭头分支
+   * 顺延预算，「点叉换段」这条路 90 秒照旧烧穿：16:24:45 形状层
+   * 已找到 close@283,633:0.81，却被预算闸拒绝，眼睁睁超时。
+   * 判定口径统一为 tapChecked 返回 acted（页面变了 + 仍在广告里），
+   * 箭头、形状叉、模板叉三处共用；顺延上限仍是 2 次（总 180 秒），
+   * 防止假目标无限续命。
+   */
+  private extendBudgetForSegment(label: string): void {
+    if (this.segmentExtensions >= TIMING.maxSegmentExtensions || this.deadlineAt === 0) {
+      return;
+    }
+    this.segmentExtensions += 1;
+    this.deadlineAt += TIMING.segmentExtendMs;
+    this.segmentExtendedMs += TIMING.segmentExtendMs;
+    this.deps.logger.info("ad", "确认进入多段广告的新一段，预算顺延", {
+      via: label,
+      times: this.segmentExtensions,
+      extendMs: TIMING.segmentExtendMs,
+    });
+    this.deps.onStatus?.(
+      `多段广告，预算延长至 ${Math.round((this.deadlineAt - this.adStartedAt) / 1000)} 秒`,
+    );
+  }
+
+  /**
+   * SDK 倒计时比预算长 → 预算顺延到倒计时走完 + 收尾余量（每支广告一次）。
+   *
+   * 只在 DOM 层确认「倒计时还在走秒」时调用（0 值/冻结/浮层都到不了这里），
+   * 所以它续的是「广告明确还要播 N 秒」这个事实，不是猜测。
+   * 与多段顺延不同，这条不占 segmentExtensions 配额——它有独立硬顶
+   * countdownBudgetCapMs（180 秒），到顶不再续。
+   *
+   * ══ 真伪倒计时的区分：走速（ad-budget stuck fixture 契约）══
+   * 「已用时 + 剩余秒数」的闸必须确认这个数字**在按真实时间走秒**
+   * 才可信：真 SDK 倒计时每过 1 秒减 1；游戏分数、海报数字要么冻结
+   * （frozen 闸管），要么慢吞吞地挪（stuck fixture 每轮 6 秒才减 1，
+   * 走速只有真实的 1/6——那是假倒计时，绝不能为它续命到 180 秒）。
+   * 判据：两次采样之间秒数下降量 ≥ 经过时长的一半 = 真实在走。
+   * 续满一次后不再续（countdownBudgetExtended），防反复骗预算。
+   */
+  private countdownBudgetExtended = false;
+  private lastCountdownSample: { seconds: number; elapsedMs: number } | null = null;
+
+  private extendBudgetForCountdown(cdText: string, elapsedMs: number): void {
+    if (this.deadlineAt === 0 || this.countdownBudgetExtended) {
+      return;
+    }
+    const seconds = Number.parseInt(cdText, 10);
+    if (!Number.isFinite(seconds) || seconds <= 0) {
+      return;
+    }
+    const prev = this.lastCountdownSample;
+    this.lastCountdownSample = { seconds, elapsedMs };
+    if (!prev) {
+      // 第一次读到没有走速可比，先记样本
+      return;
+    }
+    const dElapsed = elapsedMs - prev.elapsedMs;
+    const dSeconds = prev.seconds - seconds;
+    /**
+     * 走速阈值 0.8：真 SDK 倒计时与墙上时钟同步（走速≈1）；
+     * 慢于 80% 的「倒计时」是每轮才挪一格的假数字
+     * （ad-budget stuck fixture：1.5 秒轮次减 1 秒，走速 0.67），
+     * 不为它续命。
+     */
+    const ticking = dElapsed > 0 && dSeconds * 1_000 >= dElapsed * 0.8;
+    if (!ticking) {
+      return;
+    }
+    const needMs = elapsedMs + seconds * 1_000 + TIMING.countdownBudgetMarginMs;
+    const capMs = TIMING.countdownBudgetCapMs;
+    const targetBudget = Math.min(needMs, capMs);
+    const currentBudget = this.deadlineAt - this.adStartedAt + this.sheetPausedMs;
+    this.countdownBudgetExtended = true;
+    if (targetBudget <= currentBudget) {
+      return;
+    }
+    const extend = targetBudget - currentBudget;
+    this.deadlineAt += extend;
+    this.segmentExtendedMs += extend;
+    this.deps.logger.info("ad", "SDK 倒计时比预算还长，预算顺延到倒计时走完", {
+      countdown: cdText,
+      extendMs: extend,
+      budgetMs: this.deadlineAt - this.adStartedAt + this.sheetPausedMs,
+    });
+    this.deps.onStatus?.(
+      `广告倒计时还需 ${seconds} 秒，预算延长至 ${Math.round((this.deadlineAt - this.adStartedAt + this.sheetPausedMs) / 1000)} 秒`,
+    );
   }
 
   /**
@@ -1358,6 +1623,27 @@ export class AdHandler {
 
     this.deps.logger.warn("ad", "点偏了，离开了应用，重新打开回到刚才的页面", { pkg });
     this.deps.onStatus?.("点到了广告外面，正在回到应用");
+    /**
+     * 这一下跳出去如果是「当 Play 点的」造成的，那个点必假：
+     * 立刻拉黑（不等凑满 3 次计数），把后续轮次让给找叉层。
+     * 只认 15 秒内的点击——拉回应用本身要几秒，太久以前的
+     * Play 点和这次跳出无关，不能冤枉真徽标。
+     */
+    if (this.lastPlayTap && Date.now() - this.lastPlayTap.at < 15_000) {
+      this.deps.logger.warn("ad", "刚点的位置把页面点出了应用，拉黑这个 Play 假点", {
+        point: `${this.lastPlayTap.x},${this.lastPlayTap.y}`,
+        agoMs: Date.now() - this.lastPlayTap.at,
+      });
+      this.doomPlayTap(this.lastPlayTap.x, this.lastPlayTap.y);
+      if (
+        this.learnedPlayPoint &&
+        Math.abs(this.learnedPlayPoint.x - this.lastPlayTap.x) < 90 &&
+        Math.abs(this.learnedPlayPoint.y - this.lastPlayTap.y) < 90
+      ) {
+        this.learnedPlayPoint = null;
+      }
+      this.lastPlayTap = null;
+    }
     try {
       await this.deps.driver.bringAppToFront(this.deps.serial, HOST_PACKAGE);
     } catch (error) {
@@ -1455,19 +1741,93 @@ export class AdHandler {
     }
 
     /**
+     * 「确认关闭？关闭后您将不会获得任何奖励」挽留弹窗。
+     * 见到就点「继续观看」，绝不能点「确认关闭」，也绝不能干等。
+     */
+    if (await this.tryRetentionDialog(nodes)) {
+      this.stats.attempts += 1;
+      return "acted";
+    }
+
+    /**
      * 倒计时还在走就先等它走完（规则 3：奖励没解锁前绝不能判结束）。
      * 但只等到 countdownWaitUntilMs，再往后的角落数字多半是游戏分数。
+     *
+     * ══ 真机实测的死等（2026-12-23 11:11 ShopBack 广告第 2 轮）══
+     * DOM 倒计时文字从头到尾都是 "0"——那是结束页上的静态数字，
+     * 不是正在走秒的倒计时。正则 `^\d{1,3}s?$` 照样命中，于是
+     * 「等它走完」空转 17 轮 83 秒，像素层/唤醒路径一次没执行
+     * （usedGooglePlay:false），用户全程见不到点页面。
+     * 修两条：
+     * 1. 读到 "0" = 倒计时已结束，不再等，落入后续截图层；
+     * 2. DOM 数字同样过复读闸——连续两轮一模一样就不是在走秒。
      */
-    if (countdownNode && elapsedMs < TIMING.countdownWaitUntilMs && !this.outOfBudget()) {
+    if (countdownNode && elapsedMs < this.countdownWaitLimit() && !this.outOfBudget()) {
+      const cdText = countdownNode.text.trim();
+      const isZero = /^0+$/.test(cdText);
+      if (cdText === this.lastDomCountdown) {
+        this.domCountdownRepeats += 1;
+      } else {
+        this.domCountdownRepeats = 0;
+        this.lastDomCountdown = cdText;
+      }
+      const frozen = this.domCountdownRepeats >= 1;
+      /**
+       * ══ 真机实测（2026-12-23 14:51 ShopBack，用户截图取证）══
+       * 点掉 Google Play 后弹出安装浮层，浮层自带一个 56→11 秒的
+       * 倒计时。DOM 层读到它在走秒，触发「等它走完」——可那不是
+       * 广告的倒计时！广告本体早播完了（右上角叉一直亮着）。
+       * 这个闸拦了 4 轮 ~20 秒，等放行时预算只剩 3 秒：
+       * 模板层 0.88 + 形状层 0.95 同时精确找到叉 (1143,217)，
+       * 却被「预算已用尽」闸拒绝，眼睁睁超时重启。
+       * 浮层在场时，它读出的倒计时不作数，直接放行进截图层找叉。
+       */
+      const sheetCountdown = this.sheetSince > 0;
+      if (!isZero && !frozen && !sheetCountdown) {
+        this.sawCountdown = true;
+        this.countdownClear = 0;
+        /**
+         * 预算跟着真实倒计时走（2026-12-24 星星第 1 支，倒计时开局
+         * 就报 107 秒、比 90 秒预算还长的 Míntegral 试玩广告）。
+         * 在「确认它还在走秒」的这一刻结算：已用时间 + 剩余秒数 +
+         * 收尾余量若超过当前预算，把预算顺延到倒计时走完之后再留
+         * 出点叉窗口；封顶 countdownBudgetCapMs。
+         */
+        this.extendBudgetForCountdown(cdText, elapsedMs);
+        this.deps.logger.info("ad", "倒计时还在，先等它走完", { text: cdText });
+        return "wait";
+      }
+      this.deps.logger.info("ad", sheetCountdown
+        ? "倒计时是安装浮层自己的，广告本体已结束，不等它，转看截图层找叉"
+        : "DOM 倒计时数字是 0 或连续两轮没变，已结束，转看截图层", {
+        text: cdText,
+        reason: sheetCountdown ? "sheet" : isZero ? "zero" : "frozen",
+      });
       this.sawCountdown = true;
       this.countdownClear = 0;
-      this.deps.logger.info("ad", "倒计时还在，先等它走完", { text: countdownNode.text });
-      return "wait";
+      /**
+       * 浮层压屏时不置唤醒标记：flashPlay 的动作是「点屏幕中央唤出
+       * Play 徽标」，浮层正盖在中央，点下去可能触发安装。找叉走
+       * 截图层（模板/形状），不需要唤醒。
+       */
+      if (!sheetCountdown) {
+        this.wakeAfterCountdown = true;
+      }
     }
 
     const treeUsable = !webview || Boolean(closeNode);
     if (treeUsable && closeNode) {
       const tapped = await this.tapNode(closeNode, "控件树关闭");
+      if (tapped === "acted") {
+        /**
+         * ══ 真机实测（2026-12-24 轮盘第 2 支 Míntegral）══
+         * 试玩广告的右上角箭头在控件树里是 m-playable-skip，
+         * 83.7 秒才点到它（前面 60 秒被 Play 假阳性烧掉），
+         * 页面变了 = 进入新一段，可预算只剩 6 秒，点完立刻超时重启。
+         * 控件树路径此前没接顺延闸——形状/模板/箭头三条路都有，就它漏了。
+         */
+        this.extendBudgetForSegment("控件树关闭");
+      }
       if (tapped !== "miss") {
         return tapped;
       }
@@ -1481,6 +1841,89 @@ export class AdHandler {
     }
 
     return this.lookAtCorners(nodes, elapsedMs);
+  }
+
+  /**
+   * 处理「确认关闭？关闭后您将不会获得任何奖励」挽留弹窗。
+   *
+   * 用户规则（2026-12-24）：倒计时还在走时点叉会弹这个确认框，
+   * 此时必须选「继续观看」，等倒计时结束再点右上角的叉。
+   *
+   * 两条路径：
+   * 1. 按钮在控件树里 → findRetentionContinueNode 直接定位；
+   * 2. WebView 弹窗（按钮不在树里）→ 整屏截图交视觉模型找「继续观看」。
+   *
+   * 注意：点「继续观看」不会关闭广告，返回 acted 让主循环继续轮询；
+   * 弹窗消失后倒计时闸会重新拦住房角叉，直到奖励解锁。
+   */
+  private async tryRetentionDialog(nodes: UiNode[]): Promise<boolean> {
+    if (!hasRetentionDialog(nodes)) {
+      return false;
+    }
+    this.deps.logger.info("ad", "出现「确认关闭？」挽留弹窗，找「继续观看」按钮");
+
+    const domBtn = findRetentionContinueNode(nodes);
+    if (domBtn) {
+      const center = nodeCenter(domBtn);
+      this.deps.logger.info("ad", "控件树定位继续观看", {
+        x: center.x,
+        y: center.y,
+        label: `${domBtn.text} ${domBtn.desc}`.trim().slice(0, 12),
+      });
+      const decision = VoteGuard.checkRawCoords("继续观看广告", ["继续观看广告"]);
+      if (!decision.allowed) {
+        this.deps.logger.warn("ad", "护栏拒绝点击继续观看", { reason: decision.reason });
+        return false;
+      }
+      await this.fastTap(center.x, center.y, "继续观看广告");
+      this.retentionHoldUntil = Date.now() + 15_000;
+      await this.deps.humanPause(900);
+      return true;
+    }
+
+    /**
+     * 按钮不在控件树：整屏截图问视觉模型。
+     * 一支广告限 2 次，避免模型反复空转烧预算。
+     */
+    if (!this.deps.aiLocateText || this.retentionVisTries >= 2 || this.outOfBudget()) {
+      this.deps.logger.warn("ad", "挽留弹窗的继续观看不在控件树，视觉兜底不可用，先等下一轮");
+      return false;
+    }
+    this.retentionVisTries += 1;
+    const shot = await this.deps.driver.screenshot(this.deps.serial).catch(() => null);
+    if (!shot) {
+      return false;
+    }
+    const image = decodePngRgba(shot.buffer);
+    if (!image) {
+      return false;
+    }
+    const hit = await this.deps.aiLocateText(shot.buffer, ["继续观看", "繼續觀看", "继续播放", "Continue Watching"], {
+      width: image.width,
+      height: image.height,
+    });
+    this.deps.logger.info("ad", "视觉找继续观看", {
+      try: this.retentionVisTries,
+      found: Boolean(hit),
+      x: hit?.x ?? 0,
+      y: hit?.y ?? 0,
+      reason: hit?.reason ?? "",
+    });
+    if (!hit) {
+      return false;
+    }
+    /** 坐标离谱（跑到弹窗外）时夹回画面中央区域再点 */
+    const x = Math.min(Math.max(hit.x, image.width * 0.1), image.width * 0.9);
+    const y = Math.min(Math.max(hit.y, image.height * 0.2), image.height * 0.85);
+    const decision = VoteGuard.checkRawCoords("继续观看广告", ["继续观看广告"]);
+    if (!decision.allowed) {
+      this.deps.logger.warn("ad", "护栏拒绝点击继续观看", { reason: decision.reason });
+      return false;
+    }
+    await this.fastTap(Math.round(x), Math.round(y), "继续观看广告");
+    this.retentionHoldUntil = Date.now() + 15_000;
+    await this.deps.humanPause(900);
+    return true;
   }
 
   private async tapNode(
@@ -1561,9 +2004,31 @@ export class AdHandler {
      * 返回后，广告页左上角残留半透明「Google Play」水印，早检没有
      * 次数上限就连点 6 轮，把 75 秒预算全烧在同一个点上。
      */
+    /**
+     * ══ 真机实测（2026-12-23 15:04 ShopBack）══
+     * 旧闸是 revealCycles < 5，但 5 次配额被 4 轮「截图找空」烧光后，
+     * 徽标明明还亮在屏幕上（用户调试截图可见）也不再点它——
+     * 反复点同一个假位置由 playTapDoomed（3 次）兜底就够，
+     * 搜索失败不该吃掉点击配额。
+     */
     const playReadyEarly = Date.now() - this.playTappedAt > 5_000;
-    const seenPlayEarly =
-      playReadyEarly && this.revealCycles < 5 ? this.locatePlay(image) : null;
+    const earlyPlayPoint = playReadyEarly ? this.locatePlay(image) : null;
+    let seenPlayEarly =
+      earlyPlayPoint && !this.playTapDoomed(earlyPlayPoint.x, earlyPlayPoint.y)
+        ? earlyPlayPoint
+        : null;
+    /**
+     * ══ 真机实测（2026-12-24 15:19 星星第 5 支，用户截图取证）══
+     * 像素识别器把海报蓝色卡片认成 Play（497,283），点下去直接跳出
+     * 应用；而这类误检最稳的反证是「当帧上部本来就亮着关闭叉」——
+     * 叉出现 = 广告可关，先点叉，不需要也不该去点 Play。
+     * 15:20:10 形状层 0.93 精确找到 close@1171,97 时预算已被唤醒
+     * 循环烧穿，就是这个先后顺序造成的。
+     */
+    if (seenPlayEarly && this.topCloseVisible(image)) {
+      this.deps.logger.info("ad", "这一帧上部有可见的关闭叉，先点叉，不点 Play");
+      seenPlayEarly = null;
+    }
     if (seenPlayEarly) {
       this.deps.logger.info("ad", "画面上已有 Google Play，广告已结束，不再等像素倒计时", seenPlayEarly);
       /**
@@ -1588,17 +2053,64 @@ export class AdHandler {
     }
 
     let hit = this.pickTemplate(image, elapsedMs);
-    if (hit === "countdown") {
-      // 倒计时刚消失的那一帧：立刻点页面唤醒 Play，不再空等下一轮
-      if (this.wakeAfterCountdown) {
+    /**
+     * 当帧上部有可见关闭叉时置位：跳过「等倒计时/重截图」的返回，
+     * 直接放行进形状层点叉（见下方唤醒闸的注释）。
+     */
+    let skipToGlyphs = false;
+    /**
+     * DOM 层判定倒计时已结束（读到 0 或数字冻结）置的唤醒标记：
+     * 模板层没有任何命中时同样立即消费——点页面唤醒 Google Play。
+     * 不消费的话这个标记会一直悬着，正是 2026-12-23 ShopBack
+     * 那支「全程没点过广告区域」的缺口。
+     *
+     * ══ 真机实测（2026-12-23 14:26 ShopBack，用户截图取证）══
+     * 这支广告每轮 DOM 倒计时都冻结 → 每轮都置唤醒标记 →
+     * 每轮都跳进唤醒循环，形状层和第3层模型（找叉主力）**一轮
+     * 都没执行**——点完 Play 后叉早就出现了，却没人去看。
+     * 修两条：
+     * 1. 刚点过 Play（8 秒内）不消费唤醒标记，让本轮走形状层/
+     *    模型层找叉；叉没找到、窗口过了自然会回到唤醒路径；
+     * 2. 唤醒循环同受 revealCycles < 5 上限（此前只有主动唤醒受
+     *    约束，唤醒循环能无限占轮把预算烧光）。
+     */
+    /**
+     * ══ 真机实测（2026-12-24 15:19 星星第 5 支，用户截图取证）══
+     * 唤醒消费点在形状层**之前**：这支广告从 15:19:44 起每轮都命中
+     * 这个分支 → flashPlay(null) 点屏幕中央唤 Play → 两帧截图都
+     * 找不到徽标 → return wait 空转。形状层（找叉主力）一轮都没
+     * 执行——15:20:10 它明明能以 0.93 分找到右上角的叉，可那时
+     * 90 秒预算已经被这套空转烧穿，tapChecked 直接拒绝点击。
+     * flashPlay(null) 的动作是「点屏幕中央」，在带蒙层/可点海报的
+     * 广告里一点就跳应用外面（本支 15:19:28、15:19:50 两次跳出）。
+     * 修闸：当帧上部本来就有可见的关闭叉时，不点中央、不空转，
+     * 直接放行进形状层点叉；叉找不到才会真进唤醒路径。
+     */
+    if (
+      this.wakeAfterCountdown &&
+      this.revealCycles < 5 &&
+      Date.now() - this.playTappedAt > 8_000 &&
+      (hit === "none" || hit === "countdown")
+    ) {
+      if (this.topCloseVisible(image)) {
+        this.deps.logger.info("ad", "这一帧上部有可见的关闭叉，不唤醒 Play，直接去点叉");
+        skipToGlyphs = true;
+        /**
+         * 「倒计时命中」已被 pickTemplate 判成海报笔画，放行后
+         * 后续 close/play/arrow 分支都不该再拿它当目标，归一为 none。
+         */
+        hit = "none";
+      } else {
         this.wakeAfterCountdown = false;
         // 倒计时归零进入结束页阶段，重置模型配额（同 seenPlayEarly 处的说明）
         this.visionMisses = 0;
         return this.flashPlay(image, null);
       }
+    }
+    if (hit === "countdown" && !skipToGlyphs) {
       return "wait";
     }
-    if (hit === "none" && !this.outOfBudget()) {
+    if (hit === "none" && !skipToGlyphs && !this.outOfBudget()) {
       // 重截一次要 6 秒左右（截图 + 模板匹配），预算不够就别再截
       this.deps.logger.info("ad", "模板没有命中，再截一次图");
       if (!(await this.deps.humanPause(700))) {
@@ -1607,14 +2119,28 @@ export class AdHandler {
       image = (await this.grabImage()) ?? image;
       hit = this.pickTemplate(image, elapsedMs);
       if (hit === "countdown") {
-        if (this.wakeAfterCountdown) {
-          this.wakeAfterCountdown = false;
-          // 同上：进入结束页阶段，重置模型配额
-          this.visionMisses = 0;
-          return this.flashPlay(image, null);
+        if (this.wakeAfterCountdown && this.revealCycles < 5 && Date.now() - this.playTappedAt > 8_000) {
+          if (this.topCloseVisible(image)) {
+            this.deps.logger.info("ad", "重截的这一帧有可见关闭叉，不唤醒 Play，直接去点叉");
+            skipToGlyphs = true;
+          } else {
+            this.wakeAfterCountdown = false;
+            // 同上：进入结束页阶段，重置模型配额
+            this.visionMisses = 0;
+            return this.flashPlay(image, null);
+          }
+        } else if (!skipToGlyphs) {
+          return "wait";
         }
-        return "wait";
       }
+    }
+    /**
+     * 走到这里，「倒计时命中」只剩「已放行进形状层」一种情形
+     * （未放行的在上面都 return wait 了）。归一为 none，
+     * 后续 close/play/arrow 分支不再拿海报笔画当目标。
+     */
+    if (hit === "countdown") {
+      hit = "none";
     }
 
     if (hit && hit !== "none" && hit.kind === "close" && this.closeAlreadyFailed(hit.x, hit.y)) {
@@ -1637,11 +2163,18 @@ export class AdHandler {
      * 关闭按钮的硬特征是**贴着画面角**：同一批候选里，
      * 谁离最近的屏幕角近就点谁，分数只当及格线。
      */
-    const glyphs = findAdGlyphs(image);
+    const glyphs = this.glyphsOf(image);
+    /**
+     * ══ 真机实测的假叉（2026-12-23 15:25 星星广告第 3 轮）══
+     * ShopBack 海报底部的花纹被打成 0.78 分关闭叉 (999,2432)。
+     * 广告关闭叉绝大多数在顶部（SDK 惯例），底部候选误报率高：
+     * 海报、按钮条、装饰角都画在下半屏。底部叉必须 ≥0.85 才认，
+     * 顶部叉维持 0.7 及格线。
+     */
     const closeCandidates = glyphs.filter(
       (g) =>
         g.kind === "close" &&
-        g.score >= 0.7 &&
+        g.score >= (g.y >= image.height * 0.78 ? 0.85 : 0.7) &&
         closeHitNearEdge(g.x, g.y, image.width, image.height) &&
         !this.closeAlreadyFailed(g.x, g.y),
     );
@@ -1667,8 +2200,25 @@ export class AdHandler {
       (hit && hit !== "none" && hit.kind === "close" && hit.y < image.height * 0.28) ||
       (glyphClose && glyphClose.y < image.height * 0.28);
 
-    if (glyphClose && (!seenPlay || topClose)) {
+    /**
+     * ══ 真机实测（2026-12-24 13:34 轮盘第 2 支）══
+     * 刚点过「继续观看」，奖励还没解锁，右上角那个叉还在画面里。
+     * 锁定期内再点它 = 再次弹挽留弹窗，来回空烧预算。
+     * 锁定期内跳过顶部的叉（底部/角落的入口不受影响），等倒计时走完。
+     */
+    const retentionHold = Date.now() < this.retentionHoldUntil;
+    const holdBlocksTop = retentionHold && !!glyphClose && glyphClose.y < image.height * 0.28;
+
+    if (glyphClose && !holdBlocksTop && (!seenPlay || topClose)) {
       const tapped = await this.tapChecked(glyphClose.x, glyphClose.y, false, "形状关闭", "close");
+      /**
+       * 点「叉」后页面变了却仍在广告里 = 那不是叉，是换段入口
+       * （真机实测 2026-12-23 16:24 ShopBack：0.88 的叉点完进入
+       * 新一段、DOM 重新出现倒计时）。同箭头一样顺延预算。
+       */
+      if (tapped === "acted") {
+        this.extendBudgetForSegment("形状关闭");
+      }
       return tapped === "same" ? "wait" : tapped;
     }
 
@@ -1680,8 +2230,11 @@ export class AdHandler {
       return this.flashPlay(image, { x: hit.x, y: hit.y });
     }
 
-    if (hit && hit !== "none" && hit.kind === "close") {
+    if (hit && hit !== "none" && hit.kind === "close" && !(retentionHold && hit.y < image.height * 0.28)) {
       const tapped = await this.tapChecked(hit.x, hit.y, false, "模板关闭", "close");
+      if (tapped === "acted") {
+        this.extendBudgetForSegment("模板关闭");
+      }
       return tapped === "same" ? "wait" : tapped;
     }
 
@@ -1696,15 +2249,31 @@ export class AdHandler {
      * **只出现在右上角**（规则文档：Binance / Hamdoku 均在右上），
      * 所以位置门禁必须同时限制 x：不足半屏宽的箭头一律不认。
      */
-    const arrow =
+    /**
+     * ══ 真机实测（2026-12-24 14:40 星星第 5 支，用户截图取证）══
+     * 试玩广告的真换段箭头（▶| 圆钮）在**左上角**（用户截图圈出），
+     * 形状层却把中屏 71% 宽、12% 高的一处游戏 UI 边缘打成 0.60 分
+     * 「箭头」(882,323) 点了——点下去页面纹丝不动。
+     * 门禁改为「贴角」：真箭头只会在左上角或右上角——
+     * y ≤ 10% 高，且 x 要么 ≥78% 宽（右上）、要么 ≤12% 宽（左上，
+     * 分数须 ≥0.7，防 CapCut 品牌 LOGO 那类 0.75 分假命中在
+     * 2026-12-21 复现时被放大）。中屏一律不认。
+     * 点过没换段的箭头位置记入黑名单，不再重复点。
+     */
+    const arrowCandidate =
       (hit && hit !== "none" && hit.kind === "arrow" ? hit : null) ??
       glyphs.find(
         (g) =>
           g.kind === "arrow" &&
-          g.y < image.height * 0.3 &&
-          g.x > image.width * 0.55,
+          g.y < image.height * 0.1 &&
+          ((g.x > image.width * 0.78 && g.score >= 0.6) ||
+            (g.x < image.width * 0.12 && g.score >= 0.7)),
       ) ??
       null;
+    const arrow =
+      arrowCandidate && !this.arrowAlreadyFailed(arrowCandidate.x, arrowCandidate.y)
+        ? arrowCandidate
+        : null;
     if (arrow && this.arrowTaps < 4 && Date.now() - this.arrowTappedAt > 3_000) {
       this.arrowTaps += 1;
       this.arrowTappedAt = Date.now();
@@ -1715,6 +2284,22 @@ export class AdHandler {
       });
       this.deps.onStatus?.(`多段广告，点箭头进入第 ${this.arrowTaps + 1} 段`);
       const tapped = await this.tapChecked(arrow.x, arrow.y, false, "跳转箭头");
+      if (tapped === "acted") {
+        this.extendBudgetForSegment("跳转箭头");
+      }
+      if (tapped === "same") {
+        /**
+         * ══ 真机实测（2026-12-24 14:40 星星第 5 支）══
+         * (882,323) 点了页面纹丝不动 = 那不是换段箭头。记入黑名单，
+         * 同一位置不再重复点（此前它每轮都能重新入选，把 arrowTaps
+         * 和预算一起磨光）。
+         */
+        this.failedArrowPoints.push({ x: arrow.x, y: arrow.y });
+        this.deps.logger.info("ad", "这个位置点了没换段，不再当跳转箭头", {
+          x: arrow.x,
+          y: arrow.y,
+        });
+      }
       return tapped === "same" ? "wait" : tapped === "closed" ? "acted" : tapped;
     }
 
@@ -1741,7 +2326,20 @@ export class AdHandler {
     // 预算过半还关不掉，就主动把 Google Play 叫出来再点。
     // 现在一轮 flashPlay 只要 2~4 秒（不再傻等按钮消失后再点空），
     // 徽标只亮 2~3 秒需要更多采样机会，允许的叫醒次数提到 5。
-    if (elapsedMs >= TIMING.revealPlayAtMs && this.revealCycles < 5 && playReady) {
+    //
+    // 60 秒闸（2026-12-24，与 unknownAdGiveUpMs 同步）：情形 3 的
+    // 「没找到 Play 不记配额」让唤醒循环可以无限占轮——真机 klook
+    // 那种全程没有 Play 的广告，25 秒后每一轮都进 flashPlay，
+    // 永远走不到收尾判定，把预算烧满按超时判。没见过倒计时的
+    // 广告 60 秒后停止唤醒，放行到收尾按「未知广告」判；
+    // 见过倒计时的（sawCountdown）是明确在播的正常广告，
+    // 唤醒照常，最终按「超时卡住」判（ad-budget 既有契约）。
+    if (
+      elapsedMs >= TIMING.revealPlayAtMs &&
+      this.revealCycles < 5 &&
+      playReady &&
+      (this.sawCountdown || elapsedMs < TIMING.unknownAdGiveUpMs)
+    ) {
       return this.flashPlay(image, null);
     }
 
@@ -1866,26 +2464,37 @@ export class AdHandler {
         });
       }
     }
-    if (countdownVisible && elapsedMs < TIMING.countdownWaitUntilMs) {
+    if (countdownVisible && elapsedMs < this.countdownWaitLimit()) {
       this.sawCountdown = true;
       this.countdownClear = 0;
       this.deps.logger.info("ad", "左下或角落倒计时还在，等它结束再点", { digits: digits ?? "" });
       return "countdown";
     }
-    if (this.sawCountdown && this.countdownClear < 1 && elapsedMs < TIMING.countdownWaitUntilMs) {
+    /**
+     * 贴边的关闭叉优先于「唤醒 Google Play」。
+     *
+     * ══ 真机实测的乱点（2026-12-23 10:35 zeta 广告）══
+     * 模板层每轮都找到 skip3.png 0.88 @(1145,221)（右上角真叉），
+     * 但旧顺序把「倒计时刚归零 → 置 wakeAfterCountdown」放在关闭检查之前，
+     * 于是连续 4 轮无视可见的叉，去点页面/左上角记过的 Play 位 (172,204)，
+     * 用户截图里明明标出了叉却判超时。叉已经出现 = 广告已经结束，
+     * 直接点叉，不需要再唤醒 Play。
+     */
+    if (matches.close && closeHitNearEdge(matches.close.x, matches.close.y, image.width, image.height)) {
+      return matches.close;
+    }
+    if (this.sawCountdown && this.countdownClear < 1 && elapsedMs < this.countdownWaitLimit()) {
       this.countdownClear += 1;
       /**
-       * 倒计时刚结束：不再白烧一整轮循环去「确认」（真机实测一轮 6~11 秒，
-       * 48 秒长倒计时的 zeta 广告就这么把剩余预算耗光，唤醒路径差一步没执行）。
+       * 倒计时刚结束且这一帧没有可见的叉：不再白烧一整轮循环去「确认」
+       * （真机实测一轮 6~11 秒，48 秒长倒计时的 zeta 广告就这么把剩余
+       * 预算耗光，唤醒路径差一步没执行）。
        * 用户规则里倒计时结束后的动作本来就是「点页面让 Play 出现再点」，
        * 所以这一帧直接走唤醒；像素倒计时闸在上面已经把「数字还在」的情况拦住了。
        */
       this.wakeAfterCountdown = true;
-      this.deps.logger.info("ad", "倒计时刚结束，准备点页面唤醒 Google Play");
+      this.deps.logger.info("ad", "倒计时刚结束，没看到关闭叉，准备点页面唤醒 Google Play");
       return "countdown";
-    }
-    if (matches.close && closeHitNearEdge(matches.close.x, matches.close.y, image.width, image.height)) {
-      return matches.close;
     }
     if (matches.close) {
       this.deps.logger.info("ad", "模板落在画面中间，不像关闭按钮，不点", {
@@ -1909,6 +2518,45 @@ export class AdHandler {
   }
 
   /**
+   * 这一帧画面上部有没有可见的关闭叉（形状层判据，与点叉路径同一门槛）。
+   *
+   * 用途：叉已经亮着 = 广告可关。此时任何「去点 Play / 点屏幕中央
+   * 唤醒 Play」的动作都是舍近求远——唤醒动作在带蒙层、整页可点的
+   * 海报广告里一点就跳出应用（2026-12-24 15:19 星星第 5 支两次跳出
+   * + 烧光预算后 0.93 分的叉被预算闸拒绝，用户截图取证）。
+   * 只认「贴边 + 顶部及格线 0.7 + 没被点失败拉黑」的叉，
+   * 与形状层的 closeCandidates 口径一致，不另起炉灶。
+   */
+  private topCloseVisible(image: RgbaImage): boolean {
+    return this.glyphsOf(image).some(
+      (g) =>
+        g.kind === "close" &&
+        g.y < image.height * 0.28 &&
+        g.score >= 0.7 &&
+        closeHitNearEdge(g.x, g.y, image.width, image.height) &&
+        !this.closeAlreadyFailed(g.x, g.y),
+    );
+  }
+
+  /**
+   * findAdGlyphs 的按帧缓存。
+   *
+   * topCloseVisible（早检/唤醒闸）和形状层对同一帧各要一次结果，
+   * 不缓存的话每轮跑两遍角窗二值化。grabImage 每帧都是新对象，
+   * 按引用判等不会串帧。
+   */
+  private glyphCache: { image: RgbaImage; hits: GlyphHit[] } | null = null;
+
+  private glyphsOf(image: RgbaImage): GlyphHit[] {
+    if (this.glyphCache?.image === image) {
+      return this.glyphCache.hits;
+    }
+    const hits = findAdGlyphs(image);
+    this.glyphCache = { image, hits };
+    return hits;
+  }
+
+  /**
    * 在当前截图里找 Google Play。
    * 先认蓝色 INSTALL 条，再认「暗底+白三角+白字」胶囊（TikTok 系），
    * 再认四色三角。都要在屏幕上方。
@@ -1919,9 +2567,22 @@ export class AdHandler {
    * 同一个点当 Play 入口点过 2 次广告还没动静，就跳过它看下一个候选。
    */
   private locatePlay(image: RgbaImage): { x: number; y: number } | null {
+    /**
+     * ══ 漂移保险丝（2026-12-24 真机，用户截图取证）══
+     * Míntegral 广告里像素识别器把游戏 UI 认成 Play 徽标，
+     * 同一支广告先后报出 (454,216)/(242,450)/(186,410)/(203,261)
+     * 四个互不相干的位置——每个新位置都绕开 90px 黑名单，
+     * 一路点到跳进应用市场。真徽标位置是固定的：同一支广告里
+     * 报出 ≥3 个相距 >90px 的「簇」，说明识别器在发疯，
+     * 本支广告停用像素路径（视觉兜底 locatePlayWithVision 不受影响）。
+     */
+    if (this.playPointClusters >= 3) {
+      return null;
+    }
     const candidates: Array<{ x: number; y: number } | null> = [
       findInstallPill(image),
       findPlayCapsule(image),
+      findPlayTopBadge(image),
     ];
     const badge = findPlayBadge(image);
     candidates.push(
@@ -1929,16 +2590,94 @@ export class AdHandler {
     );
     for (const candidate of candidates) {
       if (candidate && !this.playTapDoomed(candidate.x, candidate.y)) {
+        this.notePlayPoint(candidate.x, candidate.y);
         return candidate;
       }
     }
     return null;
   }
 
-  /** 这个点被当成 Play 入口点过 ≥2 次还没效果 → 是假目标 */
+  /** 本支广告里像素识别器报过的 Play 位置簇（90px 内算同一簇） */
+  private playPointSeen: Array<{ x: number; y: number }> = [];
+  private playPointClusters = 0;
+
+  /** 记一次识别到的 Play 位置；出现新簇就累加，≥3 簇触发漂移保险丝 */
+  private notePlayPoint(x: number, y: number): void {
+    const known = this.playPointSeen.find(
+      (p) => Math.abs(p.x - x) < 90 && Math.abs(p.y - y) < 90,
+    );
+    if (known) {
+      return;
+    }
+    this.playPointSeen.push({ x, y });
+    this.playPointClusters += 1;
+    if (this.playPointClusters === 3) {
+      this.deps.logger.warn("ad", "Play 位置连续报了 3 个互不相干的点，像素识别器不可信，本支广告停用像素路径", {
+        points: this.playPointSeen.map((p) => `${p.x},${p.y}`).join(" "),
+      });
+    }
+  }
+
+  /**
+   * 样式无关兜底：让视觉模型直接读「Google Play」字样定位按钮。
+   *
+   * 像素识别器按样式写（暗底/白底/蓝条），广告平台换皮肤就会漏认
+   * （用户 2026-12-23 指出）。模型认文字不认样式，作为最后一层。
+   * 一次调用 1~5 秒，所以只在像素路径连续落空后才问，每支广告限 3 次；
+   * 返回坐标按缩放图给出，这里换算回整屏；假点黑名单照常生效。
+   */
+  private async locatePlayWithVision(image: RgbaImage): Promise<{ x: number; y: number } | null> {
+    if (!this.deps.aiPlayLocate || this.playVisionTries >= 3 || this.outOfBudget()) {
+      return null;
+    }
+    /**
+     * ══ 真机实测（2026-12-23 轮盘，用户截图取证）══
+     * 之前把整屏缩到 ≤900 宽再送模型：徽标只占屏宽 ~12%，缩小后
+     * 「Google Play」字样高约 5px，模型两次都答 found:false——
+     * 人眼看得见、模型看不清，兜底形同虚设。
+     * 改为裁屏幕顶部 20% 带、**原分辨率**送图：徽标固定贴屏幕顶端，
+     * 裁剪后像素总数反而比缩小整屏更少，文字却清晰可读。
+     * 裁剪原点 (0,0)，模型返回的 y 坐标天然是整屏坐标。
+     */
+    const bandH = Math.min(image.height, Math.max(160, Math.round(image.height * 0.2)));
+    const band = cropImage(image, 0, 0, image.width, bandH);
+    this.playVisionTries += 1;
+    const hit = await this.deps.aiPlayLocate(encodePngRgba(band), {
+      width: band.width,
+      height: band.height,
+    });
+    this.deps.logger.info("ad", "视觉找 Google Play", {
+      try: this.playVisionTries,
+      found: Boolean(hit),
+      x: hit?.x ?? 0,
+      y: hit?.y ?? 0,
+      reason: hit?.reason ?? "",
+    });
+    if (!hit) {
+      return null;
+    }
+    /* 带从 (0,0) 裁出且未缩放：hit 坐标即整屏坐标，只需夹回带内防模型越界 */
+    const x = Math.min(image.width - 1, Math.max(0, Math.round(hit.x)));
+    const y = Math.min(bandH - 1, Math.max(0, Math.round(hit.y)));
+    if (this.playTapDoomed(x, y)) {
+      return null;
+    }
+    return { x, y };
+  }
+
+  /**
+   * 这个点被当成 Play 入口点过 ≥3 次还没效果 → 是假目标。
+   *
+   * 阈值从 2 提到 3（2026-12-23 真机）：(343,214) 是像素层两次
+   * 独立找到的真徽标，点 2 次没立刻见效就被拉黑，导致「点页面
+   * 唤醒 → 按记下的位置直接点」这条最快路径只享受了一次就作废，
+   * 之后只能退回每轮重新截图找位置——徽标只亮 2~3 秒根本抓不住。
+   * 3 次仍未见效才算假点（配合每点一次后 8 秒找叉窗口，
+   * 真 Play 点中后叉出现，轮次自然离开唤醒路径，不会再累加）。
+   */
   private playTapDoomed(x: number, y: number): boolean {
     return this.playTapCounts.some(
-      (p) => p.count >= 2 && Math.abs(p.x - x) < 90 && Math.abs(p.y - y) < 90,
+      (p) => p.count >= 3 && Math.abs(p.x - x) < 90 && Math.abs(p.y - y) < 90,
     );
   }
 
@@ -1951,6 +2690,31 @@ export class AdHandler {
       hit.count += 1;
     } else {
       this.playTapCounts.push({ x, y, count: 1 });
+    }
+    this.lastPlayTap = { x, y, at: Date.now() };
+  }
+
+  /**
+   * 最近一次「当 Play 点了」的坐标与时刻。
+   * ══ 真机实测（2026-12-24 14:16 轮盘第 6 支，用户截图取证）══
+   * PDF Reader 广告里像素识别器把海报蓝块认成 Play（(497,283)、
+   * (462,84)），flashPlay 走 fastTap 绕过 tapChecked，点完跳进
+   * 应用商店只被记 1 次数；假点凑不满 3 次拉黑阈值，早检路每轮
+   * 抢在找叉层前面反复点它，同一位置点了 3 次、97 秒预算烧光。
+   * 「跳出应用」本身就是这个点是假的最强证据——returnIfLeftApp
+   * 据此立刻拉黑，不再等凑次数。
+   */
+  private lastPlayTap: { x: number; y: number; at: number } | null = null;
+
+  /** 把一个点直接判为假 Play 入口（拉黑，本支广告不再点它） */
+  private doomPlayTap(x: number, y: number): void {
+    const hit = this.playTapCounts.find(
+      (p) => Math.abs(p.x - x) < 90 && Math.abs(p.y - y) < 90,
+    );
+    if (hit) {
+      hit.count = Math.max(hit.count, 3);
+    } else {
+      this.playTapCounts.push({ x, y, count: 3 });
     }
   }
 
@@ -2008,7 +2772,7 @@ export class AdHandler {
     /* 情形 2：记住过位置但这一帧没看到 → 点页面让它重新出现再点 */
     if (this.learnedPlayPoint && !this.playTapDoomed(this.learnedPlayPoint.x, this.learnedPlayPoint.y)) {
       const point = this.learnedPlayPoint;
-      this.deps.logger.info("ad", "按记下的位置：点页面让它出现，再点 Google Play", point);
+      this.deps.logger.info("ad", "按记下的位置：点页面让它出现，确认位置再点 Google Play", point);
       if (!(await this.fastTap(pageX, pageY, "点页面露出 Google Play"))) {
         return "aborted";
       }
@@ -2016,10 +2780,31 @@ export class AdHandler {
       if (!(await this.deps.humanPause(350))) {
         return "aborted";
       }
-      if (!(await this.fastTap(point.x, point.y, "点左上角 Google Play"))) {
+      /**
+       * ══ 真机实测（2026-12-23 16:24 ShopBack，用户截图取证）══
+       * 旧代码这里直接盲点记过的旧位——可旧位是像素识别器在海报
+       * 图形上的假命中 (388,374)，真徽标（白底黑字黑三角，四种
+       * 样式识别器全不匹配）亮起来时程序正忙着盲点假位，用户
+       * 「看到它出现两遍却没被点」。
+       * 改为：点页面后先截一帧确认——像素找到就用新位置，像素
+       * 落空问一次视觉（样式无关），都没看到才退回盲点旧位。
+       * 截图往返 ~1.5s 仍在徽标 2~3s 显示窗口内；视觉读的也是
+       * 这一帧，徽标哪怕回复时已灭，坐标照样能用。
+       */
+      let target = point;
+      const shot = await this.grabImage();
+      if (shot) {
+        const found =
+          this.locatePlay(shot) ?? (await this.locatePlayWithVision(shot));
+        if (found) {
+          target = found;
+          this.learnedPlayPoint = found;
+        }
+      }
+      if (!(await this.fastTap(target.x, target.y, "点左上角 Google Play"))) {
         return "aborted";
       }
-      this.recordPlayTap(point.x, point.y);
+      this.recordPlayTap(target.x, target.y);
       this.revealCycles += 1;
       this.playTappedAt = Date.now();
       this.stats.usedGooglePlay = true;
@@ -2040,6 +2825,15 @@ export class AdHandler {
     let shot = await this.grabImage();
     let found = shot ? this.locatePlay(shot) : null;
     /**
+     * 第一帧像素落空就立刻问视觉模型，不等第二帧。
+     * 徽标只亮 2~3 秒，第一帧（点页面后 ~1.5s）是它在屏概率最高的
+     * 时刻；第二帧（~4s）时它往往已经灭了（2026-12-23 实测：
+     * 视觉两次都吃的是第二帧，全答没找到）。
+     */
+    if (!found && shot) {
+      found = await this.locatePlayWithVision(shot);
+    }
+    /**
      * 徽标只亮 2~3 秒（真机实测 2026-12-22，Rapidata 视频广告）。
      * 第一帧 adb 截图往返可能 1~2 秒，正好错过。没抓到时
      * 不等下一轮（那要 6~10 秒），立即再抓一帧——
@@ -2049,8 +2843,24 @@ export class AdHandler {
       shot = (await this.grabImage()) ?? shot;
       found = shot ? this.locatePlay(shot) : null;
     }
+    /**
+     * 像素识别器全是按样式写的（暗底/白底/蓝条），平台换皮肤就集体失灵。
+     * 连续落空时把当前帧交给视觉模型读「Google Play」文字定位
+     * （样式无关，每支广告限 3 次）。
+     */
+    if (!found && shot) {
+      found = await this.locatePlayWithVision(shot);
+    }
     if (!found) {
-      this.revealCycles += 1;
+      /**
+       * ══ 真机实测（2026-12-23 15:04 ShopBack）══
+       * 旧代码这里也给 revealCycles +1：4 轮「截图找空」把 5 次配额
+       * 全烧光，第 5 轮好不容易看到徽标点了一次之后，唤醒闸和
+       * 早检闸（都要求 revealCycles < 5）同时关死——徽标一直亮在
+       * 屏幕上（用户调试截图取证）却再也没被点第二下，干到超时。
+       * 配额只该记「真点了几下 Play」；搜索失败不占额度，
+       * 反复点同一个假位置由 playTapDoomed（3 次拉黑）兜底。
+       */
       this.deps.logger.info("ad", "这一帧没有看到 Google Play", { cycle: this.revealCycles });
       return "wait";
     }
@@ -2123,6 +2933,11 @@ export class AdHandler {
         this.countdownClear = 0;
         return "countdown";
       }
+      /** 奖励锁定期内，模型报的顶部叉先不点（点下去只会再弹挽留弹窗） */
+      if (hit.kind === "close" && Date.now() < this.retentionHoldUntil && hit.y < image.height * 0.28) {
+        this.deps.logger.info("ad", "奖励锁定期内，暂不点模型报的顶部叉", { x: hit.x, y: hit.y });
+        return "wait";
+      }
       const tapped = await this.tapChecked(hit.x, hit.y, hit.kind === "play", "模型指出的按钮", hit.kind);
       return tapped === "same" ? "wait" : tapped;
     }
@@ -2144,20 +2959,32 @@ export class AdHandler {
     const bottomH = Math.round(image.height * 0.2);
     const top = cropImage(image, 0, topY, image.width, topH);
     const bottom = cropImage(image, 0, bottomY, image.width, bottomH);
-    const topFactor = top.width > 520 ? Math.ceil(top.width / 520) : 1;
-    const bottomFactor = bottom.width > 520 ? Math.ceil(bottom.width / 520) : 1;
-    const topSmall = downscaleImage(top, topFactor);
-    const bottomSmall = downscaleImage(bottom, bottomFactor);
-
-    const hit = await this.deps.aiLook(encodePngRgba(topSmall), encodePngRgba(bottomSmall));
+    /**
+     * ══ 真机实测（2026-12-23 ShopBack 广告，用户截图取证）══
+     * 之前把带图缩到 520 宽再送模型，回来还按缩放因子放大坐标。
+     * 模型经常无视送图的实际尺寸、按整屏原图分辨率回坐标——
+     * 日志里模型明明找到了目标（约 917,339），被 ×3 换算成
+     * x=2745（屏宽才 1236），触发「点到画面中间」闸整个丢弃，
+     * 第 3 层两次都白问，最后判超时重启。
+     * 改为**原分辨率送图**：小叉不再被缩糊，坐标无需换算；
+     * 越界只夹回带内并记日志，不再放大。
+     */
+    const hit = await this.deps.aiLook(encodePngRgba(top), encodePngRgba(bottom));
     if (!hit) {
       return null;
     }
     const crop = hit.region === "bottom" ? bottom : top;
-    const small = hit.region === "bottom" ? bottomSmall : topSmall;
     const originY = hit.region === "bottom" ? bottomY : topY;
-    const x = Math.round((hit.x / Math.max(1, small.width)) * crop.width);
-    const y = Math.round(originY + (hit.y / Math.max(1, small.height)) * crop.height);
+    const x = Math.min(crop.width - 1, Math.max(0, Math.round(hit.x)));
+    const localY = Math.min(crop.height - 1, Math.max(0, Math.round(hit.y)));
+    if (x !== Math.round(hit.x) || localY !== Math.round(hit.y)) {
+      this.deps.logger.info("ad", "模型坐标越界，已夹回带内", {
+        raw: `${hit.x},${hit.y}`,
+        fixed: `${x},${localY}`,
+        band: `${crop.width}x${crop.height}`,
+      });
+    }
+    const y = originY + localY;
     if (y > image.height * 0.32 && y < image.height * 0.68) {
       this.deps.logger.warn("ad", "模型点到了画面中间，忽略", { x, y });
       return null;
@@ -2238,6 +3065,26 @@ export class AdHandler {
       return "acted";
     }
 
+    /**
+     * ══ 真机实测（2026-12-24 轮盘第 1 支 klook，用户截图取证）══
+     * 视频才播 23.6 秒，两层采样都没命中就判「未知广告」重启了。
+     * 视频广告的叉 / Play 徽标要播完才出现，23 秒时"找不到"是常态，
+     * 不是异常。60 秒前一律继续轮询等待；60 秒后仍一无所获，
+     * 才按「未知广告」提前放弃（预算耗尽则按超时处理）。
+     *
+     * 见过倒计时的广告永远走等待：那是明确在播的正常广告，
+     * 等满预算按「广告超时卡住」判，不是「未知广告」——
+     * ad-budget 既有契约「倒计时永不走完 → 预算边界判超时」必须保住。
+     */
+    if (elapsedMs < TIMING.unknownAdGiveUpMs || this.sawCountdown) {
+      this.deps.logger.info("ad", "还没找到关闭入口，但广告可能没播完，继续等", {
+        elapsedMs,
+        giveUpAtMs: TIMING.unknownAdGiveUpMs,
+        sawCountdown: this.sawCountdown,
+      });
+      return "wait";
+    }
+
     this.deps.logger.warn("ad", "已知样式都没匹配上，也没有任何关闭控件", {
       elapsedMs,
       visionMisses: this.visionMisses,
@@ -2305,6 +3152,23 @@ export class AdHandler {
       if (kind === "close" || label.includes("关闭") || label.includes("角落")) {
         this.failedClosePoints.push({ x, y });
       }
+      /**
+       * kind=play 点出去 = 这个 Play 位是假的，立刻拉黑（同
+       * returnIfLeftApp 里的逻辑；这里覆盖模型层报 play 坐标的路径）。
+       */
+      if (kind === "play") {
+        this.deps.logger.warn("ad", "点 Play 后跳出了应用，拉黑这个 Play 假点", {
+          point: `${x},${y}`,
+        });
+        this.doomPlayTap(x, y);
+        if (
+          this.learnedPlayPoint &&
+          Math.abs(this.learnedPlayPoint.x - x) < 90 &&
+          Math.abs(this.learnedPlayPoint.y - y) < 90
+        ) {
+          this.learnedPlayPoint = null;
+        }
+      }
       return "wait";
     }
 
@@ -2348,7 +3212,26 @@ export class AdHandler {
       if (kind === "close" || label.includes("关闭") || label.includes("角落")) {
         this.failedClosePoints.push({ x, y });
       }
+      // kind=play 在上面已提前 return，这里到不了 Play 路径
       return "wait";
+    }
+    /**
+     * ══ 真机实测的误判（2026-12-23 15:25 星星广告第 3 轮，用户截图取证）══
+     * 形状层把 ShopBack 海报底部的花纹打成 0.78 分关闭叉 (999,2432)。
+     * 点下去广告素材换了段、画面变了，UI 树 dump 恰好抓到中间态、
+     * 没有广告容器特征 → 按树判定「关闭成功」，可前台还压着
+     * AppLovinFullscreenImmersiveActivity，手机明明还在广告里。
+     * 主循环的 adShowingFrom 以 Activity 为主判据，这道终判却只看树。
+     * 宣布关闭前必须再查一遍前台：命中广告 Activity 就继续处理。
+     */
+    const endDesc = await this.deps.driver
+      .getForegroundWindowDescription(this.deps.serial)
+      .catch(() => "");
+    if (AD_ACTIVITY_PATTERN.test(endDesc)) {
+      this.deps.logger.info("ad", "UI 树看着关了，但前台仍是广告 Activity，没有关闭", {
+        window: endDesc.slice(-60),
+      });
+      return "acted";
     }
     return "closed";
   }
@@ -2508,7 +3391,13 @@ export class AdHandler {
    * @returns true 表示这轮做了动作，主循环下一轮再找关闭按钮
    */
   private async tryInstallSheetClose(nodes: UiNode[]): Promise<boolean> {
-    if (!isPlayInstallSheet(nodes) || this.sheetCloseAttempts >= 4) {
+    /**
+     * 盲点上限 4 → 2（2026-12-23 14:51 真机）：这支 ShopBack 连点
+     * 4 次全空，每次含等待约 6 秒，白烧 24 秒；广告右上角的叉
+     * 其实一直可见可直接点。两次不中就不再猜浮层坐标，
+     * 把时间让给截图层找叉。
+     */
+    if (!isPlayInstallSheet(nodes) || this.sheetCloseAttempts >= 2) {
       return false;
     }
 
@@ -2545,7 +3434,7 @@ export class AdHandler {
    * 只在预算前段等；再往后左下角的深色亮点多半是游戏画面在动。
    */
   private countdownInCorner(image: RgbaImage, elapsedMs: number): boolean {
-    if (elapsedMs >= TIMING.countdownWaitUntilMs) {
+    if (elapsedMs >= this.countdownWaitLimit()) {
       return false;
     }
     if (!bottomLeftCountdown(image)) {

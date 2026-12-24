@@ -142,6 +142,17 @@ export interface RouletteSkillDeps {
     png: Buffer,
     screen: { width: number; height: number },
   ) => Promise<{ x: number; y: number; reason: string } | null>;
+  /** 视觉模型找「Google Play」按钮（像素识别器换皮肤失灵时的样式无关兜底） */
+  aiPlayLocate?: (
+    png: Buffer,
+    screen: { width: number; height: number },
+  ) => Promise<{ x: number; y: number; reason: string } | null>;
+  /** 整屏截图 + 候选文案 → 视觉模型给按钮中心坐标（挽留弹窗找「继续观看」用） */
+  aiLocateText?: (
+    png: Buffer,
+    keywords: string[],
+    screen: { width: number; height: number },
+  ) => Promise<{ x: number; y: number; reason: string } | null>;
   /** 进度回调 */
   onProgress?: (event: RouletteProgress) => void;
 }
@@ -237,6 +248,8 @@ export class RouletteSkill {
       ...(this.deps.aiDecide ? { aiDecide: this.deps.aiDecide } : {}),
       ...(this.deps.aiLook ? { aiLook: this.deps.aiLook } : {}),
       ...(this.deps.aiQuiz ? { aiQuiz: this.deps.aiQuiz } : {}),
+      ...(this.deps.aiPlayLocate ? { aiPlayLocate: this.deps.aiPlayLocate } : {}),
+      ...(this.deps.aiLocateText ? { aiLocateText: this.deps.aiLocateText } : {}),
       onStatus: (message) => this.emit("prepare", 0, maxSpins, message),
     });
     if (cleared === "aborted") {
@@ -516,6 +529,8 @@ export class RouletteSkill {
       ...(this.deps.aiDecide ? { aiDecide: this.deps.aiDecide } : {}),
       ...(this.deps.aiLook ? { aiLook: this.deps.aiLook } : {}),
       ...(this.deps.aiQuiz ? { aiQuiz: this.deps.aiQuiz } : {}),
+      ...(this.deps.aiPlayLocate ? { aiPlayLocate: this.deps.aiPlayLocate } : {}),
+      ...(this.deps.aiLocateText ? { aiLocateText: this.deps.aiLocateText } : {}),
       onStatus: (message) => this.emit("open", 0, MAX_SPINS_PER_RUN, message),
     });
     if (cleared === "aborted") {
@@ -1005,6 +1020,13 @@ export class RouletteSkill {
     return recoverHome(
       {
         foregroundPackage: () => this.deps.driver.getForegroundPackage(this.deps.serial).catch(() => null),
+        bringToFront: () => this.deps.driver.bringAppToFront(this.deps.serial, "com.nwz.ichampclient"),
+        forceStopForeign: (foreign) => this.deps.driver.forceStopApp(this.deps.serial, foreign),
+        restartApp: async () => {
+          await this.deps.driver.forceStopApp(this.deps.serial, "com.nwz.ichampclient");
+          await new Promise((r) => setTimeout(r, 1_200));
+          await this.deps.driver.launchApp(this.deps.serial, "com.nwz.ichampclient");
+        },
         screenshot: this.deps.screenshot,
         humanTap: this.deps.humanTap,
         humanPause: this.deps.humanPause,
@@ -1080,6 +1102,8 @@ export class RouletteSkill {
       ...(this.deps.aiDecide ? { aiDecide: this.deps.aiDecide } : {}),
       ...(this.deps.aiLook ? { aiLook: this.deps.aiLook } : {}),
       ...(this.deps.aiQuiz ? { aiQuiz: this.deps.aiQuiz } : {}),
+      ...(this.deps.aiPlayLocate ? { aiPlayLocate: this.deps.aiPlayLocate } : {}),
+      ...(this.deps.aiLocateText ? { aiLocateText: this.deps.aiLocateText } : {}),
       onStatus: (message) => this.emit("ad", spin, total, message),
     });
 

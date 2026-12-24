@@ -662,6 +662,15 @@ async function bootstrap(): Promise<void> {
 }
 
 /**
+ * stdout/stderr 管道断裂（EPIPE）保护。
+ * 开发态由外层 shell 后台拉起时，shell 退出后写控制台会以 EPIPE
+ * 形式抛成未捕获异常（2026-12-23 死循环弹框事故）。挂上 error 监听
+ * 后 Node 不再抛异常，日志仍正常写盘。
+ */
+process.stdout.on("error", () => {});
+process.stderr.on("error", () => {});
+
+/**
  * 全局异常兜底。
  * 主进程未捕获异常会导致整个程序崩溃且用户什么都看不到，
  * 这里统一捕获、记日志，并尽量给用户一个提示。
@@ -670,9 +679,13 @@ process.on("uncaughtException", (error) => {
   try {
     getLogger().error("process", "主进程未捕获异常", undefined, error);
   } catch {
-    // 日志系统本身可能未初始化，回落到控制台
-    // eslint-disable-next-line no-console
-    console.error(error);
+    // 日志系统本身可能未初始化，回落到控制台；控制台管道也可能断（EPIPE），一并吞掉
+    try {
+      // eslint-disable-next-line no-console
+      console.error(error);
+    } catch {
+      // 忽略
+    }
   }
 
   // 弹窗提示用户，避免程序无声消失
@@ -691,8 +704,12 @@ process.on("unhandledRejection", (reason) => {
   try {
     getLogger().error("process", "未处理的 Promise 拒绝", undefined, reason);
   } catch {
-    // eslint-disable-next-line no-console
-    console.error(reason);
+    try {
+      // eslint-disable-next-line no-console
+      console.error(reason);
+    } catch {
+      // 忽略
+    }
   }
 });
 

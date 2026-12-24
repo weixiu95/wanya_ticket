@@ -1438,13 +1438,43 @@ button:disabled {
   gap: var(--space-3);
 }
 
-/* 任务结束原因徽标：文案较长，限宽省略，完整内容看 title */
+/*
+ * 任务结束原因徽标：文案较长，限宽省略，悬停出完整内容 tip。
+ * 用户反馈（2026-12-23）：长文案被拦腰截断看不清。
+ * 注意 .badge 是 inline-flex，text-overflow:ellipsis 对 flex 容器
+ * 不生效（文字直接裁掉不出省略号），这里必须改回 inline-block。
+ * 原生 title 悬停 ~1 秒才出且样式不可控，改用 ::after 自定义 tip。
+ */
 .flow-reason {
+  position: relative;
+  display: inline-block;
   max-width: 240px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+.flow-reason:hover::after {
+  content: attr(data-full);
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 40;
+  width: max-content;
+  max-width: 300px;
+  white-space: normal;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius-md);
+  background: #fffdf8;
+  color: var(--text-primary);
+  font-size: var(--text-xs);
+  font-weight: 400;
+  line-height: 1.5;
+  text-align: left;
+  box-shadow: 0 4px 14px rgba(90, 60, 20, 0.18);
+  pointer-events: none;
 }
 
 .flow-name {

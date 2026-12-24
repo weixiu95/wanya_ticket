@@ -45,6 +45,17 @@ const COOLDOWN_PATTERN = /連續觀看|连续观看|獎勵影片|奖励影片|�
 const RETRY_COUNTDOWN_PATTERN = /重\s*[試试][\s:：]{0,4}(\d{1,3})\s*秒/;
 
 /**
+ * 小游戏页按钮冷却：「距離下一條廣告還有12秒」（N 不固定，是倒计时）。
+ *
+ * ══ 真机实测（2026-12-23 17:21，用户截图取证）══
+ * 看完一条小游戏广告后，「观看广告获取游戏券」按钮整颗变成灰的，
+ * 文字换成「距離下一條廣告還有N秒」。旧识别器没有这条文案，
+ * findTicketWatchRow 找不到入口 → 直接判「可能今日已看完」放弃，
+ * 其实等 N 秒就能继续看。简繁都覆盖（下一條/下一条、還有/还有）。
+ */
+const NEXT_AD_COUNTDOWN_PATTERN = /下一[条條][广廣]告[^0-9]{0,4}(\d{1,3})\s*秒/;
+
+/**
  * 今天的广告额度用完。
  * 简体、繁体都认。必须带「没有更多」或「今天…没有…广告」，
  * 不能把「无法连续观看」认成额度用完。
@@ -95,6 +106,14 @@ export function readAdCooldown(nodes: UiNode[]): AdCooldown | null {
   if (retry?.[1]) {
     // 秒数以界面此刻显示的数字为准，每次随机变化都要重新读
     const parsed = Number(retry[1]);
+    const seconds = parsed === 0 ? 1 : parsed >= 1 && parsed <= 600 ? parsed : 15;
+    return { seconds, confirm: null };
+  }
+
+  // 小游戏页按钮冷却：「距離下一條廣告還有N秒」，同样没有弹窗，等够秒数再点
+  const nextAd = blob.match(NEXT_AD_COUNTDOWN_PATTERN);
+  if (nextAd?.[1]) {
+    const parsed = Number(nextAd[1]);
     const seconds = parsed === 0 ? 1 : parsed >= 1 && parsed <= 600 ? parsed : 15;
     return { seconds, confirm: null };
   }

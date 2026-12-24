@@ -59,7 +59,7 @@ const FLOW_STEPS: Array<{
   {
     id: "idolchamp.game-ticket",
     name: "获取游戏券",
-    description: "首页「小游戲」里点「观看广告获取游戏券」，每看一条充 1 张，每日上限 10 次",
+    description: "首页「小游戲」里点「观看广告获取游戏券」，每看一条充 1 张",
     estimatedTime: "约 8 分钟",
   },
   {
@@ -178,11 +178,11 @@ function FlowTrack({
                       队列流到下一个任务也不会跑到下一个标题那里。
                     */}
                     {note ? (
-                      <span className="badge badge--warning flow-reason" title={note}>
+                      <span className="badge badge--warning flow-reason" title={note} data-full={note}>
                         {note.replace(/^备注：/, "").replace(/，这一阶段结束$/, "")}
                       </span>
                     ) : reason ? (
-                      <span className="badge badge--warning flow-reason" title={reason}>
+                      <span className="badge badge--warning flow-reason" title={reason} data-full={reason}>
                         {reason}
                       </span>
                     ) : (
@@ -369,7 +369,14 @@ export function TaskPanel({
         />
 
         {/* 错误提示 */}
-        {task.lastResult?.notice && !busy && (
+        {/*
+          「提前完成」横幅只在任务自然结束时显示。
+          用户反馈（2026-12-23）：手动停止时，队列里前一个节点
+          留下的 notice（如「黄色星星不足 5 颗」）也被渲染成
+          「提前完成」，与实际的停止原因完全对不上。
+          被停止/出错时不显示这条，真实原因由结果横幅与节点徽标体现。
+        */}
+        {task.lastResult?.notice && !busy && !task.lastResult.aborted && !task.lastResult.errorMessage && (
           <div className="hint hint--info" style={{ marginTop: "var(--space-4)" }}>
             <span className="hint-icon" aria-hidden="true">
               ✓
@@ -407,13 +414,25 @@ export function TaskPanel({
             <div className="hint-content">
               <p className="hint-title">
                 本次完成 {task.lastResult.completed} 次
-                {task.lastResult.heartsGained > 0 && `，获得 ${task.lastResult.heartsGained} 颗心`}
+                {/*
+                  奖励按类型显示（用户反馈 2026-12-23）：
+                  轮盘=颗心、星星广告=颗黄星、游戏券=张游戏券，
+                  不再把所有 gained 一律写成「颗心」。
+                  旧数据没有 rewardSummary 时回退到 heartsGained。
+                */}
+                {task.lastResult.rewardSummary && task.lastResult.rewardSummary.length > 0
+                  ? `，获得 ${task.lastResult.rewardSummary
+                      .map((r) => `${r.amount} ${r.unit}`)
+                      .join("、")}`
+                  : task.lastResult.heartsGained > 0 && `，获得 ${task.lastResult.heartsGained} 颗心`}
                 {task.lastResult.aborted && "（已手动停止）"}
               </p>
               <p className="hint-detail">
-                {task.lastResult.completed === 0
-                  ? "这次没有完成任何一次抽奖，可前往配置专区查看日志了解原因。"
-                  : "详细过程可在日志目录中查看。"}
+                {task.lastResult.aborted
+                  ? "这次任务被你手动停止了，已完成的次数和奖励如上；详细过程可在日志目录中查看。"
+                  : task.lastResult.completed === 0
+                    ? "这次没有完成任何一次任务，可前往配置专区查看日志了解原因。"
+                    : "详细过程可在日志目录中查看。"}
               </p>
             </div>
           </div>

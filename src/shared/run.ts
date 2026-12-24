@@ -63,6 +63,13 @@ export type RunProgressEvent =
       type: "finished";
       completed: number;
       heartsGained: number;
+      /**
+       * 按奖励类型分组的获得量（用户反馈 2026-12-23：
+       * 轮盘给爱心、星星广告给黄星、游戏券节点给游戏券，
+       * 全部混进 heartsGained 会把「2 张游戏券」显示成「2 颗心」）。
+       * heartsGained 保留，仅统计爱心类奖励，兼容旧数据。
+       */
+      rewardSummary?: Array<{ unit: string; amount: number }>;
       aborted: boolean;
       errorMessage?: string;
       /** 广告看完等原因提前结束，不算失败 */

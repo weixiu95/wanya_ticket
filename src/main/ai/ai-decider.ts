@@ -354,7 +354,7 @@ export async function locateTextWithVision(
   logger: Logger,
 ): Promise<{ x: number; y: number; reason: string } | null> {
   const prompt =
-    `这是一张手机全屏截图。请在图里找文字按钮，目标文案是以下候选之一（简繁/英文等价）：\n` +
+    `这是一张手机截图（可能是屏幕的一部分，按所见即所得处理）。请在图里找文字按钮，目标文案是以下候选之一（简繁/英文等价）：\n` +
     keywords.map((k) => `- ${k}`).join("\n") +
     `\n要求：\n` +
     `1. 只选「可以点的按钮」，不要选轮播图/横幅/宣传语里出现的相同文字。\n` +

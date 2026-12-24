@@ -32,6 +32,18 @@ export const AD_ACTIVITY_PATTERN =
 /** 倒计时还在时不能点跳过。只认角落里的短数字，例如 3、12、3s */
 const COUNTDOWN_TEXT = /^\d{1,3}\s*s?$/i;
 
+/**
+ * 「9s后可获得奖励」这类解锁提示也是倒计时。
+ *
+ * ══ 真机实测（2026-12-24 轮盘第 2 支 MBridge 试玩广告）══
+ * 左上角挂着「9s后可获得奖励」，右上角的叉已经画出来了。
+ * 旧规则只认 ≤6 字符的纯数字，这条 8 字提示不算倒计时，
+ * 形状层照着 0.97 分的叉点了下去——弹出「确认关闭？关闭后
+ * 您将不会获得任何奖励」挽留弹窗。奖励没解锁前点叉只会
+ * 触发挽留弹窗，必须等这条提示走完。
+ */
+const COUNTDOWN_REWARD_TEXT = /^\d{1,3}\s*(?:s|秒).{0,10}(?:获得|獲得|领取|領取|得).{0,6}(?:奖励|獎勵)/i;
+
 /** 「继续」只有出现在顶部或底部时才当跳过，画面中间的继续多半是游戏按钮 */
 const CONTINUE_TEXT = /^(?:继续|繼續|continue)$/i;
 
@@ -75,10 +87,12 @@ function inEndBand(node: UiNode, height: number): boolean {
 export function findCountdownTextNode(nodes: UiNode[], screenHeight: number): UiNode | null {
   for (const node of nodes) {
     const label = `${node.text} ${node.desc}`.trim();
-    if (!COUNTDOWN_TEXT.test(label)) {
+    /** 「N秒后可获得奖励」解锁提示：长文案，但语义就是倒计时 */
+    const rewardHint = hanTest(COUNTDOWN_REWARD_TEXT, label);
+    if (!rewardHint && !COUNTDOWN_TEXT.test(label)) {
       continue;
     }
-    if (label.length > 6 || node.width * node.height > 80_000) {
+    if (!rewardHint && (label.length > 6 || node.width * node.height > 80_000)) {
       continue;
     }
     if (inEndBand(node, screenHeight)) {

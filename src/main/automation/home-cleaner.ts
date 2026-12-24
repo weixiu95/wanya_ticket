@@ -375,6 +375,26 @@ export async function cleanHome(
 export interface RecoverHomeDeps extends HomeCleanDeps {
   /** 当前前台包名，用于确认冷启动后应用是否已回到前台 */
   foregroundPackage: () => Promise<string | null>;
+  /**
+   * 发现前台又离开了目标应用（如跳进应用市场）时重新把它拉回前台。
+   * 可选；不提供时只等待不补救。
+   */
+  bringToFront?: () => Promise<void>;
+  /**
+   * 强杀指定的外部应用（应用市场/浏览器）。
+   * ══ 真机实测（2026-12-24 14:40 星星第 5 支，用户截图取证）══
+   * 广告跳进荣耀应用市场后，重启流程只杀 IdolChamp，市场还活着：
+   * 拉回 IdolChamp → 市场又抢回前台 → 再拉回 → 再抢，界面在
+   * 应用市场和 app 页面来回跳转，40 秒窗口全烧在拉锯上。
+   * 抢占第 2 次起直接把那个前台包 force-stop，终结拉锯。
+   */
+  forceStopForeign?: (pkg: string) => Promise<void>;
+  /**
+   * 彻底冷启动目标应用（force-stop + launch）。
+   * 网络波动时 IdolChamp 首页会挂「抱歉，发生了错误。请再试一次」
+   * 原生弹窗，点蒙层清不掉；用户规则：直接强关再重启。
+   */
+  restartApp?: () => Promise<void>;
   /** 目标包名，默认 IdolChamp */
   packageName?: string;
   /** 最多等多久（毫秒），默认 40 秒 */
@@ -412,6 +432,25 @@ export async function recoverHome(
   let taps = 0;
   let sawApp = false;
   let lastTapAt = -10_000;
+  /**
+   * ══ 真机实测（2026-12-24 轮盘第 2 支，用户截图取证）══
+   * 广告处理器点 Play 假位跳进「荣耀应用市场」，重启流程 force-stop
+   * 只杀 IdolChamp——应用市场还压在前台。recoverHome 看到前台不是
+   * IdolChamp 就干等 40 秒超时，报「重启应用后首页没有恢复」，
+   * 而手机根本没被重新拉起 app。现在发现前台被别的应用占着，
+   * 就调 bringToFront 把 IdolChamp 抬回来（最多 3 次，间隔 ≥5 秒）。
+   */
+  let bringBackTries = 0;
+  let lastBringBackAt = -10_000;
+  /** 前台被哪个外部包占过（次数），用于识别"拉锯"并强杀 */
+  const foreignCounts = new Map<string, number>();
+  /**
+   * ══ 真机实测（2026-12-24 14:40 星星第 5 支，用户截图取证）══
+   * 网络波动让 IdolChamp 首页挂死在「抱歉，发生了错误。请再试一次」
+   * 原生弹窗上，点顶部蒙层完全无效（连点 10 次图标始终 0 个）。
+   * 用户规则：这种页面直接强关 app 再重启。冷启动兜底最多 2 次。
+   */
+  let coldStartTries = 0;
 
   for (;;) {
     if (deps.isStopped()) {
@@ -471,7 +510,94 @@ export async function recoverHome(
             return "aborted";
           }
         }
+        /**
+         * ══ 真机实测（2026-12-24 14:40 星星第 5 支，用户截图取证）══
+         * 网络波动让 IdolChamp 重启后挂死在「抱歉，发生了错误。
+         * 请再试一次」原生弹窗：前台明明是 IdolChamp，可连点
+         * 10 次蒙层任务图标始终 0 个，40 秒窗口全烧完。
+         * 用户规则：这种页面直接强关 app 再重启。
+         * 判据：应用在前台 ≥14 秒、蒙层点了 ≥4 次，图标仍为 0
+         * → 认定首页挂死，冷启动兜底（最多 2 次）。
+         */
+        if (
+          deps.restartApp &&
+          coldStartTries < 2 &&
+          elapsed >= 14_000 &&
+          taps >= 4 &&
+          scan.blobs.length === 0
+        ) {
+          coldStartTries += 1;
+          logger.warn("home", "首页疑似挂死在错误弹窗，强制关闭应用再重启", {
+            try: coldStartTries,
+            elapsedMs: elapsed,
+            taps,
+          });
+          options.onStatus?.("首页疑似卡死，正在强制关闭应用再重启");
+          try {
+            await deps.restartApp();
+          } catch (error) {
+            logger.warn("home", "冷启动失败", {
+              reason: error instanceof Error ? error.message.slice(0, 80) : String(error),
+            });
+          }
+          sawApp = false;
+          stableSince = null;
+          lastTapAt = -10_000;
+          if (!(await deps.humanPause(3_500))) {
+            return "aborted";
+          }
+        }
       }
+    } else if (
+      foreground &&
+      deps.bringToFront &&
+      bringBackTries < 5 &&
+      elapsed - lastBringBackAt >= 5_000
+    ) {
+      /**
+       * 前台被别的应用占着（应用市场/浏览器）：干等没有用，
+       * force-stop 只杀了 IdolChamp，别的应用不会自己退。
+       * 直接把它拉回前台，等下一轮再检查首页。
+       *
+       * ══ 真机实测（2026-12-24 14:40 星星第 5 支，用户截图取证）══
+       * 荣耀应用市场活着并反复抢前台：拉回 IdolChamp → 市场又跳
+       * 到最前 → 再拉回……界面在应用市场和 app 页面来回跳转，
+       * 3 次拉回配额全烧在拉锯上。同一个包第 2 次抢占起，
+       * 直接 force-stop 它，终结拉锯。
+       */
+      bringBackTries += 1;
+      lastBringBackAt = elapsed;
+      const foreignCount = (foreignCounts.get(foreground) ?? 0) + 1;
+      foreignCounts.set(foreground, foreignCount);
+      if (foreignCount >= 2 && deps.forceStopForeign) {
+        logger.warn("home", "同一个应用反复抢占前台，直接强制关闭它", {
+          foreground,
+          times: foreignCount,
+        });
+        options.onStatus?.("检测到其他应用反复抢占，正在强制关闭它");
+        try {
+          await deps.forceStopForeign(foreground);
+        } catch (error) {
+          logger.warn("home", "强制关闭外部应用失败", {
+            reason: error instanceof Error ? error.message.slice(0, 80) : String(error),
+          });
+        }
+      } else {
+        logger.warn("home", "重启后前台被其他应用占用，重新把目标应用拉回前台", {
+          foreground,
+          tries: bringBackTries,
+        });
+        options.onStatus?.("检测到停在其他应用，正在重新打开目标应用");
+      }
+      try {
+        await deps.bringToFront();
+      } catch (error) {
+        logger.warn("home", "拉回前台失败", {
+          reason: error instanceof Error ? error.message.slice(0, 80) : String(error),
+        });
+      }
+      sawApp = false;
+      stableSince = null;
     }
 
     if (elapsed >= maxWaitMs) {

@@ -124,8 +124,8 @@ export class Logger {
   /** 内存环形缓冲，供界面读取 */
   private readonly buffer: LogEntry[] = [];
 
-  /** 是否输出到控制台（开发态开启） */
-  private readonly echoToConsole: boolean;
+  /** 是否输出到控制台（开发态开启）。管道断裂后自动关闭，避免 EPIPE 死循环 */
+  private echoToConsole: boolean;
 
   constructor(logDir: string, echoToConsole = false) {
     this.logDir = logDir;
@@ -181,8 +181,20 @@ export class Logger {
     if (this.echoToConsole) {
       const prefix = `[${toTimeText(now)}][${level.toUpperCase()}][${scope}]`;
       const payload = entry.data ? ` ${JSON.stringify(entry.data)}` : "";
-      // eslint-disable-next-line no-console
-      console.log(`${prefix} ${entry.message}${payload}`);
+      try {
+        // eslint-disable-next-line no-console
+        console.log(`${prefix} ${entry.message}${payload}`);
+      } catch (error) {
+        /**
+         * 开发态用后台任务拉起时，外层 shell 退出会让 stdout 管道断裂，
+         * console.log 抛 EPIPE。若不吞掉，异常会进 uncaughtException →
+         * 再走 logger.error → 再 console.log，形成死循环弹框（2026-12-23 实测）。
+         * 断管不可恢复，直接永久关闭控制台回显，写盘日志不受影响。
+         */
+        if ((error as NodeJS.ErrnoException)?.code === "EPIPE") {
+          this.echoToConsole = false;
+        }
+      }
     }
 
     // 错误级别实时推送到界面，让用户第一时间看到，而不是等他们来翻日志

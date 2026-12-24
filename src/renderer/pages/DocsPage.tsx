@@ -103,7 +103,7 @@ const SECTIONS: Array<{ heading: string; intro?: string; steps?: Step[]; list?: 
       {
         title: "在手机上打开目标 App",
         detail:
-          "例如：打开 IdolChamp 并确认已登录，让它停在首页，且保证首页无任何弹窗。同时请确保手机上的 VPN / 加速器已连接。",
+          "例如：打开 IdolChamp 并确认已登录，让它停在首页，最好无任何弹窗。同时请确保手机上的 VPN / 加速器已连接。优先建议选择韩国、新加坡、香港、日本节点，因为主要给这四类的广告做了规则适配。",
       },
       {
         title: "回到程序，进入对应专区",
@@ -118,6 +118,10 @@ const SECTIONS: Array<{ heading: string; intro?: string; steps?: Step[]; list?: 
         title: "需要中止时点「停止」",
         detail: "程序会在当前动作结束后退出，并把界面还给手机。",
       },
+      {
+        title: "「注意须知」",
+        detail: "程序是通过识别定位来操作，建议提前关闭微信或者QQ这类需要频繁接收消息的软件，避免因为消息弹出遮盖按钮影响识别准确性。",
+      }
     ],
   },
   {

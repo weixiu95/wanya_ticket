@@ -90,7 +90,7 @@ export class GameTicketSkill {
 
   async run(maxRounds = DEFAULT_MAX_ROUNDS): Promise<SkillResult> {
     const { logger, humanPause, isStopped } = this.deps;
-    const result: SkillResult = { completed: 0, gained: 0, aborted: false };
+    const result: SkillResult = { completed: 0, gained: 0, aborted: false, rewardUnit: "张游戏券" };
 
     logger.info("ticket", "开始看广告获取游戏券", { maxRounds });
     this.emit("prepare", 0, maxRounds, "打开小游戏入口");
@@ -264,16 +264,25 @@ export class GameTicketSkill {
         });
         this.emit("reward", round, maxRounds, `已充值 ${claimed} 张游戏券`);
       } else {
+        /**
+         * 用户规则（2026-12-23）：游戏券「关掉没加券」保持回退重打，
+         * 但标记为**重点观察项**——实测游戏广告结束都会刷新领取页，
+         * 若真的捕捉到此分支，说明不是星星那种刷新 bug，日志要写清楚
+         * 便于上报（before.left 为看广告前的剩余券数）。
+         */
         this.noRewardAds += 1;
-        logger.warn("ticket", "广告关掉了但游戏券没有增加，本次不计数", {
+        logger.warn("ticket", "⚠重点观察：广告关掉了但游戏券没有增加，本次回退重打", {
           round,
           noRewardAds: this.noRewardAds,
+          ticketsBeforeLeft: before.left,
         });
         this.emit("reward", round, maxRounds, "广告已结束但未见游戏券增加");
         if (this.noRewardAds >= MAX_NO_REWARD_ADS) {
           result.notice = `连续 ${MAX_NO_REWARD_ADS} 支广告没有发放游戏券，已停止`;
           break;
         }
+        // 用户规则（2026-12-23）：没到账不算看完一轮，轮次回退重打
+        round -= 1;
       }
 
       progress = readTicketProgress(await this.getNodes());
@@ -331,6 +340,8 @@ export class GameTicketSkill {
       ...(this.deps.aiDecide ? { aiDecide: this.deps.aiDecide } : {}),
       ...(this.deps.aiLook ? { aiLook: this.deps.aiLook } : {}),
       ...(this.deps.aiQuiz ? { aiQuiz: this.deps.aiQuiz } : {}),
+      ...(this.deps.aiPlayLocate ? { aiPlayLocate: this.deps.aiPlayLocate } : {}),
+      ...(this.deps.aiLocateText ? { aiLocateText: this.deps.aiLocateText } : {}),
       onStatus: (message) => this.deps.onProgress?.("prepare", 0, 0, message),
     });
     if (cleared === "aborted") {
@@ -506,6 +517,13 @@ export class GameTicketSkill {
       {
         foregroundPackage: () =>
           this.deps.driver.getForegroundPackage(this.deps.serial).catch(() => null),
+        bringToFront: () => this.deps.driver.bringAppToFront(this.deps.serial, "com.nwz.ichampclient"),
+        forceStopForeign: (foreign) => this.deps.driver.forceStopApp(this.deps.serial, foreign),
+        restartApp: async () => {
+          await this.deps.driver.forceStopApp(this.deps.serial, "com.nwz.ichampclient");
+          await new Promise((r) => setTimeout(r, 1_200));
+          await this.deps.driver.launchApp(this.deps.serial, "com.nwz.ichampclient");
+        },
         screenshot,
         humanTap: this.deps.humanTap,
         humanPause: this.deps.humanPause,
@@ -604,6 +622,8 @@ export class GameTicketSkill {
       humanTap: this.deps.humanTap,
       ...(this.deps.aiLook ? { aiLook: this.deps.aiLook } : {}),
       ...(this.deps.aiQuiz ? { aiQuiz: this.deps.aiQuiz } : {}),
+      ...(this.deps.aiPlayLocate ? { aiPlayLocate: this.deps.aiPlayLocate } : {}),
+      ...(this.deps.aiLocateText ? { aiLocateText: this.deps.aiLocateText } : {}),
       onStatus: (message) => this.emit("ad", round, total, message),
     });
     const outcome = await handler.handle();

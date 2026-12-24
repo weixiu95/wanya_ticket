@@ -140,6 +140,7 @@ export class TaskRunner {
   async start(params: StartRunParams): Promise<{
     completed: number;
     heartsGained: number;
+    rewardSummary?: Array<{ unit: string; amount: number }>;
     aborted: boolean;
     errorMessage?: string;
     notice?: string;
@@ -334,6 +335,24 @@ export class TaskRunner {
         : undefined;
 
       /**
+       * 视觉找「Google Play」按钮（样式无关兜底）。
+       * 像素识别器按样式写（暗底/白底/蓝条），平台换皮肤就会漏认；
+       * 复用三层定位的 locateTextWithVision，关键词固定 Google Play。
+       */
+      const aiPlayLocate = this.aiConfig
+        ? async (png: Buffer, screen: { width: number; height: number }) => {
+            if (this.stopRequested) {
+              return null;
+            }
+            const config = this.aiConfig?.load();
+            if (!config) {
+              return null;
+            }
+            return locateTextWithVision(config, png, ["Google Play"], screen, logger);
+          }
+        : undefined;
+
+      /**
        * 三层文字定位的第 3 层：固定按钮文案的视觉模型定位。
        * DOM 打分与截图模板都没命中时，技能层（tapByText）才调到这里。
        */
@@ -391,6 +410,12 @@ export class TaskRunner {
 
       let completed = 0;
       let heartsGained = 0;
+      /**
+       * 按奖励单位分组（用户反馈 2026-12-23）：轮盘的「颗心」、
+       * 星星广告的「颗黄星」、游戏券的「张游戏券」不能再混成一个
+       * 「颗心」显示。heartsGained 只累计爱心类，供旧数据/统计沿用。
+       */
+      const rewards = new Map<string, number>();
       let aborted = false;
       let errorMessage: string | undefined;
       const notices: string[] = [];
@@ -409,6 +434,7 @@ export class TaskRunner {
         ...(aiQuiz ? { aiQuiz } : {}),
         ...(aiAdEntry ? { aiAdEntry } : {}),
         ...(aiLocateText ? { aiLocateText } : {}),
+        ...(aiPlayLocate ? { aiPlayLocate } : {}),
         onProgress,
       };
 
@@ -492,7 +518,13 @@ export class TaskRunner {
 
         const step = await this.runSkill(skillId, params.maxSpins, deps, homePrepared);
         completed += step.completed;
-        heartsGained += step.heartsGained;
+        if (step.heartsGained > 0) {
+          const unit = step.rewardUnit ?? "颗心";
+          rewards.set(unit, (rewards.get(unit) ?? 0) + step.heartsGained);
+          if (unit === "颗心") {
+            heartsGained += step.heartsGained;
+          }
+        }
         if (step.notice) {
           notices.push(`${stepName}：${step.notice}`);
         }
@@ -524,9 +556,11 @@ export class TaskRunner {
         }
       }
 
+      const rewardSummary = [...rewards.entries()].map(([unit, amount]) => ({ unit, amount }));
       const result = {
         completed,
         heartsGained,
+        ...(rewardSummary.length > 0 ? { rewardSummary } : {}),
         aborted,
         ...(errorMessage ? { errorMessage } : {}),
         ...(notices.length > 0 ? { notice: notices.join("；") } : {}),
@@ -539,6 +573,7 @@ export class TaskRunner {
         type: "finished",
         completed: result.completed,
         heartsGained: result.heartsGained,
+        rewardSummary,
         aborted: result.aborted,
         errorMessage: result.errorMessage,
         notice: result.notice,
@@ -547,6 +582,7 @@ export class TaskRunner {
       logger.info("runner", "任务完成", {
         completed: result.completed,
         heartsGained: result.heartsGained,
+        rewardSummary,
         aborted: result.aborted,
         notice: result.notice,
       });
@@ -656,6 +692,7 @@ export class TaskRunner {
   ): Promise<{
     completed: number;
     heartsGained: number;
+    rewardUnit?: string;
     aborted: boolean;
     errorMessage?: string;
     notice?: string;
@@ -675,6 +712,7 @@ export class TaskRunner {
         ...(deps.aiDecide ? { aiDecide: deps.aiDecide } : {}),
         ...(deps.aiLook ? { aiLook: deps.aiLook } : {}),
         ...(deps.aiQuiz ? { aiQuiz: deps.aiQuiz } : {}),
+        ...(deps.aiPlayLocate ? { aiPlayLocate: deps.aiPlayLocate } : {}),
         ...(deps.aiAdEntry ? { aiAdEntry: deps.aiAdEntry } : {}),
         onProgress: (event) => {
           deps.onProgress?.(event.stage, event.current, event.total, event.message);
@@ -684,6 +722,7 @@ export class TaskRunner {
       return {
         completed: outcome.completed,
         heartsGained: outcome.heartsGained,
+        rewardUnit: "颗心",
         aborted: outcome.aborted,
         ...(outcome.errorMessage ? { errorMessage: outcome.errorMessage } : {}),
         ...(outcome.notice ? { notice: outcome.notice } : {}),
@@ -738,6 +777,7 @@ export class TaskRunner {
     return {
       completed: outcome.completed,
       heartsGained: outcome.gained,
+      ...(outcome.rewardUnit ? { rewardUnit: outcome.rewardUnit } : {}),
       aborted: outcome.aborted,
       ...(outcome.errorMessage ? { errorMessage: outcome.errorMessage } : {}),
       ...(outcome.notice ? { notice: outcome.notice } : {}),
