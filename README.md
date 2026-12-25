@@ -193,7 +193,9 @@ resources/             打包用的 adb（由 sync-adb 生成）
 
 清单三源按序回退：jsDelivr CDN → gh-proxy 反代 → GitHub 直连；exe 下载 R2 主源、GitHub 备用，sha256 对所有源统一校验。
 
-首次启用 R2（一次性）：Cloudflare 控制台建桶 → 开 Public Development URL → 创建 Only Upload API Token → 把 Account ID / Access Key / Secret Key 配到环境变量。
+首次启用对象存储镜像（一次性，二选一）：
+- **Cloudflare R2**（出网流量免费，需绑卡/PayPal 验证）：建桶 → 开 Public Development URL → 创建 API Token → 配 `R2_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY / R2_BUCKET / R2_PUBLIC_BASE`。
+- **腾讯云 COS**（微信实名即可，无需银行卡，国内速度最快）：控制台建桶（公有读私有写）→ API 密钥管理建 SecretId/SecretKey → 配 `S3_ACCESS_KEY / S3_SECRET_KEY / S3_BUCKET=桶名-APPID / S3_ENDPOINT=cos.ap-城市.myqcloud.com / S3_STYLE=virtual / S3_REGION / S3_PUBLIC_BASE`。
 
 ---
 

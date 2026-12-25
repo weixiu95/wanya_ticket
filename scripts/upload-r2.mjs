@@ -1,26 +1,31 @@
 /**
- * 上传发版产物到 Cloudflare R2（S3 兼容 API，原生实现零依赖）。
+ * 上传发版产物到对象存储（Cloudflare R2 或腾讯云 COS，S3 兼容 API 原生实现）。
  *
  * ═══════════════════════════════════════════════════════════════════════════
- * 为什么用 R2：几十人规模下 118MB 的 exe 走 GitHub Release 直连，
- * 国内经常断流；R2 出口走 Cloudflare CDN，国内可达性好，且
- * **出网流量免费**（这是它相对 S3/OSS 的决定性优势）。
+ * 为什么用对象存储镜像：几十人规模下 118MB 的 exe 走 GitHub Release，
+ * 国内实测直连 22s 零字节、gh-proxy 大文件断流——只有自建可达源才稳。
+ * R2 出网流量免费但要绑卡；腾讯云 COS 微信实名即可、国内速度最快。
+ * 两家都兼容 S3 SigV4，本脚本一套通吃。
  *
- * 前置（一次性，见 README「发布流程」）：
- *   1. dash.cloudflare.com → R2 Object Storage → 创建桶（如 wanya）
- *   2. 桶设置里开启 Public Development URL（或绑定自有域名），
- *      得到 https://xxxx.r2.dev 前缀 → 这就是清单里的 R2 直链前缀
- *   3. R2 → Manage R2 API Tokens → 创建 Only Upload 令牌
- *      → 记下 Access Key ID / Secret Access Key / Account ID
+ * 环境变量（凭据只从环境读，绝不写进代码或提交仓库）：
+ *   通用：
+ *     S3_ACCESS_KEY / S3_SECRET_KEY   必填
+ *     S3_STYLE      virtual|path      默认 virtual
+ *     S3_PUBLIC_BASE                  公开访问前缀，用于打印直链
+ *   Cloudflare R2：
+ *     S3_ENDPOINT   <ACCOUNT_ID>.s3.auto.cloudflarestorage.com（style=path）
+ *     S3_BUCKET     桶名，如 wanya
+ *     S3_REGION     auto
+ *   腾讯云 COS：
+ *     S3_ENDPOINT   cos.ap-<城市>.myqcloud.com（style=virtual）
+ *     S3_BUCKET     <桶名>-<APPID>，如 wanya-1250000000
+ *     S3_REGION     ap-guangzhou（与桶一致）
+ *     S3_PUBLIC_BASE https://<bucket>-<appid>.cos.<region>.myqcloud.com
  *
- * 凭据只从环境变量读，绝不写进代码或提交到仓库：
- *   $env:R2_ACCOUNT_ID="..."
- *   $env:R2_ACCESS_KEY_ID="..."
- *   $env:R2_SECRET_ACCESS_KEY="..."
- *   $env:R2_BUCKET="wanya"
+ * 兼容旧命名：R2_ACCOUNT_ID 等仍可用作 R2 快捷配置。
  *
  * 用法：
- *   node scripts/upload-r2.mjs --exe pkg-out3/wanyaAuto.exe --manifest update/latest.json
+ *   node scripts/upload-r2.mjs --exe pkg-out4/wanyaAuto.exe --manifest update/latest.json
  *
  * 说明：118MB 用单次 PUT 足够（S3 单 PUT 上限 5GB），无需分片。
  * 上传成功后脚本会 HEAD 校验对象大小，防止「传了一半显示成功」。
@@ -130,10 +135,11 @@ function signRequest({ method, host, path, payloadHash, accessKey, secretKey, re
 /** 发起一次签名请求，返回 { status, headers }（响应体排空） */
 function s3Request(cfg, method, key, body) {
   return new Promise((resolvePromise, reject) => {
-    // R2 的 S3 兼容端点（注意不是 amazonaws.com）：
-    // https://<ACCOUNT_ID>.s3.<region>.cloudflarestorage.com/<bucket>/<key>
-    const host = `${cfg.accountId}.s3.${cfg.region}.cloudflarestorage.com`;
-    const path = `/${cfg.bucket}/${key.split("/").map(uriEncode).join("/")}`;
+    const encodedKey = key.split("/").map(uriEncode).join("/");
+    // virtual 风格（COS/R2 均可）：host 含桶名，path 只有 key；
+    // path 风格：host 是端点，path 前缀 /bucket/key。
+    const host = cfg.style === "virtual" ? `${cfg.bucket}.${cfg.endpoint}` : cfg.endpoint;
+    const path = cfg.style === "virtual" ? `/${encodedKey}` : `/${cfg.bucket}/${encodedKey}`;
     const payloadHash = body
       ? createHash("sha256").update(body).digest("hex")
       : createHash("sha256").update("").digest("hex");
@@ -176,21 +182,29 @@ function s3Request(cfg, method, key, body) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
 
+  /**
+   * 配置解析：优先读通用 S3_* 变量；未设置时回落 R2_* 旧命名并自动
+   * 拼出 R2 端点（accountId → <id>.s3.auto.cloudflarestorage.com，path 风格）。
+   */
+  const r2AccountId = process.env.R2_ACCOUNT_ID || "";
   const cfg = {
-    accountId: process.env.R2_ACCOUNT_ID,
-    accessKey: process.env.R2_ACCESS_KEY_ID,
-    secretKey: process.env.R2_SECRET_ACCESS_KEY,
-    bucket: process.env.R2_BUCKET || "wanya",
-    region: process.env.R2_REGION || "auto",
-    // 桶的公开访问前缀（Public Development URL 或自有域名），仅用于打印预览链接
-    publicBase: process.env.R2_PUBLIC_BASE || "",
+    accessKey: process.env.S3_ACCESS_KEY || process.env.R2_ACCESS_KEY_ID || "",
+    secretKey: process.env.S3_SECRET_KEY || process.env.R2_SECRET_ACCESS_KEY || "",
+    bucket: process.env.S3_BUCKET || process.env.R2_BUCKET || "wanya",
+    region: process.env.S3_REGION || process.env.R2_REGION || "auto",
+    endpoint: process.env.S3_ENDPOINT || (r2AccountId ? `${r2AccountId}.s3.auto.cloudflarestorage.com` : ""),
+    style: process.env.S3_STYLE || (process.env.S3_ENDPOINT ? "virtual" : "path"),
+    // 桶的公开访问前缀（R2 的 r2.dev 或 COS 的公开读域名），用于打印直链
+    publicBase: process.env.S3_PUBLIC_BASE || process.env.R2_PUBLIC_BASE || "",
   };
-  for (const name of ["accountId", "accessKey", "secretKey"]) {
-    if (!cfg[name]) {
-      console.error(`[FAIL] 缺少环境变量 R2_${name.replace(/[A-Z]/g, (c) => `_${c}`).toUpperCase()}`);
-      console.error("       见本文件头部注释的开通与配置步骤。");
-      process.exit(1);
-    }
+  const missing = [];
+  if (!cfg.accessKey) missing.push("S3_ACCESS_KEY");
+  if (!cfg.secretKey) missing.push("S3_SECRET_KEY");
+  if (!cfg.endpoint) missing.push("S3_ENDPOINT（或 R2_ACCOUNT_ID）");
+  if (missing.length > 0) {
+    console.error(`[FAIL] 缺少环境变量：${missing.join(", ")}`);
+    console.error("       见本文件头部注释的 R2 / 腾讯云 COS 两套配置示例。");
+    process.exit(1);
   }
 
   const exePath = resolve(projectRoot, typeof args.exe === "string" ? args.exe : "pkg-out3/wanyaAuto.exe");
@@ -211,7 +225,7 @@ async function main() {
 
   /* ---- 1. 上传 exe ---- */
   const exeBuf = readFileSync(exePath);
-  console.log(`[INFO] 上传 exe（${(exeBuf.length / 1024 / 1024).toFixed(1)} MB）→ r2://${cfg.bucket}/${exeKey}`);
+  console.log(`[INFO] 上传 exe（${(exeBuf.length / 1024 / 1024).toFixed(1)} MB）→ ${cfg.bucket}/${exeKey}`);
   const t0 = Date.now();
   const putExe = await s3Request(cfg, "PUT", exeKey, exeBuf);
   if (putExe.status !== 200) {
@@ -237,11 +251,16 @@ async function main() {
     console.error(`[FAIL] 清单上传失败 HTTP ${putManifest.status}`);
     process.exit(1);
   }
-  console.log(`[OK] 清单已上传 → r2://${cfg.bucket}/${manifestKey}`);
+  console.log(`[OK] 清单已上传 → ${cfg.bucket}/${manifestKey}`);
 
   console.log("");
-  console.log(`[DONE] R2 发布完成：v${version}`);
-  console.log(`       exe 直链预览：${cfg.publicBase ?? "(设置 R2_PUBLIC_BASE 后显示)"}/${exeKey}`);
+  console.log(`[DONE] 对象存储发布完成：v${version}`);
+  if (cfg.publicBase) {
+    console.log(`       exe 直链：${cfg.publicBase.replace(/\/$/, "")}/${exeKey}`);
+    console.log(`       清单直链：${cfg.publicBase.replace(/\/$/, "")}/${manifestKey}`);
+  } else {
+    console.log("       （设置 S3_PUBLIC_BASE 后可打印直链预览）");
+  }
 }
 
 main().catch((error) => {
