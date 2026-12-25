@@ -102,6 +102,8 @@ export const HUMAN_TAP_PRESS_MAX_MS = 140;
  * 注意：jsDelivr 路径里的 @main 是分支名；若主分支改名需同步更新。
  */
 export const UPDATE_MANIFEST_URLS = [
+  // 腾讯云 COS：国内满速可达、不受 GitHub 链路波动影响，放第一优先
+  "https://wanya-1467416867.cos.ap-guangzhou.myqcloud.com/update/latest.json",
   "https://cdn.jsdelivr.net/gh/weixiu95/wanya_ticket@main/update/latest.json",
   "https://gh-proxy.com/https://github.com/weixiu95/wanya_ticket/releases/latest/download/latest.json",
   "https://github.com/weixiu95/wanya_ticket/releases/latest/download/latest.json",

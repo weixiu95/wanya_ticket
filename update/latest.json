@@ -1,13 +1,13 @@
 {
-  "version": "1.0.9",
-  "url": "https://wanya-1467416867.cos.ap-guangzhou.myqcloud.com/releases/1.0.9/wanyaAuto.exe",
+  "version": "1.0.10",
+  "url": "https://wanya-1467416867.cos.ap-guangzhou.myqcloud.com/releases/1.0.10/wanyaAuto.exe",
   "mirrors": [
     "https://github.com/weixiu95/wanya_ticket/releases/latest/download/wanyaAuto.exe"
   ],
-  "sha256": "f0736351efd8d0818154fe71cc08031fdb974d1ff603e1ef44284c82a3f64ce4",
-  "size": 124432341,
-  "publishedAt": "2026-12-25T04:11:31.363Z",
-  "notes": "v1.0.9：移除机型引导冗余提示；程序运行中每30分钟自动检查更新，挂机也能收到强制更新弹窗",
+  "sha256": "d6d6c28377898fa02ed7f05b01b51d1b90d81d7613f8f02d05ae6b5b28fae673",
+  "size": 124417499,
+  "publishedAt": "2026-12-25T04:32:11.572Z",
+  "notes": "v1.0.10：更新清单主源切换腾讯云，检查更新全程无需梯子",
   "force": true,
   "fallbackUrl": "https://github.com/weixiu95/wanya_ticket/releases"
 }

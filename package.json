@@ -1,7 +1,7 @@
 {
   "name": "wanya-auto",
   "productName": "wanyaAuto",
-  "version": "1.0.9",
+  "version": "1.0.10",
   "description": "完雅投票自动化助手 - 通过 ADB 驱动安卓设备完成看广告攒心等重复操作",
   "main": "dist/main/index.js",
   "private": true,
