@@ -20,7 +20,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -84,10 +84,35 @@ function main() {
   const size = statSync(exePath).size;
   const sha256 = sha256Of(exePath);
 
+  /**
+   * R2 镜像直链（可选，强烈建议提供）。
+   *
+   * 提供后清单变成：
+   *   url     = R2 直链（国内下载主源）
+   *   mirrors = [GitHub Release 直链]（备用源，R2 挂了仍能更新）
+   * 未提供时保持旧行为：url = --url，无 mirrors。
+   * 注意无论哪个源，sha256 都是同一份——镜像内容不符客户端装不上。
+   */
+  const r2Url = typeof args["r2-url"] === "string" ? args["r2-url"].trim() : "";
+  const primaryUrl = /^https?:\/\//i.test(r2Url) ? r2Url : args.url;
+  const mirrors =
+    /^https?:\/\//i.test(r2Url) && r2Url !== args.url ? [args.url] : [];
+
+  /**
+   * 额外备用源（--mirror 可重复传）：
+   * 典型用法是塞 gh-proxy 加速站，R2 还没建好时也能有国内可用的下载源。
+   */
+  for (const m of [].concat(args.mirror ?? [])) {
+    if (typeof m === "string" && /^https?:\/\//i.test(m.trim()) && m.trim() !== primaryUrl) {
+      mirrors.push(m.trim());
+    }
+  }
+
   /* ---- 组装清单 ---- */
   const manifest = {
     version,
-    url: args.url,
+    url: primaryUrl,
+    ...(mirrors.length > 0 ? { mirrors } : {}),
     sha256,
     size,
     publishedAt: new Date().toISOString(),
@@ -112,14 +137,35 @@ function main() {
   const outPath = resolve(projectRoot, "release", "latest.json");
   writeFileSync(outPath, JSON.stringify(manifest, null, 2), "utf8");
 
+  /**
+   * 仓库内同步一份 update/latest.json（此目录要入库！）。
+   *
+   * 客户端清单候选的第一优先级是 jsDelivr CDN：
+   *   https://cdn.jsdelivr.net/gh/<owner>/<repo>@main/update/latest.json
+   * jsDelivr 读的是 git 仓库文件，所以发版时把这份文件 commit+push 上去，
+   * 国内用户走 CDN 秒级命中，完全不碰 github.com。
+   * release/ 目录被 gitignore（构建产物），故单独开 update/ 目录放清单。
+   */
+  const repoOutDir = resolve(projectRoot, "update");
+  mkdirSync(repoOutDir, { recursive: true });
+  const repoOutPath = resolve(repoOutDir, "latest.json");
+  writeFileSync(repoOutPath, JSON.stringify(manifest, null, 2), "utf8");
+
   console.log("[DONE] 已生成版本清单");
   console.log(`  文件   : ${outPath}`);
+  console.log(`  仓库副本: ${repoOutPath}（必须 commit+push，jsDelivr 源读它）`);
   console.log(`  版本   : ${version}`);
   console.log(`  大小   : ${(size / 1024 / 1024).toFixed(2)} MB`);
   console.log(`  SHA256 : ${sha256}`);
-  console.log(`  下载   : ${args.url}`);
+  console.log(`  主下载 : ${manifest.url}`);
+  if (mirrors.length > 0) {
+    console.log(`  备用源 : ${mirrors.join(", ")}`);
+  }
   console.log("");
-  console.log("下一步：把 release/wanyaAuto.exe 与 release/latest.json 上传到同一目录。");
+  console.log("下一步：");
+  console.log("  1. git add update/latest.json && git commit && git push   ← jsDelivr 清单生效");
+  console.log("  2. 把 exe 与 latest.json 传到 R2（node scripts/upload-r2.mjs）");
+  console.log("  3. 把 exe 与 latest.json 传到 GitHub Release（gh release create）");
 }
 
 main();

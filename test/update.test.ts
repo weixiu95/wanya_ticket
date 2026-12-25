@@ -228,4 +228,49 @@ test("壳版本过旧时判定不兼容", () => {
   assert.equal(isShellCompatible("0.9.9", "1.0.0"), false);
 });
 
+/* -------------------------------------------------------------------------- */
+/*                        用例 5：mirrors 备用源解析                            */
+/* -------------------------------------------------------------------------- */
+
+test("mirrors 合法地址按序保留", () => {
+  const r = parseManifest(
+    validManifest({
+      mirrors: ["https://mirror.r2.dev/wanyaAuto.exe", "https://gh-proxy.com/https://github.com/a/b"],
+    }),
+  );
+  assert.equal(r.ok, true);
+  if (r.ok) {
+    assert.equal(r.manifest.mirrors?.length, 2);
+    assert.equal(r.manifest.mirrors?.[0], "https://mirror.r2.dev/wanyaAuto.exe");
+  }
+});
+
+test("mirrors 中的非法协议条目被丢弃（file:// 绝不能进下载器）", () => {
+  const r = parseManifest(
+    validManifest({ mirrors: ["file:///C:/evil.exe", "https://good.example/a.exe", "javascript:alert(1)"] }),
+  );
+  assert.equal(r.ok, true);
+  if (r.ok) {
+    assert.equal(r.manifest.mirrors?.length, 1);
+    assert.equal(r.manifest.mirrors?.[0], "https://good.example/a.exe");
+  }
+});
+
+test("mirrors 类型全非法时视为未提供，不影响整体解析", () => {
+  const r = parseManifest(validManifest({ mirrors: "not-an-array" }));
+  assert.equal(r.ok, true);
+  if (r.ok) {
+    assert.equal(r.manifest.mirrors, undefined);
+  }
+});
+
+test("mirrors 数量封顶 8 个，防止坏清单塞爆回退循环", () => {
+  const many = Array.from({ length: 20 }, (_, i) => `https://m${i}.example/a.exe`);
+  const r = parseManifest(validManifest({ mirrors: many }));
+  assert.equal(r.ok, true);
+  if (r.ok) {
+    assert.equal(r.manifest.mirrors?.length, 8);
+  }
+});
+
 void suite.run();

@@ -166,6 +166,37 @@ resources/             打包用的 adb（由 sync-adb 生成）
 
 ---
 
+## 发布流程（每次发版照做）
+
+分发采用「GitHub Release + Cloudflare R2 镜像 + jsDelivr 清单」三源，国内用户无需梯子。
+
+1. **改版本号**：`package.json` 的 `version`（如 1.0.8）。
+2. **打包**：`npm run package`（或输出到指定目录：`npx electron-builder --win -c.directories.output=pkg-outN`）。
+3. **生成清单**：
+   ```
+   node scripts/make-manifest.mjs \
+     --url https://github.com/weixiu95/wanya_ticket/releases/latest/download/wanyaAuto.exe \
+     --r2-url https://<你的桶>.<子域>.r2.dev/releases/1.0.8/wanyaAuto.exe \
+     --file pkg-outN/wanyaAuto.exe \
+     --notes "本版说明"
+   ```
+   产物：`release/latest.json` + 仓库内 `update/latest.json`（后者必须入库，jsDelivr 读它）。
+4. **推清单到仓库**：`git add update/latest.json && git commit && git push`。
+5. **传 R2**（需先配好环境变量，见 scripts/upload-r2.mjs 头部注释）：
+   ```
+   node scripts/upload-r2.mjs --exe pkg-outN/wanyaAuto.exe --manifest update/latest.json
+   ```
+6. **发 GitHub Release**：
+   ```
+   gh release create v1.0.8 pkg-outN/wanyaAuto.exe release/latest.json --title "wanyaAuto v1.0.8"
+   ```
+
+清单三源按序回退：jsDelivr CDN → gh-proxy 反代 → GitHub 直连；exe 下载 R2 主源、GitHub 备用，sha256 对所有源统一校验。
+
+首次启用 R2（一次性）：Cloudflare 控制台建桶 → 开 Public Development URL → 创建 Only Upload API Token → 把 Account ID / Access Key / Secret Key 配到环境变量。
+
+---
+
 ## 安全与限制
 
 - adb 命令按参数数组执行，不拼接 shell 字符串。

@@ -30,6 +30,14 @@ export interface UpdateManifest {
   version: string;
   /** 载荷 zip 的直链 */
   url: string;
+  /**
+   * 载荷备用下载地址（按优先级排序，主 url 失败后依次尝试）。
+   *
+   * 用途：国内直连 GitHub Release 大文件经常断流，发布脚本会把
+   * Cloudflare R2 等国内可达的镜像放在最前面。每个地址都必须
+   * 指向同一份文件——sha256 校验对所有源统一生效，镜像被篡改也装不上。
+   */
+  mirrors?: string[];
   /** 载荷 zip 的 SHA-256（小写十六进制），下载后必须逐字节校验 */
   sha256: string;
   /** 载荷 zip 体积（字节），用于进度显示与下载前预估 */
@@ -157,11 +165,33 @@ export function parseManifest(raw: unknown): ManifestResult {
     }
   }
 
+  /**
+   * mirrors 同样逐个过协议校验，规则与 url 一致：
+   * 非法条目直接丢弃（宁可少一个备用源，也不能让 file:// 混进下载器）。
+   */
+  const mirrors: string[] = [];
+  if (Array.isArray(obj.mirrors)) {
+    for (const m of obj.mirrors.slice(0, 8)) {
+      if (typeof m !== "string") {
+        continue;
+      }
+      try {
+        const mu = new URL(m.trim());
+        if (ALLOWED_PROTOCOLS.has(mu.protocol)) {
+          mirrors.push(mu.toString());
+        }
+      } catch {
+        // 非法地址忽略
+      }
+    }
+  }
+
   return {
     ok: true,
     manifest: {
       version: normalizedVersion,
       url: parsedUrl.toString(),
+      mirrors: mirrors.length > 0 ? mirrors : undefined,
       sha256: normalizedSha,
       size,
       notes,

@@ -22,7 +22,7 @@ import {
   APP_INTERNAL_NAME,
   ADB_SERVER_PORT,
 } from "../shared/constants";
-import { resolveManifestUrl, resolvePayloadArgVersion } from "./core/update-origin";
+import { resolveManifestUrls, resolvePayloadArgVersion } from "./core/update-origin";
 import { resolveAppVersion } from "./core/app-meta";
 import { TaskRunner } from "./automation/task-runner";
 import { closeDatabase, initDatabase } from "./core/db";
@@ -489,7 +489,7 @@ async function bootstrap(): Promise<void> {
    *    退出成本最低，不会留下半开的界面或占用的 adb 端口。
    */
   updater = new UpdateService({
-    manifestUrl: resolveManifestUrl(),
+    manifestUrls: resolveManifestUrls(),
     currentVersion: appVersion,
     currentExePath: process.execPath,
     userDataDir: appPaths.userData,

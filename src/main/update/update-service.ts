@@ -26,15 +26,24 @@ import {
   type UpdatePhase,
   type UpdateState,
 } from "../../shared/update";
-import { downloadFile, verifySha256 } from "./downloader";
+import { downloadFile, verifySha256, type DownloadResult } from "./downloader";
 import { PayloadManager } from "./payload-manager";
+
+/** 取 URL 的域名部分用于日志（避免整条长链接刷屏，也不泄露带 token 的查询串） */
+function shortHost(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).host;
+  } catch {
+    return rawUrl.slice(0, 40);
+  }
+}
 
 export type { UpdatePhase, UpdateState };
 
 /** 更新服务依赖 */
 export interface UpdateServiceDeps {
-  /** 远程清单地址；为空表示未配置（开发态） */
-  manifestUrl: string;
+  /** 远程清单候选地址（按优先级）；空数组表示未配置（开发态） */
+  manifestUrls: string[];
   /** 当前版本 */
   currentVersion: string;
   /** 当前进程的可执行文件路径 */
@@ -55,8 +64,8 @@ export interface UpdateServiceDeps {
   relaunch: (exePath: string, version: string) => void;
 }
 
-/** 检查清单的网络超时 */
-const MANIFEST_TIMEOUT_MS = 8_000;
+/** 检查清单的网络超时（多源回退下单源给足 15s，避免国内慢链路被误判为无更新） */
+const MANIFEST_TIMEOUT_MS = 15_000;
 
 /**
  * 更新服务。
@@ -108,10 +117,10 @@ export class UpdateService {
    * @returns 是否发现新版本
    */
   async check(): Promise<boolean> {
-    const { manifestUrl, currentVersion, logger } = this.deps;
+    const { manifestUrls, currentVersion, logger } = this.deps;
 
     // 未配置更新源：开发态或自建分发场景，直接跳过
-    if (!manifestUrl) {
+    if (manifestUrls.length === 0) {
       logger.info("update", "未配置更新源，跳过版本检查");
       this.setState({ phase: "disabled" });
       return false;
@@ -119,27 +128,48 @@ export class UpdateService {
 
     this.setState({ phase: "checking" });
 
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), MANIFEST_TIMEOUT_MS);
-
-      let response: Response;
+    /* ---- 多源拉清单：任一源成功即停止 ----
+     * 国内直连 github.com 经常超时，清单拉不到会被按「无更新」静默处理，
+     * 用户就收不到强制更新弹窗。因此按候选顺序逐个尝试（jsDelivr →
+     * gh-proxy → GitHub 直连），全部失败才按无更新放行。 */
+    let raw: unknown = null;
+    let hitUrl = "";
+    const failures: string[] = [];
+    for (const manifestUrl of manifestUrls) {
       try {
-        response = await fetch(manifestUrl, {
-          signal: controller.signal,
-          headers: { "User-Agent": "wanyaAuto-updater/1.0", Accept: "application/json" },
-        });
-      } finally {
-        clearTimeout(timer);
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), MANIFEST_TIMEOUT_MS);
+        try {
+          const response = await fetch(manifestUrl, {
+            signal: controller.signal,
+            headers: { "User-Agent": "wanyaAuto-updater/1.0", Accept: "application/json" },
+          });
+          if (!response.ok) {
+            failures.push(`${shortHost(manifestUrl)} HTTP ${response.status}`);
+            continue;
+          }
+          raw = await response.json();
+        } finally {
+          clearTimeout(timer);
+        }
+        hitUrl = manifestUrl;
+        break;
+      } catch (error) {
+        failures.push(`${shortHost(manifestUrl)} ${error instanceof Error ? error.message.slice(0, 60) : String(error)}`);
       }
+    }
 
-      if (!response.ok) {
-        logger.warn("update", "版本检查失败：服务器返回异常状态", { status: response.status });
-        this.setState({ phase: "up-to-date" });
-        return false;
-      }
+    if (raw === null) {
+      // 所有源都失败：网络问题不应阻断启动，按无更新放行
+      logger.warn("update", "版本检查异常（所有清单源均失败），按无更新处理", {
+        sources: failures,
+      });
+      this.setState({ phase: "up-to-date" });
+      return false;
+    }
 
-      const raw = (await response.json()) as unknown;
+    try {
+      logger.info("update", "清单命中源", { source: shortHost(hitUrl) });
       const result = parseManifest(raw);
 
       if (!result.ok) {
@@ -227,25 +257,54 @@ export class UpdateService {
       this.abortController = new AbortController();
       this.setState({ phase: "downloading", percent: 0, receivedBytes: 0 });
 
-      const download = await downloadFile({
-        url: manifest.url,
-        destination: tempFile,
-        signal: this.abortController.signal,
-        onProgress: (progress) => {
-          this.setState({
-            phase: "downloading",
-            percent: progress.percent,
-            receivedBytes: progress.received,
-            totalBytes: progress.total || manifest.size,
-          });
-        },
-      });
+      /**
+       * 多源下载：主地址失败后依次尝试 mirrors（如 Cloudflare R2 镜像）。
+       * 每个源下完都必须过同一份 sha256——镜像内容不符直接换源或报错，
+       * 绝不允许「某个源下完就直接装」。取消信号贯穿所有源，
+       * 用户点「退出」时正在试的源也会立即中断。
+       */
+      const candidateUrls = [manifest.url, ...(manifest.mirrors ?? [])].filter(
+        (u, i, arr) => arr.indexOf(u) === i,
+      );
+      let download: DownloadResult | null = null;
+      const downloadFailures: string[] = [];
+      for (const candidateUrl of candidateUrls) {
+        download = await downloadFile({
+          url: candidateUrl,
+          destination: tempFile,
+          signal: this.abortController.signal,
+          onProgress: (progress) => {
+            this.setState({
+              phase: "downloading",
+              percent: progress.percent,
+              receivedBytes: progress.received,
+              totalBytes: progress.total || manifest.size,
+            });
+          },
+        });
+        if (download.ok) {
+          if (candidateUrl !== manifest.url) {
+            logger.info("update", "主源失败，已从备用源下载成功", {
+              source: shortHost(candidateUrl),
+            });
+          }
+          break;
+        }
+        downloadFailures.push(`${shortHost(candidateUrl)} ${download.reason}`);
+        // 用户主动取消：不再尝试其它源
+        if (this.abortController.signal.aborted) {
+          break;
+        }
+      }
 
-      if (!download.ok) {
-        logger.error("update", "下载失败", { reason: download.reason });
+      if (!download || !download.ok) {
+        logger.error("update", "下载失败", {
+          reason: download?.reason ?? "无结果",
+          sources: downloadFailures,
+        });
         this.setState({
           phase: "failed",
-          error: `下载失败：${download.reason}`,
+          error: `下载失败：${download?.reason ?? "所有源均不可用"}`,
           // 关键：失败必须给出路，不能把人锁死
           fallbackUrl: manifest.fallbackUrl,
         });

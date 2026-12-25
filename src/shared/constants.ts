@@ -84,36 +84,31 @@ export const HUMAN_TAP_PRESS_MAX_MS = 140;
 /* -------------------------------------------------------------------------- */
 
 /**
- * 远程版本清单地址。
+ * 远程版本清单候选地址（按优先级从高到低依次尝试）。
  *
- * 指向托管在自有域名上的 latest.json，内容形如：
- *   { "version": "1.0.2", "url": "https://.../wanyaAuto.exe",
- *     "sha256": "...", "notes": "...", "fallbackUrl": "https://github.com/..." }
+ * 为什么要多源：国内直连 github.com 经常超时，而「查清单」失败会被
+ * 客户端按「无更新」静默处理——用户就永远收不到强制更新弹窗
+ * （2026-12-25 v1.0.7 发布后实测复现）。三条链路各有分工：
  *
- * 为什么留空字符串而不是填一个假的地址：
- * 空的语义是「未配置更新源」→ 更新服务进入 disabled 阶段、界面不显示任何更新 UI。
- * 若填假地址，每次启动都会真的发一次网络请求、超时 8 秒后静默失败，
- * 既浪费用户时间又会在日志里刷一堆无意义的告警。
+ *   1. jsDelivr CDN —— 读仓库里提交的 update/latest.json。
+ *      CDN 在国内可达性最好，且发版只需 git push，无需额外上传。
+ *   2. gh-proxy.com —— GitHub Release 资产的第三方加速反代，
+ *      兜住「jsDelivr CDN 缓存了旧版」或「仓库文件未同步」的情况。
+ *   3. github.com 直连 —— 最后手段，挂了梯子或前两级都失效时仍可用。
  *
- * 上线前把这里改成真实地址即可，其余代码无需改动。
+ * 任一源返回的清单都必须过 sha256 校验下载物，所以「源不可信」
+ * 最多导致拿不到更新，不会导致装上坏包。
+ *
+ * 注意：jsDelivr 路径里的 @main 是分支名；若主分支改名需同步更新。
  */
-/**
- * 远程版本清单地址（GitHub Releases）。
- *
- * 用 `releases/latest/download/` 这个固定路径，好处是不需要为每个版本改代码：
- * 发布新 Release 后该 URL 永远指向最新版本，客户端无需知道具体版本号。
- *
- * 发布时需要在 Release 里上传两个附件：
- *   latest.json     ← 由 npm run manifest 生成
- *   wanyaAuto.exe   ← electron-builder 产出
- *
- * ⚠ 国内访问 GitHub 可能较慢或不稳定。若用户反馈更新失败，
- * 可把此地址换到自有域名（只需改这一个常量）：
- *   https://你的域名/wanyaAuto/latest.json
- * 下载地址与兜底地址都在 latest.json 内，因此换域名无需改代码。
- */
-export const UPDATE_MANIFEST_URL =
-  "https://github.com/weixiu95/wanya_ticket/releases/latest/download/latest.json";
+export const UPDATE_MANIFEST_URLS = [
+  "https://cdn.jsdelivr.net/gh/weixiu95/wanya_ticket@main/update/latest.json",
+  "https://gh-proxy.com/https://github.com/weixiu95/wanya_ticket/releases/latest/download/latest.json",
+  "https://github.com/weixiu95/wanya_ticket/releases/latest/download/latest.json",
+];
+
+/** 兼容保留：主清单地址（取候选列表最后一个 = GitHub 直连） */
+export const UPDATE_MANIFEST_URL = UPDATE_MANIFEST_URLS[UPDATE_MANIFEST_URLS.length - 1];
 
 /** 更新失败时引导用户手动下载的默认地址（清单未提供 fallbackUrl 时使用） */
 export const UPDATE_FALLBACK_URL = "https://github.com/weixiu95/wanya_ticket/releases";

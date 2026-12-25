@@ -9,12 +9,12 @@
 
 import semver from "semver";
 import { PAYLOAD_VERSION_ARG } from "../../shared/update";
-import { UPDATE_MANIFEST_URL } from "../../shared/constants";
+import { UPDATE_MANIFEST_URLS } from "../../shared/constants";
 
 /**
- * 解析实际使用的版本清单地址。
+ * 解析实际使用的版本清单候选地址列表（按优先级）。
  *
- * 优先级：环境变量 WANYA_UPDATE_URL > 内置常量 UPDATE_MANIFEST_URL。
+ * 优先级：环境变量 WANYA_UPDATE_URL（单源强制） > 内置候选列表。
  *
  * 为什么需要环境变量覆盖：
  * 没有它就无法真实测试强制更新链路——只能改源码再改回来，
@@ -24,15 +24,16 @@ import { UPDATE_MANIFEST_URL } from "../../shared/constants";
  *   npm start
  *
  * 就能完整验证「发现新版 → 弹窗 → 下载 → 校验 → 失败兜底」全流程。
+ * 环境变量指定时只试这一个源（测试语义：要精确打到本地假服务器）。
  *
- * @returns 清单地址；未配置时为空字符串（触发 disabled 阶段）
+ * @returns 清单地址列表；环境变量与内置都为空时返回空数组（disabled 阶段）
  */
-export function resolveManifestUrl(): string {
+export function resolveManifestUrls(): string[] {
   const fromEnv = process.env.WANYA_UPDATE_URL;
   if (typeof fromEnv === "string" && fromEnv.trim() !== "") {
-    return fromEnv.trim();
+    return [fromEnv.trim()];
   }
-  return UPDATE_MANIFEST_URL;
+  return UPDATE_MANIFEST_URLS.filter((u) => typeof u === "string" && u.trim() !== "");
 }
 
 /**
