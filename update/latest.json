@@ -1,13 +1,13 @@
 {
-  "version": "1.0.13",
-  "url": "https://wanya-1467416867.cos.ap-guangzhou.myqcloud.com/releases/1.0.13/wanyaAuto.exe",
+  "version": "1.0.14",
+  "url": "https://wanya-1467416867.cos.ap-guangzhou.myqcloud.com/releases/1.0.14/wanyaAuto.exe",
   "mirrors": [
-    "https://github.com/weixiu95/wanya_ticket/releases/download/v1.0.13/wanyaAuto.exe"
+    "https://github.com/weixiu95/wanya_ticket/releases/download/v1.0.14/wanyaAuto.exe"
   ],
-  "sha256": "9591088307f012ac7908e492e91a81785a63f536106533e8cf82556042162dd3",
-  "size": 124410000,
-  "publishedAt": "2026-12-25T08:11:08.784Z",
-  "notes": "v1.0.13：机型引导文案修订；含 1.0.12 的广告识别与更新链路修复",
+  "sha256": "b5e028089016fb6f41bc59d3db2897c1bb73372b6d03589ca69d5804c8dbc6c7",
+  "size": 124435264,
+  "publishedAt": "2026-12-25T10:02:37.445Z",
+  "notes": "v1.0.14：广告不足重试走满五档不再提前放弃；Meta跳过按钮不再一次误判拉黑；小米点击被拒时给出开开关指引",
   "force": true,
   "fallbackUrl": "https://github.com/weixiu95/wanya_ticket/releases"
 }
