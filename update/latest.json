@@ -1,13 +1,13 @@
 {
-  "version": "1.0.10",
-  "url": "https://wanya-1467416867.cos.ap-guangzhou.myqcloud.com/releases/1.0.10/wanyaAuto.exe",
+  "version": "1.0.11",
+  "url": "https://wanya-1467416867.cos.ap-guangzhou.myqcloud.com/releases/1.0.11/wanyaAuto.exe",
   "mirrors": [
-    "https://github.com/weixiu95/wanya_ticket/releases/latest/download/wanyaAuto.exe"
+    "https://github.com/weixiu95/wanya_ticket/releases/download/v1.0.11/wanyaAuto.exe"
   ],
-  "sha256": "d6d6c28377898fa02ed7f05b01b51d1b90d81d7613f8f02d05ae6b5b28fae673",
-  "size": 124417499,
-  "publishedAt": "2026-12-25T04:32:11.572Z",
-  "notes": "v1.0.10：更新清单主源切换腾讯云，检查更新全程无需梯子",
+  "sha256": "b97a9c7cf97a9b2f554da9d28c5ca9d52b87cc417720c26ca2fd0a0549a63ebd",
+  "size": 124420901,
+  "publishedAt": "2026-12-25T06:21:04.853Z",
+  "notes": "v1.0.11：修复广告误判超时——假叉对不再空转、假Play点击5次无效果即熄火；开机自动检查更新",
   "force": true,
   "fallbackUrl": "https://github.com/weixiu95/wanya_ticket/releases"
 }
