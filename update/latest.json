@@ -1,13 +1,13 @@
 {
-  "version": "1.0.11",
-  "url": "https://wanya-1467416867.cos.ap-guangzhou.myqcloud.com/releases/1.0.11/wanyaAuto.exe",
+  "version": "1.0.12",
+  "url": "https://wanya-1467416867.cos.ap-guangzhou.myqcloud.com/releases/1.0.12/wanyaAuto.exe",
   "mirrors": [
-    "https://github.com/weixiu95/wanya_ticket/releases/download/v1.0.11/wanyaAuto.exe"
+    "https://github.com/weixiu95/wanya_ticket/releases/download/v1.0.12/wanyaAuto.exe"
   ],
-  "sha256": "b97a9c7cf97a9b2f554da9d28c5ca9d52b87cc417720c26ca2fd0a0549a63ebd",
-  "size": 124420901,
-  "publishedAt": "2026-12-25T06:21:04.853Z",
-  "notes": "v1.0.11：修复广告误判超时——假叉对不再空转、假Play点击5次无效果即熄火；开机自动检查更新",
+  "sha256": "aff73027d5dedf5ff8b37b1e3f2474307262de5c12076373932f3285c4b318cc",
+  "size": 124423544,
+  "publishedAt": "2026-12-25T07:35:04.726Z",
+  "notes": "v1.0.12：修复Meta等未收录广告SDK看不见广告导致的误超时；更新重启链路重构，杀软环境也能正常完成更新",
   "force": true,
   "fallbackUrl": "https://github.com/weixiu95/wanya_ticket/releases"
 }
