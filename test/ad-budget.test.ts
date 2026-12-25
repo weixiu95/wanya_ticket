@@ -584,4 +584,67 @@ test("当帧上部有可见关闭叉：先点叉，绝不点屏幕中央唤醒 P
   }
 });
 
+/**
+ * 画一张「同高度对称双叉」的假广告截图（240×520）。
+ *
+ * 复刻 2026-12-25 13:52 ShopBack 安装弹窗：海报上画着一对装饰 X，
+ * 形状层各打 0.8 分左右——(40,60) 与 (200,60) 关于屏幕中线镜像。
+ * 真 SDK 关闭叉永远只有一颗；成对对称 = 素材装饰，必须整对作废。
+ */
+function decoyCrossShot(): Buffer {
+  const W = 240;
+  const H = 520;
+  const data = new Uint8Array(W * H * 4);
+  for (let i = 0; i < W * H; i += 1) {
+    data[i * 4] = 20;
+    data[i * 4 + 1] = 20;
+    data[i * 4 + 2] = 24;
+    data[i * 4 + 3] = 255;
+  }
+  const put = (x: number, y: number): void => {
+    const i = (y * W + x) * 4;
+    data[i] = 255;
+    data[i + 1] = 255;
+    data[i + 2] = 255;
+  };
+  const drawX = (cx: number, cy: number): void => {
+    for (let d = -9; d <= 9; d += 1) {
+      put(cx + d, cy + d);
+      put(cx + d, cy + d + 1);
+      put(cx + d, cy - d);
+      put(cx + d, cy - d + 1);
+    }
+  };
+  drawX(40, 60);
+  drawX(200, 60);
+  return encodePngRgba({ width: W, height: H, data });
+}
+
+/**
+ * 契约（2026-12-25 13:52 轮盘第 1 支 ShopBack 安装弹窗）：
+ * 同一帧里出现两颗关于屏幕中线镜像的叉（同高度、左右对称）=
+ * 海报装饰图案，整对拉黑，一颗都不许点。
+ * 旧行为：点左叉 changed:false 只拉黑左叉，下一轮选右叉再点，
+ * 加上漂移假 Play，30 秒预算全烧光判超时。
+ */
+suite.test("对称双叉判海报装饰，整对不点", async () => {
+  const h = harness(1_000, AD_XML_NO_CLOSE, 500, decoyCrossShot());
+  try {
+    await h.handler.handle();
+    assert.ok(
+      h.infos.some((i) => i.message.includes("对称双叉")),
+      "必须记下「对称双叉整对跳过」的决策日志",
+    );
+    for (const tap of h.taps) {
+      assert.ok(
+        !(Math.abs(tap.x - 40) <= 30 && Math.abs(tap.y - 60) <= 30) &&
+          !(Math.abs(tap.x - 200) <= 30 && Math.abs(tap.y - 60) <= 30),
+        `不得点击装饰叉位置，实际点在 (${tap.x},${tap.y})`,
+      );
+    }
+  } finally {
+    h.restore();
+  }
+});
+
 void suite.run();
