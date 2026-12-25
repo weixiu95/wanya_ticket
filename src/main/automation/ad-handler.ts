@@ -881,6 +881,19 @@ export class AdHandler {
   /** 已经做过几轮「点页面 → 点 Google Play」 */
   private revealCycles = 0;
 
+  /**
+   * 本支广告内「当 Play 点了」的总次数（不分位置）。
+   *
+   * ══ 真机实测（2026-12-25 13:52 轮盘第 1 支 ShopBack，用户截图取证）══
+   * 像素识别器把安装弹窗海报上的图案认成 Play：(403,337) 点 3 次
+   * 无变化后拉黑，下一帧同一图案被认在 (172,204)——距旧位 231px，
+   * 90px 黑名单半径拦不住「漂移假点」。早检路不受 revealCycles 约束，
+   * 于是无限换位置重试，30 秒预算全烧光。
+   * 真 Play 点中一次叉就出现，轮次自然离开唤醒路径；累计点到 5 次
+   * 还没动静 = 这帧画面里的 Play 全是假的，整支广告放弃像素唤醒路。
+   */
+  private playTapsTotal = 0;
+
   /** 倒计时刚消失，lookAtCorners 下一帧要立刻走唤醒路径 */
   private wakeAfterCountdown = false;
 
@@ -2018,6 +2031,15 @@ export class AdHandler {
         ? earlyPlayPoint
         : null;
     /**
+     * 整支广告累计 5 次 Play 点击仍无效果 = 画面里的 Play 全是海报
+     * 假图案（2026-12-25 ShopBack 漂移假点），早检路整体熄火，
+     * 把预算让给形状层找叉与视觉兜底。
+     */
+    if (seenPlayEarly && this.playTapsTotal >= 5) {
+      this.deps.logger.info("ad", "Play 唤醒累计 5 次无效果，本支广告不再走像素唤醒");
+      seenPlayEarly = null;
+    }
+    /**
      * ══ 真机实测（2026-12-24 15:19 星星第 5 支，用户截图取证）══
      * 像素识别器把海报蓝色卡片认成 Play（497,283），点下去直接跳出
      * 应用；而这类误检最稳的反证是「当帧上部本来就亮着关闭叉」——
@@ -2171,13 +2193,44 @@ export class AdHandler {
      * 海报、按钮条、装饰角都画在下半屏。底部叉必须 ≥0.85 才认，
      * 顶部叉维持 0.7 及格线。
      */
-    const closeCandidates = glyphs.filter(
+    const closeCandidatesRaw = glyphs.filter(
       (g) =>
         g.kind === "close" &&
         g.score >= (g.y >= image.height * 0.78 ? 0.85 : 0.7) &&
         closeHitNearEdge(g.x, g.y, image.width, image.height) &&
         !this.closeAlreadyFailed(g.x, g.y),
     );
+    /**
+     * ══ 真机实测（2026-12-25 13:52 轮盘第 1 支 ShopBack，用户截图取证）══
+     * 安装弹窗蒙层的海报上画着一对装饰 X：close@283,633:0.81 与
+     * close@836,633:0.77——同一高度、关于屏幕中线镜像。真 SDK 关闭叉
+     * 永远只有一颗且在角上；成对对称 = 素材装饰，两颗一起作废。
+     * 不拦的话：点左叉 changed:false 只拉黑左叉，下一轮选右叉再点，
+     * 来回烧掉整段预算。
+     */
+    const isMirrorPair = (a: { x: number; y: number }, b: { x: number; y: number }): boolean =>
+      Math.abs(a.y - b.y) <= 60 && Math.abs(a.x - (image.width - b.x)) <= 140;
+    const decoySet = new Set<{ x: number; y: number }>();
+    for (let i = 0; i < closeCandidatesRaw.length; i += 1) {
+      for (let j = i + 1; j < closeCandidatesRaw.length; j += 1) {
+        const a = closeCandidatesRaw[i];
+        const b = closeCandidatesRaw[j];
+        if (a && b && isMirrorPair(a, b)) {
+          decoySet.add(a);
+          decoySet.add(b);
+        }
+      }
+    }
+    if (decoySet.size > 0) {
+      this.deps.logger.info("ad", "同高度对称双叉，判定为海报装饰，整对跳过", {
+        points: [...decoySet].map((g) => `${g.x},${g.y}`).join(" "),
+      });
+      // 直接记入失败名单，topCloseVisible 等旁路也不会再被这对叉骗
+      for (const g of decoySet) {
+        this.failedClosePoints.push({ x: g.x, y: g.y });
+      }
+    }
+    const closeCandidates = closeCandidatesRaw.filter((g) => !decoySet.has(g));
     const cornerDist = (g: { x: number; y: number }): number => {
       const left = g.x;
       const right = image.width - g.x;
@@ -2683,6 +2736,7 @@ export class AdHandler {
 
   /** 记一次「把这个点当 Play 入口点了」 */
   private recordPlayTap(x: number, y: number): void {
+    this.playTapsTotal += 1;
     const hit = this.playTapCounts.find(
       (p) => Math.abs(p.x - x) < 90 && Math.abs(p.y - y) < 90,
     );
@@ -2745,6 +2799,13 @@ export class AdHandler {
     if (this.outOfBudget()) {
       this.deps.logger.info("ad", "预算已尽，不再唤醒 Google Play", {
         elapsedMs: this.adElapsedMs(Date.now()),
+      });
+      return "skipped";
+    }
+    /** 整支广告累计 5 次 Play 点击无效果 → 像素唤醒路整体熄火 */
+    if (this.playTapsTotal >= 5) {
+      this.deps.logger.info("ad", "Play 唤醒累计 5 次无效果，放弃像素唤醒", {
+        total: this.playTapsTotal,
       });
       return "skipped";
     }
