@@ -91,12 +91,6 @@ export function VendorGuidePanel({ detectedVendor }: VendorGuideProps): React.JS
 
         {guide && (
           <>
-            {/* 高亮该品牌最容易漏掉的那一项，这是降低求助率的关键 */}
-            <p className="tricky-point selectable">
-              <strong>最容易卡住的地方：</strong>
-              {guide.trickyPoint}
-            </p>
-
             <ol className="step-list">
               {guide.steps.map((step, index) => (
                 <li className="step-item" key={`${guide.vendor}-${index}`}>

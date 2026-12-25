@@ -87,6 +87,9 @@ export class UpdateService {
   /** 中止下载用的信号 */
   private abortController: AbortController | null = null;
 
+  /** 运行期轮询定时器（见 startPolling） */
+  private pollTimer: NodeJS.Timeout | null = null;
+
   constructor(deps: UpdateServiceDeps) {
     this.deps = deps;
     this.payloads = new PayloadManager(deps.userDataDir, deps.currentVersion);
@@ -223,6 +226,41 @@ export class UpdateService {
       });
       this.setState({ phase: "up-to-date" });
       return false;
+    }
+  }
+
+  /**
+   * 启动运行期版本轮询。
+   *
+   * 背景：版本检查原本只在启动时跑一次。用户如果常年挂着程序
+   * （本项目典型场景：挂机跑轮盘/星星任务数小时），发布新版后
+   * 他们永远收不到强制更新弹窗，直到下次重启。
+   *
+   * 策略：
+   * - 每 30 分钟重查一次清单（清单仅几 KB，三源回退最坏 ~45s，
+   *   对挂机任务毫无影响）；
+   * - 只在「确认无更新」状态下重查。一旦进入 available/downloading
+   *   等后续阶段就停止轮询，避免覆盖进行中的下载状态；
+   * - 检查自身吞掉所有网络异常，轮询不会因断网崩溃。
+   */
+  startPolling(intervalMs = 30 * 60_000): void {
+    if (this.pollTimer) return;
+    this.pollTimer = setInterval(() => {
+      // 仅当停留在「无更新」时才重查；其他阶段说明弹窗流程已在进行
+      if (this.state.phase !== "up-to-date") return;
+      void this.check().catch(() => {
+        /* check 内部已兜底，这里只防 Promise 未处理拒绝 */
+      });
+    }, intervalMs);
+    // 不阻止进程退出
+    this.pollTimer.unref?.();
+  }
+
+  /** 停止轮询（退出时调用，保持对称性；unref 后其实不停也能退出） */
+  stopPolling(): void {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
     }
   }
 
