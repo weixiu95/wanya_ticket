@@ -1230,6 +1230,6 @@ export const ROULETTE_SKILL_META = {
   id: "idolchamp.roulette",
   name: "轮盘抽奖",
   description: "看广告转轮盘，最多 10 次，随机获得粉色爱心",
-  estimatedTime: "约 8 分钟",
+  estimatedTime: "约 18 分钟",
   packageName: IDOLCHAMP_PACKAGE,
 } as const;

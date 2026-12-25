@@ -42,39 +42,75 @@ const FLOW_STEPS: Array<{
     id: "idolchamp.roulette",
     name: "轮盘抽奖",
     description: "看广告转轮盘，最多 10 次，随机获得粉色爱心",
-    estimatedTime: "约 8 分钟",
+    estimatedTime: "约 18 分钟",
   },
   {
     id: "idolchamp.star-ad",
     name: "星星广告",
     description: "首页右上角商店的「免费」里看视频，每看一个给一颗黄色星星",
-    estimatedTime: "约 5 分钟",
+    estimatedTime: "约 22 分钟",
   },
   {
     id: "idolchamp.donation",
     name: "明星捐赠",
     description: "首页滑到底，进第一个专区，按黄星数量填 5 的倍数并确认",
-    estimatedTime: "约 1 分钟",
+    estimatedTime: "约 2 分钟",
   },
   {
     id: "idolchamp.game-ticket",
     name: "获取游戏券",
     description: "首页「小游戲」里点「观看广告获取游戏券」，每看一条充 1 张",
-    estimatedTime: "约 8 分钟",
+    estimatedTime: "约 16 分钟",
   },
   {
     id: "idolchamp.match-cards",
     name: "小游戏：寻找相同卡片",
     description: "手机操作尚未接入，当前会提示并跳过",
-    estimatedTime: "约 10 分钟",
+    estimatedTime: "约 10 秒（未接入）",
   },
   {
     id: "idolchamp.sit-down",
     name: "小游戏：大家快坐好",
     description: "手机操作尚未接入，当前会提示并跳过",
-    estimatedTime: "约 10 分钟",
+    estimatedTime: "约 10 秒（未接入）",
   },
 ];
+
+/**
+ * 真机实测单轮耗时（秒），2026-12-24 从 dev-console17/18/19 日志统计：
+ * 广告链修复后每条广告完整播完 + 关窗 + 冷却，轮盘 65~114s、
+ * 星星 108s 到账间隔 + 切页 ≈130s、游戏券 ≈95s。
+ * 估算徽标随「运行次数」滑块缩放，不再写死。
+ */
+const PER_ROUND_SEC: Record<string, number> = {
+  "idolchamp.roulette": 105,
+  "idolchamp.star-ad": 130,
+  "idolchamp.game-ticket": 95,
+};
+
+/** 与次数无关的固定耗时（秒）：捐赠单次；未接入的小游戏几秒即跳过 */
+const FIXED_SEC: Record<string, number> = {
+  "idolchamp.donation": 100,
+  "idolchamp.match-cards": 10,
+  "idolchamp.sit-down": 10,
+};
+
+/** 按运行次数生成估算文案 */
+function formatEstimate(skillId: string, spins: number): string | null {
+  const fixed = FIXED_SEC[skillId];
+  if (fixed !== undefined) {
+    return fixed < 60 ? `约 ${fixed} 秒` : `约 ${Math.round(fixed / 60)} 分钟`;
+  }
+  const per = PER_ROUND_SEC[skillId];
+  if (per === undefined) {
+    return null;
+  }
+  const totalSec = per * Math.max(1, spins);
+  if (totalSec < 60) {
+    return `约 ${Math.round(totalSec / 10) * 10} 秒`;
+  }
+  return `约 ${Math.round(totalSec / 60)} 分钟`;
+}
 
 /** 把接口技能并进固定顺序；接口里没有的步骤仍显示在时间线上 */
 function buildFlow(skills: UseTaskRunResult["skills"]): UseTaskRunResult["skills"] {
@@ -109,6 +145,7 @@ function FlowTrack({
   remarks,
   busy,
   running,
+  maxSpins,
   onSelect,
 }: {
   skills: UseTaskRunResult["skills"];
@@ -121,6 +158,8 @@ function FlowTrack({
   remarks: Record<string, string[]>;
   busy: boolean;
   running: boolean;
+  /** 运行次数滑块值，用于按单轮实测耗时动态缩放估算 */
+  maxSpins: number;
   onSelect: (skillId: string) => void;
 }): React.JSX.Element {
   const steps = buildFlow(skills);
@@ -186,7 +225,9 @@ function FlowTrack({
                         {reason}
                       </span>
                     ) : (
-                      <span className="badge badge--neutral">{step.estimatedTime}</span>
+                      <span className="badge badge--neutral">
+                        {formatEstimate(step.id, maxSpins) ?? step.estimatedTime}
+                      </span>
                     )}
                   </span>
                   <span className="flow-desc">{step.description}</span>
@@ -273,6 +314,7 @@ export function TaskPanel({
             remarks={task.remarks}
             busy={busy}
             running={busy}
+            maxSpins={task.maxSpins}
             onSelect={task.selectSkill}
           />
         )}
