@@ -25,9 +25,14 @@ import { hanTest } from "../text/han";
  * 注意 SDK 的**类名前缀常与公司名不同**：Mintegral 的 Activity 叫
  * `com.mbridge.msdk.reward.player.MBRewardVideoActivity`，
  * 只写公司名 Mintegral 匹配不到，必须同时写 mbridge / MBReward。
+ *
+ * 真机实测补充（2026-12-25 小米用户，韩国节点）：Meta Audience Network
+ * 全屏视频广告（左下角 "Ads served by Meta"）播了 60 秒，程序三道检测
+ * 全瞎、误判「无广告」中断——Activity 名形如
+ * `com.facebook.ads.*`，此前未收录。补 `facebook\.ads` / `AudienceNetwork`。
  */
 export const AD_ACTIVITY_PATTERN =
-  /AppLovin|FullscreenActivity|FullScreenWebViewDisplay|unity3d\.ads|Inneractive|Fyber|AdActivity|Interstitial|RewardedVideo|AdPlayer|bigo|CompanionAd|Pangle|TTFullScreen|MTG|IronSource|Vungle|Chartboost|AdColony|Tapjoy|Mintegral|mbridge|MBReward/i;
+  /AppLovin|FullscreenActivity|FullScreenWebViewDisplay|unity3d\.ads|Inneractive|Fyber|AdActivity|Interstitial|RewardedVideo|AdPlayer|bigo|CompanionAd|Pangle|TTFullScreen|MTG|IronSource|Vungle|Chartboost|AdColony|Tapjoy|Mintegral|mbridge|MBReward|facebook\.ads|AudienceNetwork/i;
 
 /** 倒计时还在时不能点跳过。只认角落里的短数字，例如 3、12、3s */
 const COUNTDOWN_TEXT = /^\d{1,3}\s*s?$/i;

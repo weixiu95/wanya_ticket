@@ -326,46 +326,88 @@ function relaunchToPayload(exePath: string, version: string, logger: Logger): vo
   logger.info("update", "准备重启到新载荷", { exePath, version });
 
   /**
-   * 守候脚本：等父进程消失 → 启动新载荷并带上身份参数。
-   *
    * 为什么用命令行参数 `--wanya-payload=<ver>` 而不是环境变量：
    * portable exe 是 NSIS 自解压启动器，它不继承父进程环境变量，
    * 实测会导致版本号丢失 → 新进程误判版本 → 无限重启（每 18 秒一轮）。
    * 命令行参数能被启动器原样转发，是可靠的传递方式。
    */
-  const script = [
-    `$parentPid = ${process.pid}`,
-    "$waited = 0",
-    "while ($waited -lt 300) {",
-    "  $alive = Get-Process -Id $parentPid -ErrorAction SilentlyContinue",
-    "  if (-not $alive) { break }",
-    "  Start-Sleep -Milliseconds 200",
-    "  $waited += 1",
-    "}",
-    // 再多等一拍，确保文件句柄与单实例锁都已释放
-    "Start-Sleep -Milliseconds 400",
-    // 关键：用 -ArgumentList 传身份参数（注意 PowerShell 里逗号是数组分隔）
-    `Start-Process -FilePath '${exePath.replace(/'/g, "''")}' ` +
-      `-ArgumentList '${PAYLOAD_VERSION_ARG}${version}' ` +
-      `-WorkingDirectory '${dirname(exePath).replace(/'/g, "''")}'`,
-  ].join("\n");
+  const arg = `${PAYLOAD_VERSION_ARG}${version}`;
 
+  /**
+   * 主路径：直接 spawn 载荷 exe。
+   *
+   * ══ 真机实测（2026-12-25 v1.0.11 更新闭环）══
+   * 旧方案让 PowerShell 静默守候脚本去拉起新载荷，本机日志显示
+   * 载荷一次都没起来（全天无 isPayload:true），断路器烧掉 active.json
+   * 后回到旧版又弹更新——「更新完成却仍是旧版」的死循环。
+   * 「隐藏 PowerShell 拉起无签名新 exe」正是安全软件（腾讯电脑管家
+   * QQPCRTP 等）行为拦截的典型特征，用户侧无法排查。
+   *
+   * 改为：先释放单实例锁（否则新载荷 requestSingleInstanceLock 失败
+   * 直接退出，这也是旧方案的隐性坑——守候脚本拉起的载荷与本进程
+   * 抢锁），再 detached 直接拉起载荷，本进程随后退出。
+   * 若 spawn 报异步 error（被拦截/文件不可执行），退出前补跑守候脚本兜底。
+   */
+  let childErrored = false;
   try {
-    const encoded = Buffer.from(script, "utf16le").toString("base64");
-    const helper = spawn(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
-      { detached: true, stdio: "ignore", windowsHide: true },
-    );
-    helper.unref();
+    app.releaseSingleInstanceLock();
+    const child = spawn(exePath, [arg], {
+      detached: true,
+      stdio: "ignore",
+      cwd: dirname(exePath),
+    });
+    // spawn 失败（ENOENT/EACCES 等）以异步 error 事件抛出，pid 为 undefined
+    child.once("error", (error) => {
+      childErrored = true;
+      logger.error("update", "直接拉起载荷失败，退出前回退守候脚本", { exePath }, error);
+    });
+    child.unref();
+    if (child.pid !== undefined) {
+      logger.info("update", "已直接拉起新载荷", { pid: child.pid });
+    }
   } catch (error) {
-    logger.error("update", "启动重启辅助进程失败", { exePath }, error);
+    childErrored = true;
+    logger.error("update", "直接拉起载荷异常，回退守候脚本", { exePath }, error);
   }
 
-  // 当前进程退出；辅助进程会等我们消失后再拉起新载荷
+  /** 兜底：守候脚本（旧方案），等父进程消失后再启动新载荷 */
+  const runWatchdog = (): void => {
+    const script = [
+      `$parentPid = ${process.pid}`,
+      "$waited = 0",
+      "while ($waited -lt 300) {",
+      "  $alive = Get-Process -Id $parentPid -ErrorAction SilentlyContinue",
+      "  if (-not $alive) { break }",
+      "  Start-Sleep -Milliseconds 200",
+      "  $waited += 1",
+      "}",
+      // 再多等一拍，确保文件句柄与单实例锁都已释放
+      "Start-Sleep -Milliseconds 400",
+      `Start-Process -FilePath '${exePath.replace(/'/g, "''")}' ` +
+        `-ArgumentList '${arg}' ` +
+        `-WorkingDirectory '${dirname(exePath).replace(/'/g, "''")}'`,
+    ].join("\n");
+
+    try {
+      const encoded = Buffer.from(script, "utf16le").toString("base64");
+      const helper = spawn(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+        { detached: true, stdio: "ignore", windowsHide: true },
+      );
+      helper.unref();
+    } catch (error) {
+      logger.error("update", "启动重启辅助进程失败", { exePath }, error);
+    }
+  };
+
+  // 稍等一拍让 spawn 的异步 error 事件落地，再决定是否补跑守候脚本
   setTimeout(() => {
+    if (childErrored) {
+      runWatchdog();
+    }
     app.exit(EXIT_CODE.NORMAL);
-  }, 200);
+  }, 300);
 }
 
 /**

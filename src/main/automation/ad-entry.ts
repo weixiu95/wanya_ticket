@@ -61,8 +61,12 @@ export interface AdEntryHint {
 
 /** 视觉模型对广告入口画面的分类结果 */
 export interface AdEntryScreen {
-  /** searching 正在找广告；insufficient 广告不足；other 其它（广告页/普通页面） */
-  state: "searching" | "insufficient" | "other";
+  /**
+   * searching 正在找广告；insufficient 广告不足；
+   * ad 全屏广告素材已在播放（Activity 名单没收录的 SDK 靠它兜底）；
+   * other 其它（普通页面）。
+   */
+  state: "searching" | "insufficient" | "ad" | "other";
   /** 广告不足弹窗里确认按钮的中心坐标（0~1000 归一化），没找到为 null */
   confirm: [number, number] | null;
 }
@@ -219,12 +223,13 @@ function prepareVisionImage(png: Buffer): { data: Buffer; mime: string } {
 
 const AD_ENTRY_SYSTEM_PROMPT = "你是手机界面识别助手，只根据给出的手机截图判断，只输出 JSON，不要输出解释。";
 
-const AD_ENTRY_PROMPT = `这是一张手机屏幕截图（广告加载阶段）。请判断画面上是否出现下面两种提示之一：
-A. 提示文字「正在尋找最佳廣告，請再等一下!」（简体或繁体、略有出入都算）：表示正在寻找广告，广告还没出现。
-B. 弹窗文字「抱歉。廣告不足。請在幾分鐘後再試一次。」：表示没有广告可看。
-如果出现 B，同时找出弹窗里「確認」按钮的中心坐标。
-只输出 JSON：{"state": "searching" | "insufficient" | "other", "confirm": [x, y] 或 null}
-坐标按 0~1000 归一化（图片左上角 (0,0)，右下角 (1000,1000)）。两者都没有时 state 填 "other"。`;
+const AD_ENTRY_PROMPT = `这是一张手机屏幕截图（点击「观看广告」按钮之后的画面）。请按优先级判断：
+A. 弹窗文字「抱歉。廣告不足。請在幾分鐘後再試一次。」：表示没有广告可看 → state="insufficient"，同时找出弹窗里「確認」按钮的中心坐标。
+B. 提示文字「正在尋找最佳廣告，請再等一下!」（简体或繁体、略有出入都算）：表示还在找广告 → state="searching"。
+C. 画面主体已经是广告素材本身：全屏或近全屏的视频/图片创意（电影感画面、人物、产品海报），角落常有「Ad」「Sponsored」「Ads served by …」角标、跳过倒计时或播放按钮 → state="ad"。
+注意：如果画面是 App 自己的页面（游戏界面、轮盘抽奖界面、商店列表、带「觀看廣告」按钮的任务页），即使上面有广告横幅或按钮也不算 C，应填 state="other"。
+只输出 JSON：{"state": "insufficient" | "searching" | "ad" | "other", "confirm": [x, y] 或 null}
+坐标按 0~1000 归一化（图片左上角 (0,0)，右下角 (1000,1000)）。`;
 
 /**
  * 用视觉模型判断广告入口画面：是在找广告、广告不足弹窗，还是其它画面。
@@ -259,7 +264,13 @@ export async function classifyAdEntryWithAi(
   }
   const rawState = typeof obj.state === "string" ? obj.state.trim().toLowerCase() : "";
   const state: AdEntryScreen["state"] =
-    rawState === "searching" ? "searching" : rawState === "insufficient" ? "insufficient" : "other";
+    rawState === "searching"
+      ? "searching"
+      : rawState === "insufficient"
+        ? "insufficient"
+        : rawState === "ad"
+          ? "ad"
+          : "other";
   let confirm: [number, number] | null = null;
   const rawConfirm = obj.confirm;
   if (Array.isArray(rawConfirm) && rawConfirm.length === 2) {
@@ -301,6 +312,16 @@ export async function waitForAdStart(deps: AdStartDeps): Promise<AdStartResult> 
   let visionFailed = false;
   /** 上次控件树兜底判断的时间，避免每轮都抓（dump 在动画页很慢） */
   let lastDumpAt = -10_000;
+  /**
+   * 视觉连续判定「广告素材已在播放」的次数。
+   *
+   * ══ 真机实测（2026-12-25 小米用户）══
+   * Meta Audience Network 广告全屏播放 60 秒，Activity 名单没收录、
+   * 控件树受保护 dump 失败、旧 prompt 只认「找广告/广告不足」——
+   * 三道检测全瞎，误判「无广告」中断。视觉判 ad 是名单外 SDK 的
+   * 最后防线；要求连续 2 次确认，防一次幻觉就误开广告处理。
+   */
+  let adSightings = 0;
 
   for (;;) {
     if (deps.isStopped()) {
@@ -357,10 +378,28 @@ export async function waitForAdStart(deps: AdStartDeps): Promise<AdStartResult> 
           }
           return { state: "no-ads" };
         }
-        if (screen?.state === "searching" && !sawSearching) {
-          sawSearching = true;
-          logger.info("ad", "画面提示正在寻找最佳广告，继续等待，还没进入广告", { elapsedMs: elapsed });
-          deps.onStatus?.("正在寻找广告，请稍等…");
+        if (screen?.state === "searching") {
+          // 回到「还在找」说明上一轮的 ad 判定是幻觉，清零连续计数
+          adSightings = 0;
+          if (!sawSearching) {
+            sawSearching = true;
+            logger.info("ad", "画面提示正在寻找最佳广告，继续等待，还没进入广告", { elapsedMs: elapsed });
+            deps.onStatus?.("正在寻找广告，请稍等…");
+          }
+        }
+        if (screen?.state === "ad") {
+          adSightings += 1;
+          if (adSightings >= 2) {
+            logger.info("ad", "视觉连续确认广告素材已在播放，判定进入广告", {
+              elapsedMs: elapsed,
+              sightings: adSightings,
+            });
+            return { state: "ad" };
+          }
+          logger.debug("ad", "视觉判定画面像广告素材，等下一帧复核", { elapsedMs: elapsed });
+        } else if (screen && screen.state !== "searching") {
+          // other：既不是找广告也不是广告素材，清零
+          adSightings = 0;
         }
         /**
          * 截图 + 视觉调用整段可能阻塞 1~15 秒（真机日志 2026-12-22：

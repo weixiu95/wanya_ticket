@@ -389,7 +389,21 @@ export class AdbDriver {
       });
       // 提取 mCurrentFocus=Window{...} 整段
       const match = r.stdout.match(/mCurrentFocus=(Window\{[^}]*\})/);
-      return match?.[1] ?? "";
+      if (match?.[1]) {
+        return match[1];
+      }
+      /**
+       * 回退 1：mFocusedApp（小米 HyperOS 部分场景 mCurrentFocus 缺失）。
+       * 形如 "mFocusedApp=ActivityRecord{... pkg/.Activity u0}"，
+       * 只需保证 Activity 名出现在返回串里供正则匹配即可。
+       */
+      const focused = r.stdout.match(/mFocusedApp=([^\r\n]+)/);
+      if (focused?.[1]) {
+        return focused[1];
+      }
+      // 回退 2：resumeTask / topResumedActivity 里的 pkg/Activity 对
+      const top = r.stdout.match(/topResumedActivity=ActivityRecord\{[^}]*?\s(\S+\/\S+)/);
+      return top?.[1] ?? "";
     } catch {
       return "";
     }

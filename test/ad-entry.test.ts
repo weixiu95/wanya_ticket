@@ -118,6 +118,58 @@ test("Unity 广告页 FullScreenWebViewDisplay 也判为已进入广告", () => 
   );
 });
 
+/**
+ * 真机实测（2026-12-25 小米用户，韩国节点）：Meta Audience Network
+ * 全屏视频广告播了 60 秒，Activity 名单没收录 → 误判「无广告」中断。
+ */
+test("Meta Audience Network 广告 Activity 判为已进入广告", () => {
+  assert.equal(
+    isAdActivityDescription(
+      "Window{9f1c2d3 u0 com.nwz.ichampclient/com.facebook.ads.internal.browserview.BrowserActivity}",
+    ),
+    true,
+  );
+  assert.equal(
+    isAdActivityDescription(
+      "Window{1a2b3c4 u0 com.nwz.ichampclient/com.facebook.ads.AdActivity}",
+    ),
+    true,
+  );
+});
+
+test("视觉连续两次判定 ad：确认进入广告（名单外 SDK 兜底）", async () => {
+  let call = 0;
+  const result = await waitForAdStart(
+    baseDeps({
+      maxWaitMs: 30_000,
+      screenshot: async () => shot(),
+      aiClassify: async () => {
+        call += 1;
+        return { state: "ad", confirm: null };
+      },
+    }),
+  );
+  assert.equal(result.state, "ad");
+  assert.equal(call, 2, "第一次 ad 只记账，第二次连续确认才放行");
+});
+
+test("视觉判 ad 后又回到 searching：连续计数清零，不误开广告", async () => {
+  const seq: Array<"ad" | "searching"> = ["ad", "searching", "ad", "searching", "ad", "searching"];
+  let call = 0;
+  const result = await waitForAdStart(
+    baseDeps({
+      maxWaitMs: 20_000,
+      screenshot: async () => shot(),
+      aiClassify: async () => {
+        const state = seq[Math.min(call, seq.length - 1)];
+        call += 1;
+        return { state, confirm: null };
+      },
+    }),
+  );
+  assert.equal(result.state, "timeout", "ad 从不连续出现两次，绝不能误判进入广告");
+});
+
 test("一直在找广告、从未进广告：超时返回 timeout，不会被当成已进入广告", async () => {
   let taps = 0;
   let visionCalls = 0;
