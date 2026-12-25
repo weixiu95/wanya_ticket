@@ -1,13 +1,13 @@
 {
   "version": "1.0.8",
-  "url": "https://github.com/weixiu95/wanya_ticket/releases/latest/download/wanyaAuto.exe",
+  "url": "https://wanya-1467416867.cos.ap-guangzhou.myqcloud.com/releases/1.0.8/wanyaAuto.exe",
   "mirrors": [
     "https://gh-proxy.com/https://github.com/weixiu95/wanya_ticket/releases/latest/download/wanyaAuto.exe"
   ],
   "sha256": "f83fac5f61d7357a51d0ef49699303ac301a0ddf37370eb7e0a2fe7d96796394",
   "size": 124433305,
-  "publishedAt": "2026-12-25T02:49:06.705Z",
-  "notes": "v1.0.8：更新检查三源回退（jsDelivr/gh-proxy/GitHub），国内无梯子也能收到强制更新通知；下载支持备用源",
+  "publishedAt": "2026-12-25T03:28:24.180Z",
+  "notes": "v1.0.8：更新检查三源回退；exe 下载主源切腾讯云 COS，国内无梯子满速",
   "force": true,
   "fallbackUrl": "https://github.com/weixiu95/wanya_ticket/releases"
 }
