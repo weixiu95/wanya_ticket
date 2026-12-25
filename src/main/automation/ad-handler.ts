@@ -1032,14 +1032,22 @@ export class AdHandler {
   private arrowTappedAt = 0;
 
   /**
-   * 点过但页面纹丝不动的「箭头」位置（2026-12-24 真机：中屏假箭头
-   * (882,323) 点了没换段）。同一位置不再重复点，也不再为它顺延预算。
+   * 点过但页面纹丝不动的「箭头」位置及失败次数（2026-12-24 真机：
+   * 中屏假箭头 (882,323) 点了没换段）。
+   *
+   * ══ 真机实测（2026-12-25 16:40 白小米14Pro Meta 广告，用户截图取证）══
+   * 旧版点一次没换段就把该位置**永久拉黑**。但 Meta 视频广告的
+   * 「▶| 跳过」按钮在视频播完（或 5 秒可跳过倒计时走完）之前，
+   * 点了本来就没有任何反应——一次无反应 ≠ 假按钮。拉黑后程序对着
+   * 右上角真跳过按钮干瞪眼 100+ 秒，最后误判超时重启。
+   * 改为计数制：同一位置连点 3 次都没动静才拉黑（中屏假按钮两三轮
+   * 就会被磨掉），给真跳过按钮留出「等视频播完再点」的机会。
    */
-  private failedArrowPoints: Array<{ x: number; y: number }> = [];
+  private failedArrowPoints: Array<{ x: number; y: number; misses: number }> = [];
 
   private arrowAlreadyFailed(x: number, y: number): boolean {
     return this.failedArrowPoints.some(
-      (p) => Math.abs(p.x - x) < 90 && Math.abs(p.y - y) < 90,
+      (p) => Math.abs(p.x - x) < 90 && Math.abs(p.y - y) < 90 && p.misses >= 3,
     );
   }
 
@@ -2343,14 +2351,22 @@ export class AdHandler {
       if (tapped === "same") {
         /**
          * ══ 真机实测（2026-12-24 14:40 星星第 5 支）══
-         * (882,323) 点了页面纹丝不动 = 那不是换段箭头。记入黑名单，
-         * 同一位置不再重复点（此前它每轮都能重新入选，把 arrowTaps
-         * 和预算一起磨光）。
+         * (882,323) 点了页面纹丝不动 = 那不是换段箭头。同一位置
+         * 反复无反应会累计；累计 3 次才拉黑（Meta 真跳过按钮在
+         * 视频播完前点了也没反应，一次无反应不能定罪）。
          */
-        this.failedArrowPoints.push({ x: arrow.x, y: arrow.y });
-        this.deps.logger.info("ad", "这个位置点了没换段，不再当跳转箭头", {
+        const near = this.failedArrowPoints.find(
+          (p) => Math.abs(p.x - arrow.x) < 90 && Math.abs(p.y - arrow.y) < 90,
+        );
+        if (near) {
+          near.misses += 1;
+        } else {
+          this.failedArrowPoints.push({ x: arrow.x, y: arrow.y, misses: 1 });
+        }
+        this.deps.logger.info("ad", "这个位置点了没换段", {
           x: arrow.x,
           y: arrow.y,
+          misses: near ? near.misses : 1,
         });
       }
       return tapped === "same" ? "wait" : tapped === "closed" ? "acted" : tapped;

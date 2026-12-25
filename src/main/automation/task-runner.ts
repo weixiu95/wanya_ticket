@@ -79,6 +79,34 @@ const CLEAN_HOME_SKILLS = new Set([
 ]);
 
 /**
+ * 把底层的 adb 报错翻译成用户能行动的提示。
+ *
+ * ══ 真机实测（2026-12-25 Z 用户，小米15）══
+ * 截图、识别、定位全部正常，但每条 `shell input swipe`（点击）都被
+ * 手机拒绝——这是小米/红米没开「USB 调试（安全设置）」的教科书症状：
+ * 该开关控制注入事件权限，没开时 adb 能连能截屏，唯独点不动。
+ * 旧版把原始命令甩成红字（"adb 命令失败: -s xxx shell input swipe…"），
+ * 用户完全看不懂。这里识别错误特征，换成带操作指引的提示。
+ */
+function friendlyAdbFailure(raw: string, error: unknown): string {
+  const stderr =
+    error && typeof error === "object" && "stderr" in error
+      ? String((error as { stderr?: unknown }).stderr ?? "")
+      : "";
+  const text = `${raw}\n${stderr}`;
+  if (
+    /shell input (swipe|tap|text|keyevent)/.test(text) &&
+    /(INJECT_EVENTS|Security exception|not allowed|requires|Operation not permitted|Permission denial)/i.test(text)
+  ) {
+    return "手机拒绝了点击操作：小米/红米请在「开发者选项」里打开「USB 调试（安全设置）」（需登录小米账号），其他品牌请打开「允许模拟点击」类开关后重新插拔数据线";
+  }
+  if (/shell input (swipe|tap|text|keyevent)/.test(text) && /offline|device not found|unauthorized/i.test(text)) {
+    return "手机连接中断，请检查数据线是否松动、是否弹出了「允许 USB 调试」授权框，重新插拔后再点运行";
+  }
+  return raw;
+}
+
+/**
  * 任务执行器。
  * 全局单例，由主进程创建并注入 IPC。
  */
@@ -592,7 +620,8 @@ export class TaskRunner {
       this.state = "idle";
       this.stopRequested = false;
 
-      const message = error instanceof Error ? error.message : String(error);
+      const raw = error instanceof Error ? error.message : String(error);
+      const message = friendlyAdbFailure(raw, error);
       logger.error("runner", "任务执行异常", undefined, error);
 
       this.broadcast({

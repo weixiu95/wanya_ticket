@@ -129,24 +129,40 @@ export async function waitForAdStartWithRetry(
     if (result.state !== "no-ads") {
       return result;
     }
-    attempt += 1;
-    if (attempt > AD_INSUFFICIENT_WAITS_MS.length) {
-      logger.warn("ad", "五次等待点击尝试均无广告，终止", { attempts: attempt - 1 });
-      return result;
-    }
-    const waitMs = AD_INSUFFICIENT_WAITS_MS[attempt - 1] ?? 300_000;
-    logger.info("ad", "广告不足，等待后重试点击", { attempt, waitMs });
-    deps.onStatus?.(`广告不足，${Math.round(waitMs / 1000)} 秒后重试（第 ${attempt}/${AD_INSUFFICIENT_WAITS_MS.length} 次）`);
-    if (deps.isStopped()) {
-      return { state: "aborted" };
-    }
-    if (!(await deps.humanPause(waitMs))) {
-      return { state: "aborted" };
-    }
-    const retapped = await retryTap();
-    if (!retapped) {
-      logger.warn("ad", "重试点击失败，按无广告处理", { attempt });
-      return result;
+
+    /**
+     * ══ 真机实测（2026-12-25 16:55 游戏券第 3 轮，用户截图取证）══
+     * 关掉「廣告不足」弹窗后页面进入「距離下一條廣告還有N秒」冷却
+     * （实测 74 秒），按钮变灰消失 → retryTap 找不到按钮返回 false。
+     * 旧代码把这一次点击失败直接当终局：红字谎称「五次等待点击尝试
+     * 均无广告」，实际只等了 1 次 15 秒。
+     * 修正：按钮没找到/没点到，就不去等广告画面（没点按钮根本不会
+     * 有新广告），而是直接换下一档更长的等待后再试点击——梯度照走
+     * 完 15s→30s→60s→3m→5m（累计约 7 分钟，足够冷却走完），只有
+     * 真正点到按钮的那一轮才回到 waitForAdStart 看画面。
+     */
+    let tapped = false;
+    while (!tapped) {
+      attempt += 1;
+      if (attempt > AD_INSUFFICIENT_WAITS_MS.length) {
+        logger.warn("ad", "五次等待点击尝试均无广告，终止", { attempts: attempt });
+        return result;
+      }
+      const waitMs = AD_INSUFFICIENT_WAITS_MS[attempt - 1] ?? 300_000;
+      logger.info("ad", "广告不足，等待后重试点击", { attempt, waitMs });
+      deps.onStatus?.(
+        `广告不足，${Math.round(waitMs / 1000)} 秒后重试（第 ${attempt}/${AD_INSUFFICIENT_WAITS_MS.length} 次）`,
+      );
+      if (deps.isStopped()) {
+        return { state: "aborted" };
+      }
+      if (!(await deps.humanPause(waitMs))) {
+        return { state: "aborted" };
+      }
+      tapped = await retryTap();
+      if (!tapped) {
+        logger.warn("ad", "重试点击未成功（按钮可能仍在冷却），换下一档等待", { attempt });
+      }
     }
     if (!(await deps.humanPause(1_500))) {
       return { state: "aborted" };

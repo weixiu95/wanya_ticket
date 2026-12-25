@@ -6,10 +6,12 @@
 import assert from "node:assert/strict";
 import { createSuite } from "./helpers/assert";
 import {
+  AD_INSUFFICIENT_WAITS_MS,
   isAdActivityDescription,
   NO_ADS_ERROR_MESSAGE,
   readAdEntryHint,
   waitForAdStart,
+  waitForAdStartWithRetry,
   type AdStartDeps,
 } from "../src/main/automation/ad-entry";
 import { encodePngRgba, type RgbaImage } from "../src/main/automation/image-util";
@@ -290,6 +292,67 @@ test("等待途中进入广告 Activity：返回 ad", async () => {
     }),
   );
   assert.equal(result.state, "ad");
+});
+
+/**
+ * ══ 契约（2026-12-25 16:55 游戏券第 3 轮，用户截图取证）══
+ * 旧版：retryTap 一次找不到按钮（广告不足弹窗关掉后进入 74 秒冷却，
+ * 按钮变灰）就立即中止，红字谎称「五次等待点击尝试均无广告」，
+ * 实际只等了 1 次 15 秒。
+ * 新版：按钮没点到就不看广告画面（没点按钮不会有新广告），直接换
+ * 下一档更长的等待再试；五档 15/30/60/180/300 秒必须全部走完才允许
+ * 返回 no-ads。
+ */
+test("广告不足且按钮一直点不到：五档梯度全部走完才放弃，累计等待≥585秒", async () => {
+  let waitedMs = 0;
+  let retryCalls = 0;
+  const result = await waitForAdStartWithRetry(
+    baseDeps({
+      screenshot: async () => shot(200, 400),
+      aiClassify: async () => ({ state: "insufficient", confirm: [500, 750] }),
+      humanPause: async (ms?: number) => {
+        waitedMs += ms ?? 800;
+        return true;
+      },
+      // waitForAdStart 的轮询时钟必须跟着 humanPause 走，否则永远不超时
+      now: () => waitedMs,
+    }),
+    async () => {
+      retryCalls += 1;
+      return false;
+    },
+  );
+  assert.equal(result.state, "no-ads");
+  assert.equal(retryCalls, AD_INSUFFICIENT_WAITS_MS.length, "五档每档都要试一次点击");
+  assert.ok(
+    waitedMs >= AD_INSUFFICIENT_WAITS_MS.reduce((a, b) => a + b, 0),
+    `总等待必须走满梯度（≥585秒），实际 ${waitedMs}ms`,
+  );
+});
+
+test("重试点击第一次失败（冷却中）、第二次成功进广告：返回 ad", async () => {
+  let round = 0;
+  let retryCalls = 0;
+  const result = await waitForAdStartWithRetry(
+    baseDeps({
+      foregroundDescription: async () =>
+        retryCalls >= 2
+          ? "Window{20c5a01 u0 com.nwz.ichampclient/com.fyber.inneractive.sdk.activities.InneractiveFullscreenAdActivity}"
+          : "Window{abc u0 com.nwz.ichampclient/.MainActivity}",
+      screenshot: async () => shot(200, 400),
+      aiClassify: async () => {
+        round += 1;
+        return { state: "insufficient", confirm: [500, 750] };
+      },
+    }),
+    async () => {
+      retryCalls += 1;
+      // 第 1 次：冷却中按钮变灰，点不到；第 2 次：按钮恢复，点成功
+      return retryCalls >= 2;
+    },
+  );
+  assert.equal(result.state, "ad");
+  assert.equal(retryCalls, 2);
 });
 
 void suite.run();
