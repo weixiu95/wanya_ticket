@@ -1,13 +1,13 @@
 {
-  "version": "1.0.12",
-  "url": "https://wanya-1467416867.cos.ap-guangzhou.myqcloud.com/releases/1.0.12/wanyaAuto.exe",
+  "version": "1.0.13",
+  "url": "https://wanya-1467416867.cos.ap-guangzhou.myqcloud.com/releases/1.0.13/wanyaAuto.exe",
   "mirrors": [
-    "https://github.com/weixiu95/wanya_ticket/releases/download/v1.0.12/wanyaAuto.exe"
+    "https://github.com/weixiu95/wanya_ticket/releases/download/v1.0.13/wanyaAuto.exe"
   ],
-  "sha256": "aff73027d5dedf5ff8b37b1e3f2474307262de5c12076373932f3285c4b318cc",
-  "size": 124423544,
-  "publishedAt": "2026-12-25T07:35:04.726Z",
-  "notes": "v1.0.12：修复Meta等未收录广告SDK看不见广告导致的误超时；更新重启链路重构，杀软环境也能正常完成更新",
+  "sha256": "9591088307f012ac7908e492e91a81785a63f536106533e8cf82556042162dd3",
+  "size": 124410000,
+  "publishedAt": "2026-12-25T08:11:08.784Z",
+  "notes": "v1.0.13：机型引导文案修订；含 1.0.12 的广告识别与更新链路修复",
   "force": true,
   "fallbackUrl": "https://github.com/weixiu95/wanya_ticket/releases"
 }
