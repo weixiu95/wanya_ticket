@@ -51,15 +51,13 @@ export const VENDOR_GUIDES: Record<VendorKey, VendorGuide> = {
   huawei: {
     vendor: "huawei",
     displayName: "华为（HarmonyOS / EMUI）",
-    trickyPoint:
-      "华为需要允许「HiSuite 连接」，并在部分机型上关闭「仅充电模式下允许 ADB 调试」。",
+    trickyPoint:"",
     steps: [
       ...COMMON_STEPS,
       {
-        title: "允许 HiSuite 连接",
+        title: "使用前请先确认",
         detail:
-          "插线后手机弹出「是否允许 HiSuite 通过 USB 调试设备」，勾选「始终允许」并确定。",
-        tip: "如果没有这个弹窗，在开发者选项里把「仅充电模式下允许 ADB 调试」打开。",
+          "华为只支持系统版本为 HarmonyOS 4.x 及以下（兼容安卓的鸿蒙），纯血鸿蒙无法使用该程序，建议通过电脑模拟器运行",
       },
     ],
   },
