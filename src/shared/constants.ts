@@ -102,8 +102,9 @@ export const HUMAN_TAP_PRESS_MAX_MS = 140;
  * 注意：jsDelivr 路径里的 @main 是分支名；若主分支改名需同步更新。
  */
 export const UPDATE_MANIFEST_URLS = [
-  // 腾讯云 COS：国内满速可达、不受 GitHub 链路波动影响，放第一优先
-  "https://wanya-1467416867.cos.ap-guangzhou.myqcloud.com/update/latest.json",
+  // 原腾讯云 COS 源已下线（桶删除，外网下行按量计费产生欠费）。
+  // exe 大文件主源改为 CNB Release 附件（下载流量免费），清单本身仍走
+  // jsDelivr/GitHub 小文件链路——CNB 的 raw 文件路径不支持匿名裸 GET。
   "https://cdn.jsdelivr.net/gh/weixiu95/wanya_ticket@main/update/latest.json",
   "https://gh-proxy.com/https://github.com/weixiu95/wanya_ticket/releases/latest/download/latest.json",
   "https://github.com/weixiu95/wanya_ticket/releases/latest/download/latest.json",
