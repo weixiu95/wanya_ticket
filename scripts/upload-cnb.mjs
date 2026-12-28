@@ -58,23 +58,43 @@ function parseArgs(argv) {
   return args;
 }
 
-/** 调 CNB API（curl），返回解析后的 JSON（失败时返回 {errcode,errmsg} 原文） */
-function cnbApi(method, url, body) {
-  const argv = [
-    "-s", "-m", "60", "-X", method,
-    "-H", `Authorization: Bearer ${TOKEN}`,
-    "-H", "Accept: application/json",
-  ];
-  if (body !== undefined) {
-    argv.push("-H", "Content-Type: application/json", "-d", JSON.stringify(body));
+/**
+ * 调 CNB API（curl），返回解析后的 JSON。
+ * api.cnb.cool 偶发返回 errcode 5（Resource not found）——2026-12-28 实测
+ * 同一命令连续调用会时好时坏，是网关抖动不是资源缺失，必须重试。
+ */
+function cnbApi(method, url, body, attempts = 8) {
+  let last = null;
+  for (let i = 1; i <= attempts; i += 1) {
+    const argv = [
+      "-s", "-m", "60", "-X", method,
+      "-H", `Authorization: Bearer ${TOKEN}`,
+      "-H", "Accept: application/json",
+    ];
+    if (body !== undefined) {
+      argv.push("-H", "Content-Type: application/json", "-d", JSON.stringify(body));
+    }
+    argv.push(url);
+    const out = execFileSync("curl", argv, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+    let parsed;
+    try {
+      parsed = JSON.parse(out);
+    } catch {
+      throw new Error(`CNB 返回非 JSON (${url}): ${out.slice(0, 200)}`);
+    }
+    // 网关抖动的 404/500：退避后重试
+    if (parsed && (parsed.errcode === 5 || parsed.errcode === 500) && i < attempts) {
+      console.log(`[CNB] ${method} ${url.slice(-40)} 返回 errcode ${parsed.errcode}，第 ${i} 次重试…`);
+      // 同步退避（setTimeout 不阻塞，必须忙等或 Atomics.wait）；
+      // 抖动是波次的，坏窗口可达数十秒，退避要够长
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000 * i);
+      last = parsed;
+      continue;
+    }
+    last = parsed;
+    return parsed;
   }
-  argv.push(url);
-  const out = execFileSync("curl", argv, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
-  try {
-    return JSON.parse(out);
-  } catch {
-    throw new Error(`CNB 返回非 JSON (${url}): ${out.slice(0, 200)}`);
-  }
+  return last;
 }
 
 /** 查询或创建指定 tag 的 Release，返回 release id（CNB 的 id 是字符串，勿转数字） */
@@ -94,6 +114,17 @@ function ensureRelease(tag, notes) {
     notes,
   });
   const id = created?.id;
+  if (!id && created?.errcode === 409) {
+    // 并发/缓存下重复创建：重新列一次拿现成的
+    const retry = cnbApi("GET", `${API}/${REPO}/-/releases`);
+    const again = (Array.isArray(retry) ? retry : retry?.items ?? []).find(
+      (r) => (r.tag_name ?? r.tagName) === tag,
+    );
+    if (again) {
+      console.log(`[CNB] Release ${tag} 已存在（409 后查到）id=${again.id}`);
+      return again.id;
+    }
+  }
   if (!id) {
     throw new Error(`创建 Release ${tag} 失败: ${JSON.stringify(created).slice(0, 300)}`);
   }
