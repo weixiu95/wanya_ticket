@@ -2,6 +2,8 @@
 node_modules/
 dist/
 release/
+# 打包临时输出目录（如 release-v15，历史版本绕锁产物），一律不入库
+release-*/
 
 # 随包分发的 adb 二进制，由 scripts/sync-adb.mjs 从本机 Android SDK 同步，
 # 不入库（体积约 8MB 且属于第三方分发物）
