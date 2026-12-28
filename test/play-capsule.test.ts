@@ -126,6 +126,43 @@ test("亮底画面上同样认得出（胶囊自带暗底，与背景无关）",
   assert.ok(Math.abs(found!.x - cx) <= 90 && Math.abs(found!.y - cy) <= 40);
 });
 
+/**
+ * ══ 真机实测（2026-12-28 荣耀Magic9 轮盘第 2 支 ShopBack）══
+ * 这颗胶囊约 380×70（1236 宽屏基准），旧固定 200×56 窗只能裁到
+ * 半截字，永远凑不出「窄团+空隙+宽行」整行结构；且 adb 截图压缩后
+ * 白字灰度只有 140~190，旧 >200 阈值整行失明。用户截到的大胶囊
+ * 识别器全程「看不见」，唤醒了四五次点的却是蓝色海报假命中。
+ * 本用例钉死双档窗 + 低阈值必须认得大胶囊。
+ */
+test("大胶囊（~380×70，ShopBack 款）：双档窗必须认出", () => {
+  const image = canvas(SCREEN_W, SCREEN_H, [18, 12, 30]);
+  const { cx, cy } = drawCapsule(image, 30, 120, 380, 70);
+  const found = findPlayCapsule(image);
+  assert.ok(found, "大胶囊也应识别（1.9× 档窗）");
+  assert.ok(Math.abs(found!.x - cx) <= 110, `x 偏差过大: ${found!.x} vs ${cx}`);
+  assert.ok(Math.abs(found!.y - cy) <= 50, `y 偏差过大: ${found!.y} vs ${cy}`);
+});
+
+/**
+ * 同场景的另一半：压缩后的「灰白字」（150~190 灰度，非纯白 250）。
+ * 旧 >200 阈值下这行字一个像素都不达标。
+ */
+test("灰白字大胶囊（adb 压缩后 150~190 灰度）：必须认出", () => {
+  const image = canvas(SCREEN_W, SCREEN_H, [18, 12, 30]);
+  const { cx, cy } = drawCapsule(image, 30, 120, 380, 70);
+  // 把全部「白」像素压到 160 灰度（模拟 adb 压缩）
+  for (let i = 0; i < image.data.length; i += 4) {
+    if (image.data[i] > 240) {
+      image.data[i] = 160;
+      image.data[i + 1] = 160;
+      image.data[i + 2] = 162;
+    }
+  }
+  const found = findPlayCapsule(image);
+  assert.ok(found, "压缩后的灰白字胶囊也必须认出");
+  assert.ok(Math.abs(found!.x - cx) <= 110 && Math.abs(found!.y - cy) <= 50);
+});
+
 test("只有白字没有三角：不能误认（普通广告文案）", () => {
   const image = canvas(SCREEN_W, SCREEN_H, [10, 10, 14]);
   // 暗底 + 一行文字，但左侧没有播放三角

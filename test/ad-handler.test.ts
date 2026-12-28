@@ -464,6 +464,24 @@ test("顶部横着的蓝色 INSTALL 要认出来，画面中间的蓝块不算",
   }
   assert.equal(findInstallPill({ width, height, data: signboard }), null, "14% 以下的蓝条不再当作 INSTALL（游戏招牌区）");
 
+  /**
+   * ══ 真机实测（2026-12-28 荣耀Magic9 ShopBack，12-28.log 1613 行）══
+   * 海报蓝底被白色标题字在 12.6% 高度截出一条扁蓝带，旧 14% 域
+   * 假命中 (403,337)，连点两次跳出应用市场。搜索域再收到 11%：
+   * 12%~14% 带内的蓝条（400 高屏 = y 48..56）现在必须拒认。
+   */
+  const poster = new Uint8Array(width * height * 4);
+  for (let y = 48; y < 56; y += 1) {
+    for (let x = 16; x < 78; x += 1) {
+      const index = (y * width + x) * 4;
+      poster[index] = 50;
+      poster[index + 1] = 140;
+      poster[index + 2] = 240;
+      poster[index + 3] = 255;
+    }
+  }
+  assert.equal(findInstallPill({ width, height, data: poster }), null, "11%~14% 的海报假蓝条不再当作 INSTALL（12-28 回归）");
+
   const middle = new Uint8Array(width * height * 4);
   for (let y = 180; y < 200; y += 1) {
     for (let x = 20; x < 80; x += 1) {

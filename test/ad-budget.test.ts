@@ -25,6 +25,7 @@
 import { createSuite } from "./helpers/assert";
 import { AdHandler, AD_TIMEOUT_NOTICE, AD_TOTAL_TIMEOUT_MS, UNKNOWN_AD_RESTART_NOTICE } from "../src/main/automation/ad-handler";
 import type { AdHandlerDeps } from "../src/main/automation/ad-handler";
+import { findInstallPill, findPlayCapsule } from "../src/main/automation/play-badge";
 import type { AdbDriver } from "../src/main/device/adb";
 import type { Logger } from "../src/main/core/logger";
 import { encodePngRgba } from "../src/main/automation/image-util";
@@ -98,7 +99,7 @@ const AD_XML_DEAD_CLOSE = `<?xml version='1.0' encoding='UTF-8' standalone='yes'
 </hierarchy>`;
 
 /** 一张纯色 PNG（1×1 会被拒，用 8×8 纯色，形状层什么都找不到） */
-function blankPng(width: number, height: number): Buffer {
+function blankPng(width: number, height: number, shade = 20): Buffer {
   // 直接构造最小合法 PNG：用 zlib 压一段纯色扫描线
   const zlib = require("node:zlib") as typeof import("node:zlib");
   const raw = Buffer.alloc((width * 3 + 1) * height);
@@ -107,9 +108,9 @@ function blankPng(width: number, height: number): Buffer {
     raw[rowStart] = 0; // filter type none
     for (let x = 0; x < width; x += 1) {
       const i = rowStart + 1 + x * 3;
-      raw[i] = 20;
-      raw[i + 1] = 20;
-      raw[i + 2] = 24;
+      raw[i] = shade;
+      raw[i + 1] = shade;
+      raw[i + 2] = shade + 4;
     }
   }
   const crcTable: number[] = [];
@@ -158,11 +159,33 @@ interface Harness {
   notices: string[];
   /** 重启应用的次数 */
   restarts: () => number;
+  /** 按返回键的次数 */
+  backs: () => number;
+  /** bringAppToFront 拉回应用的次数 */
+  brings: () => number;
+  /** 每次按返回键那一刻已发生的点击数（验证「盲点 2 次后才按返回」这类顺序） */
+  backTapSnapshots: number[];
   /** 所有原生 tap 的坐标（按点击顺序） */
   taps: Array<{ x: number; y: number }>;
   /** 记到的 info 日志（scope, message, extra） */
   infos: Array<{ message: string; extra?: Record<string, unknown> }>;
+  /** 记到的 warn 日志 */
+  warns: Array<{ message: string; extra?: Record<string, unknown> }>;
   restore: () => void;
+}
+
+interface HarnessOpts {
+  /** 入口层视觉确认进入广告（Bug4 双保险闸的开关） */
+  adEnteredByVision?: boolean;
+  /** 第 3 层视觉模型桩 */
+  aiLook?: AdHandlerDeps["aiLook"];
+  /** 按过返回键之后，前台变成这个样子（验证「返回键奏效不重启」）。
+   *  pkg：返回键后前台包名（默认宿主包；填 com.hihonor.appmarket
+   *  即可复现 12-28「返回键落回应用市场」场景）。
+   *  bringFails：true = bringAppToFront 拉不动，前台仍停在外部包。 */
+  afterBack?: { desc: string; xml: string; pkg?: string; bringFails?: boolean };
+  /** 前台窗口描述（默认广告 Activity；换成应用页面即可测「不在广告」路径） */
+  window?: string;
 }
 
 /**
@@ -171,12 +194,16 @@ interface Harness {
  * @param stepMs 每次 humanPause 推进多少虚拟毫秒。
  *   真机上单次动作后置延迟约 1 秒，这里放大到 6 秒，
  *   模拟「单轮内部串联耗时很长」这个正是缺陷触发条件的场景。
+ * @param shot 单张 = 全程静止；函数 = 按截图调用序号返回不同画面
+ *   （`i => i % 2 ? b : a` 即「画面在动」，frameDistance 自然 ≥2）。
+ * @param opts adEnteredByVision / aiLook / afterBack 桩开关。
  */
 function harness(
   stepMs: number,
   xml: string | ((now: number) => string) = AD_XML_NO_CLOSE,
   dumpMs = 1_000,
-  shot: Buffer = blankPng(120, 260),
+  shot: Buffer | ((grabIndex: number) => Buffer) = blankPng(120, 260),
+  opts: HarnessOpts = {},
 ): Harness {
   let virtualNow = 1_000_000;
   const realNow = Date.now;
@@ -184,8 +211,14 @@ function harness(
 
   const notices: string[] = [];
   const infos: Array<{ message: string; extra?: Record<string, unknown> }> = [];
+  const warns: Array<{ message: string; extra?: Record<string, unknown> }> = [];
   const taps: Array<{ x: number; y: number }> = [];
+  const backTapSnapshots: number[] = [];
   let restarts = 0;
+  let backs = 0;
+  let brings = 0;
+  let broughtBack = false;
+  let shotIndex = 0;
   let verdictElapsed: number | null = null;
   const startedAt = virtualNow;
 
@@ -196,6 +229,7 @@ function harness(
       infos.push({ message, extra });
     },
     warn: (_scope: string, message: string, extra?: Record<string, unknown>) => {
+      warns.push({ message, extra });
       // 记下判超时那一刻的耗时，这是本文件的核心断言对象
       if (message === AD_TIMEOUT_NOTICE || message === UNKNOWN_AD_RESTART_NOTICE) {
         verdictElapsed = typeof extra?.elapsedMs === "number" ? extra.elapsedMs : null;
@@ -206,16 +240,32 @@ function harness(
 
   const driver = {
     getSpec: async () => ({ width: 1236, height: 2664, density: 476 }),
-    getForegroundWindowDescription: async () => AD_ACTIVITY,
-    getForegroundPackage: async () => "com.nwz.ichampclient",
-    screenshot: async () => ({ buffer: shot, tookMs: 10 }),
+    getForegroundWindowDescription: async () =>
+      backs > 0 && opts.afterBack ? opts.afterBack.desc : opts.window ?? AD_ACTIVITY,
+    getForegroundPackage: async () =>
+      backs > 0 && opts.afterBack?.pkg && !broughtBack
+        ? opts.afterBack.pkg
+        : "com.nwz.ichampclient",
+    screenshot: async () => ({
+      buffer: typeof shot === "function" ? shot(shotIndex++) : shot,
+      tookMs: 10,
+    }),
     forceStopApp: async () => {
       restarts += 1;
     },
     launchApp: async () => {},
-    bringAppToFront: async () => {},
+    bringAppToFront: async () => {
+      brings += 1;
+      // bringFails = 拉回无效（真机上应用市场赖在前台不走），
+      // 前台包名保持外部值
+      broughtBack = opts.afterBack?.bringFails !== true;
+    },
     tap: async (_serial: string, x: number, y: number) => {
       taps.push({ x, y });
+    },
+    back: async () => {
+      backs += 1;
+      backTapSnapshots.push(taps.length);
     },
   } as unknown as AdbDriver;
 
@@ -226,6 +276,9 @@ function harness(
     dumpUiXml: async () => {
       // dump 本身也要花时间。真机广告页 uiautomator 经常慢到数秒。
       virtualNow += dumpMs;
+      if (backs > 0 && opts.afterBack) {
+        return opts.afterBack.xml;
+      }
       return typeof xml === "function" ? xml(virtualNow) : xml;
     },
     humanPause: async (ms?: number) => {
@@ -233,13 +286,16 @@ function harness(
       return true;
     },
     isStopped: () => false,
-    humanTap: async () => {
+    humanTap: async (x: number, y: number) => {
       virtualNow += stepMs;
+      taps.push({ x, y });
       return true;
     },
     onStatus: (message: string) => {
       notices.push(message);
     },
+    ...(opts.adEnteredByVision ? { adEnteredByVision: true } : {}),
+    ...(opts.aiLook ? { aiLook: opts.aiLook } : {}),
   };
 
   return {
@@ -248,8 +304,12 @@ function harness(
     verdictElapsed: () => verdictElapsed,
     notices,
     restarts: () => restarts,
+    backs: () => backs,
+    brings: () => brings,
+    backTapSnapshots,
     taps,
     infos,
+    warns,
     restore: () => {
       Date.now = realNow;
       void startedAt;
@@ -301,6 +361,21 @@ function crossShot(): Buffer {
 /* -------------------------------------------------------------------------- */
 /*                                  用例                                      */
 /* -------------------------------------------------------------------------- */
+
+/** 宿主 App 的普通页面：Activity 不命中广告名单、控件树没有广告特征 */
+const HOST_DESC = "com.nwz.ichampclient/.MainActivity";
+const HOST_XML = `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="今日任务" resource-id="com.nwz.ichampclient:id/tv_join" class="android.widget.TextView" content-desc="" clickable="true" enabled="true" bounds="[100,200][400,260]" />
+</hierarchy>`;
+
+/** Google Play 安装浮层：有「安装」按钮 + interested 文案，关闭叉不在节点里 */
+const SHEET_XML = `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="" resource-id="com.android.vending:id/container" class="android.widget.FrameLayout" content-desc="" clickable="false" enabled="true" bounds="[0,300][1236,2664]" />
+  <node index="1" text="Install" resource-id="com.android.vending:id/install_button" class="android.widget.Button" content-desc="" clickable="true" enabled="true" bounds="[500,2400][740,2500]" />
+  <node index="2" text="" resource-id="" class="android.widget.TextView" content-desc="You'll be interested in this app" clickable="false" enabled="true" bounds="[60,500][900,560]" />
+</hierarchy>`;
 
 test("找不到关闭控件时判卡死，并按用户原文标注原因", async () => {
   const h = harness(6_000);
@@ -495,7 +570,7 @@ test("SDK 倒计时比预算长（真走秒）→ 预算顺延到倒计时走完
    * 预算还长。旧代码等到 82 秒闸到期就去点叉 → 弹挽留 → 顺延，
    * 等倒计时真归零时预算只剩几秒，眼睁睁看着还在播的广告判超时。
    * 新契约：确认倒计时**按真实时间走秒**后，一次性把预算备足到
-   * 「倒计时走完 + 25 秒关窗」，封顶 180 秒。
+   * 「倒计时走完 + 25 秒关窗」，封顶 185 秒。
    */
   const start = 1_000_000 + 1_000;
   const realCountdown = (now: number): string => {
@@ -513,8 +588,8 @@ test("SDK 倒计时比预算长（真走秒）→ 预算顺延到倒计时走完
     assert.ok(extendLog, "真走秒的长倒计时必须触发预算顺延");
     const budgetMs = Number(extendLog.extra?.budgetMs ?? 0);
     assert.ok(
-      budgetMs >= 120_000 && budgetMs <= 180_000,
-      `顺延后的预算 ${budgetMs}ms 应覆盖倒计时并封顶 180 秒`,
+      budgetMs >= 120_000 && budgetMs <= 185_000,
+      `顺延后的预算 ${budgetMs}ms 应覆盖倒计时并封顶 185 秒`,
     );
   } finally {
     h.restore();
@@ -637,11 +712,491 @@ suite.test("对称双叉判海报装饰，整对不点", async () => {
     );
     for (const tap of h.taps) {
       assert.ok(
-        !(Math.abs(tap.x - 40) <= 30 && Math.abs(tap.y - 60) <= 30) &&
-          !(Math.abs(tap.x - 200) <= 30 && Math.abs(tap.y - 60) <= 30),
+        !(Math.abs(tap.x - 40) <= 30 && Math.abs(tap.y - 60) <= 60) &&
+          !(Math.abs(tap.x - 200) <= 30 && Math.abs(tap.y - 60) <= 60),
         `不得点击装饰叉位置，实际点在 (${tap.x},${tap.y})`,
       );
     }
+  } finally {
+    h.restore();
+  }
+});
+
+/**
+ * ══ 真机实测（2026-12-28 荣耀Magic9 轮盘第 2 支 ShopBack，1653→1654 行）══
+ * 镜像双叉 (283,633)/(836,633)：右叉 x=836 不满足贴角闸（需 ≥0.7w），
+ * 旧代码先过贴角闸再判镜像——右叉在初筛就被筛掉，镜像判据拿不到
+ * 配对那颗，形同虚设，左叉被当真叉点了个空（changed:false）。
+ * 新契约：镜像对判定必须在贴角闸**之前**做，整对先作废再筛贴角。
+ * 本用例把双叉缩到 240×520 同构复现：左叉贴边、右叉在角窗内但不贴边。
+ */
+function halfEdgeCrossShot(): Buffer {
+  const W = 240;
+  const H = 520;
+  const data = new Uint8Array(W * H * 4);
+  for (let i = 0; i < W * H; i += 1) {
+    data[i * 4] = 20;
+    data[i * 4 + 1] = 20;
+    data[i * 4 + 2] = 24;
+    data[i * 4 + 3] = 255;
+  }
+  const put = (x: number, y: number): void => {
+    if (x < 0 || y < 0 || x >= W || y >= H) return;
+    const i = (y * W + x) * 4;
+    data[i] = 255;
+    data[i + 1] = 255;
+    data[i + 2] = 255;
+  };
+  const drawX = (cx: number, cy: number): void => {
+    for (let d = -9; d <= 9; d += 1) {
+      put(cx + d, cy + d);
+      put(cx + d, cy + d + 1);
+      put(cx + d, cy - d);
+      put(cx + d, cy - d + 1);
+    }
+  };
+  // 左叉 x=60 ≤ 0.3w=72 贴边；右叉 x=167 在右角窗（158..240）内
+  // 且完整可见（笔画 158..176），但 < 0.7w=168 不贴边——正是
+  // 12-28 真机的 (283,633)/(836,633) 同构（836/1236=0.676 < 0.7）
+  drawX(60, 60);
+  drawX(167, 60);
+  return encodePngRgba({ width: W, height: H, data });
+}
+
+suite.test("镜像双叉一颗不贴边：整对仍须作废，贴边那颗不许被点（12-28 回归）", async () => {
+  const h = harness(1_000, AD_XML_NO_CLOSE, 500, halfEdgeCrossShot());
+  try {
+    await h.handler.handle();
+    assert.ok(
+      h.infos.some((i) => i.message.includes("对称双叉")),
+      "右叉不贴边时镜像对判据也必须生效（旧代码在这一步漏判）",
+    );
+    for (const tap of h.taps) {
+      assert.ok(
+        !(Math.abs(tap.x - 60) <= 30 && Math.abs(tap.y - 60) <= 60),
+        `贴边的左叉是装饰对的一员，不得被点击，实际点在 (${tap.x},${tap.y})`,
+      );
+    }
+  } finally {
+    h.restore();
+  }
+});
+
+/* -------------------------------------------------------------------------- */
+/*      2026-12-28 Play 识别「一次到位」修复的契约（12-28.log 1613→1666）      */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 同帧画「蓝色海报假条（9.4% 高度）+ 真胶囊」的 1236×2664 截图。
+ * 复刻 ShopBack 海报：白色标题字把蓝色背景截出一条又宽又扁的
+ * 「蓝条」，findInstallPill 在 (349,265) 假命中——11% 搜索域
+ * 拦不住它（真机假命中就在 9.4%）。同帧左上角画一颗真胶囊。
+ */
+function capsuleOverBluePoster(): { width: number; height: number; data: Uint8Array } {
+  const W = 1236;
+  const H = 2664;
+  const data = new Uint8Array(W * H * 4);
+  // 蓝色海报底
+  for (let i = 0; i < W * H; i += 1) {
+    data[i * 4] = 60;
+    data[i * 4 + 1] = 70;
+    data[i * 4 + 2] = 220;
+    data[i * 4 + 3] = 255;
+  }
+  // 白色「标题字」把蓝底截出 240..270 一条扁蓝带（假 INSTALL 条）。
+  // 白字从 x=500 起：左侧留出 0..500 的蓝列，蓝列宽 500px，
+  // 落在 findInstallPill 的 [10%,42%] 屏宽形状闸内 → 必假命中。
+  for (let y = 180; y < 240; y += 1) {
+    for (let x = 500; x < 1180; x += 1) {
+      const i = (y * W + x) * 4;
+      data[i] = 245;
+      data[i + 1] = 245;
+      data[i + 2] = 245;
+    }
+  }
+  for (let y = 270; y < 330; y += 1) {
+    for (let x = 500; x < 1180; x += 1) {
+      const i = (y * W + x) * 4;
+      data[i] = 245;
+      data[i + 1] = 245;
+      data[i + 2] = 245;
+    }
+  }
+  // 真胶囊：暗底 (30,120) 170×46 + 白三角 + 白字行
+  const put = (x: number, y: number, c: [number, number, number]): void => {
+    if (x < 0 || y < 0 || x >= W || y >= H) return;
+    const i = (y * W + x) * 4;
+    data[i] = c[0];
+    data[i + 1] = c[1];
+    data[i + 2] = c[2];
+  };
+  const rect = (x0: number, y0: number, x1: number, y1: number, c: [number, number, number]): void => {
+    for (let y = y0; y <= y1; y += 1) for (let x = x0; x <= x1; x += 1) put(x, y, c);
+  };
+  rect(30, 120, 200, 166, [58, 58, 64]);
+  const cy = 143;
+  // ▶ 三角（帐篷形）
+  for (let dy = -11; dy <= 11; dy += 1) {
+    const rowHalf = Math.round(11 * (1 - Math.abs(dy) / 12) * 1.4);
+    for (let dx = -6; dx <= 6; dx += 1) {
+      if (dx >= -rowHalf && dx <= rowHalf) put(50 + dx, cy + dy, [250, 250, 250]);
+    }
+  }
+  // 「Google Play」白字行（11 个竖条）
+  for (let l = 0; l < 11; l += 1) {
+    const lx = 72 + l * 12;
+    rect(lx, cy - 13, lx + 8, cy + 13, [250, 250, 250]);
+    rect(lx + 2, cy - 8, lx + 5, cy + 8, [58, 58, 64]);
+  }
+  return { width: W, height: H, data };
+}
+
+suite.test("蓝条假命中与真胶囊同帧：locatePlay 必须选胶囊（12-28 候选顺序回归）", () => {
+  /**
+   * ══ 真机实测（12-28.log 1613→1666 行）══
+   * 旧顺序 findInstallPill 排第一：ShopBack 海报蓝条假命中
+   * (403,337)/(349,265) 先被返回，「本帧看到 Google Play，立刻点」
+   * 连点假条跳出应用市场；真胶囊永远轮不上——用户看到的
+   * 「唤起了四五次却不点真按钮」。新契约：胶囊判据严格，排首位。
+   */
+  const image = capsuleOverBluePoster();
+  // 前提 1：这张图上蓝条识别器确实会假命中（否则用例没测到东西）
+  const pill = findInstallPill(image);
+  assert.ok(pill, "fixture 必须让 findInstallPill 假命中（复刻真机海报）");
+  // 前提 2：胶囊识别器确实命中真胶囊
+  const capsule = findPlayCapsule(image);
+  assert.ok(capsule, "fixture 必须让 findPlayCapsule 命中真胶囊");
+  assert.ok(Math.abs(capsule.x - 115) <= 100 && Math.abs(capsule.y - 143) <= 40, `胶囊命中偏了：${JSON.stringify(capsule)}`);
+  // 契约：locatePlay 返回的是胶囊，不是蓝条
+  const h = harness(1_000, AD_XML_NO_CLOSE, 500, blankPng(120, 260));
+  try {
+    const found = (h.handler as unknown as { locatePlay: (i: unknown) => { x: number; y: number } | null }).locatePlay(image);
+    assert.ok(found, "locatePlay 必须给出 Play 位置");
+    assert.ok(
+      Math.abs(found.x - capsule.x) <= 60 && Math.abs(found.y - capsule.y) <= 40,
+      `必须点真胶囊 (${capsule.x},${capsule.y})，实际给出 (${found.x},${found.y})（蓝条假命中在 (${pill.x},${pill.y})）`,
+    );
+  } finally {
+    h.restore();
+  }
+});
+
+suite.test("预算顺延两次给满 45 秒、撞 185 秒硬顶后再加被拒", () => {
+  /**
+   * 用户 2026-12-28 改口径：基础 95 秒，两次顺延各 45 秒都给满，
+   * 总硬顶 185（95+45+45）。硬顶截断逻辑仍保留——倒计时自适应
+   * 路径可能先把预算垫高，granted≤0 时必须拒绝并落日志。
+   */
+  const h = harness(1_000, AD_XML_NO_CLOSE, 500, blankPng(120, 260));
+  try {
+    const handler = h.handler as unknown as {
+      adStartedAt: number;
+      deadlineAt: number;
+      segmentExtensions: number;
+      segmentExtendedMs: number;
+      sheetPausedMs: number;
+      extendBudgetForSegment: (label: string) => void;
+    };
+    handler.adStartedAt = 1_000_000;
+    handler.deadlineAt = 1_000_000 + 95_000;
+    handler.extendBudgetForSegment("测试一");
+    assert.equal(handler.deadlineAt, 1_000_000 + 140_000, "第一次顺延应给满 45 秒到 140 秒");
+    handler.extendBudgetForSegment("测试二");
+    assert.equal(handler.deadlineAt, 1_000_000 + 185_000, "第二次顺延应给满 45 秒到 185 秒");
+    handler.segmentExtensions = 0; // 绕过次数上限，专测硬顶闸
+    handler.extendBudgetForSegment("测试三");
+    assert.equal(handler.deadlineAt, 1_000_000 + 185_000, "已到 185 秒硬顶后不得再延长");
+    assert.ok(
+      h.infos.some((i) => i.message.includes("185 秒硬顶")),
+      "撞顶拒绝必须落日志",
+    );
+  } finally {
+    h.restore();
+  }
+});
+
+/* -------------------------------------------------------------------------- */
+/*        2026-12-28 四 bug 修复的契约（用户日志取证：12-25(5)/12-25塔/       */
+/*                    12-25Za/12-28Za1 四份日志）                              */
+/* -------------------------------------------------------------------------- */
+
+test("Bug4：视觉确认进入的广告，单轮读到「不在广告」+画面在动 → 不采信判闭", async () => {
+  /**
+   * ══ 真机实测（12-28Za1.log 674-677 行，用户录屏取证）══
+   * 入口层视觉连续 2 帧确认广告在播，主循环第 1 轮 Activity 名单
+   * 没命中就直接 return closed（elapsedMs 8243, attempts 0），
+   * 上层误报「轮盘页面意外关闭」，任务中断——手机还在放视频。
+   * 新契约：视觉确认过的进入，「已离开」必须连续 ≥2 轮 **且画面静止**
+   * 才采信；画面在动 = 视频还在播，清零重采，最多拖到预算按超时处理。
+   */
+  const dark = blankPng(120, 260, 20);
+  const light = blankPng(120, 260, 200);
+  const moving = (i: number): Buffer => (i % 2 === 0 ? dark : light);
+  const h = harness(1_000, HOST_XML, 500, moving, {
+    adEnteredByVision: true,
+    window: HOST_DESC,
+  });
+  try {
+    const outcome = await h.handler.handle();
+    const notAdLogs = h.infos.filter((i) => i.message.includes("不采信"));
+    assert.ok(
+      notAdLogs.length >= 2,
+      `单轮「不在广告」必须至少被驳回 2 次（实际 ${notAdLogs.length} 次）`,
+    );
+    assert.ok(
+      notAdLogs.some((i) => i.extra?.frameMoving === true),
+      "画面在动时必须记下 frameMoving:true，说明视频还在播",
+    );
+    assert.equal(
+      h.restarts(),
+      0,
+      "绝不允许在第 1 轮就 return closed 让上层误判「轮盘意外关闭」",
+    );
+    // 拖到预算耗尽 → 返回键脱困奏效 → closed（不是 skipped，见下一个用例）
+    assert.equal(outcome, "closed");
+    assert.ok(h.notices.includes(AD_TIMEOUT_NOTICE), "烧满预算必须先上超时文案");
+    assert.ok(
+      h.infos.some((i) => i.message.includes("返回键奏效")),
+      "预算耗尽后返回键把广告页退出，必须按 closed 交还上层",
+    );
+    assert.equal(h.backs(), 1, "判卡死重启前必须按过 1 次返回键");
+  } finally {
+    h.restore();
+  }
+});
+
+test("Bug4 另一半：视觉进入 + 连续两轮不在广告且画面静止 → 采信判闭", async () => {
+  const frozenShot = blankPng(120, 260, 20);
+  const h = harness(1_000, HOST_XML, 500, frozenShot, {
+    adEnteredByVision: true,
+    window: HOST_DESC,
+  });
+  try {
+    const outcome = await h.handler.handle();
+    assert.equal(outcome, "closed", "两轮静止后必须采信「广告已结束」");
+    const closed = h.infos.find(
+      (i) => i.message === "广告已结束" && i.extra?.note === "视觉确认进入后连续两轮不在广告页且画面静止",
+    );
+    assert.ok(closed, "判闭必须带上双保险依据的 note");
+    assert.equal(Number(closed.extra?.round), 2, "第 2 轮即应采信，不许拖烧预算");
+    assert.equal(h.restarts(), 0);
+    assert.equal(h.backs(), 0, "静止判闭走不到返回键/重启");
+  } finally {
+    h.restore();
+  }
+});
+
+test("Bug1/3：判卡死重启前先按返回键，奏效就不重启、按 closed 交还", async () => {
+  /**
+   * ══ 真机实测（12-25(5).log 与 12-25Za.log）══
+   * Play 徽标只亮 2~3 秒抓不到 → 唤醒空转烧满预算 → force-stop 重启，
+   * 而返回键一步就能关掉广告页。新契约：giveUpAndRestart 里
+   * 每支广告限按 1 次返回键，重读屏幕确认离开就直接 closed。
+   */
+  const h = harness(1_000, AD_XML_DEAD_CLOSE, 500, blankPng(120, 260), {
+    afterBack: { desc: HOST_DESC, xml: HOST_XML },
+  });
+  try {
+    const outcome = await h.handler.handle();
+    assert.equal(outcome, "closed", "返回键奏效必须按 closed 交还上层");
+    assert.equal(h.restarts(), 0, "奏效了就不能再 force-stop");
+    assert.equal(h.backs(), 1, "返回键恰好按 1 次");
+    assert.ok(
+      h.infos.some((i) => i.message.includes("返回键奏效")),
+      "必须记下「返回键奏效，无需重启应用」",
+    );
+  } finally {
+    h.restore();
+  }
+});
+
+test("Bug5：返回键后落在应用市场 → 先拉回复查，确认真回宿主才 closed", async () => {
+  /**
+   * ══ 真机实测（12-28.log 1129→1212 行，轮盘第 5 支 Míntegral）══
+   * 控件树叉点下瞬间 SDK 切 endcard，同坐标是「前往应用市场」→
+   * 跳到 com.hihonor.appmarket；烧满预算判卡死，返回键退掉广告页
+   * 但落回的还是应用市场。旧判定只看「不在广告页」就谎报
+   * closed，上层空等奖励 → 第六轮误报「轮盘页面意外关闭」中断。
+   * 新契约：返回键后必须查前台包名；在外部应用先 bringAppToFront
+   * 拉回再复查，确认真的回到宿主且不在广告页才 closed。
+   */
+  const h = harness(1_000, AD_XML_DEAD_CLOSE, 500, blankPng(120, 260), {
+    afterBack: {
+      desc: "com.hihonor.appmarket/.MainActivity",
+      xml: HOST_XML,
+      pkg: "com.hihonor.appmarket",
+    },
+  });
+  try {
+    const outcome = await h.handler.handle();
+    assert.equal(outcome, "closed", "拉回成功且不在广告页，最终仍应 closed 交还");
+    assert.equal(h.backs(), 1);
+    assert.equal(h.brings(), 1, "返回键后停在应用市场必须先拉回一次");
+    assert.equal(h.restarts(), 0, "拉回奏效就不该 force-stop");
+    assert.ok(
+      h.warns.some((i) => i.message.includes("返回键后前台不在应用里")),
+      "必须记下「返回键后前台不在应用里，先拉回再复查」",
+    );
+    assert.ok(
+      h.infos.some((i) => i.message.includes("已回到应用且广告页已关闭")),
+      "closed 的日志必须写明「已回到应用」这一前置条件成立",
+    );
+  } finally {
+    h.restore();
+  }
+});
+
+test("Bug5 另一半：拉不回应用市场（bringAppToFront 无效）→ 按原路重启 skipped", async () => {
+  /**
+   * 拉回失败说明手机仍停在外部应用，此时「不在广告页」毫无意义，
+   * 绝不能按 closed 谎报广告看完——必须走 force-stop 重启，
+   * 返回 skipped 让上层重走任务流程。
+   */
+  const h = harness(1_000, AD_XML_DEAD_CLOSE, 500, blankPng(120, 260), {
+    afterBack: {
+      desc: "com.hihonor.appmarket/.MainActivity",
+      xml: HOST_XML,
+      pkg: "com.hihonor.appmarket",
+      bringFails: true,
+    },
+  });
+  try {
+    const outcome = await h.handler.handle();
+    assert.equal(outcome, "skipped", "人还在应用市场，必须按卡死重启处理");
+    assert.equal(h.brings(), 1);
+    assert.equal(h.restarts(), 1, "拉回失败必须 force-stop 重启");
+    assert.equal(
+      h.infos.some((i) => i.message.includes("返回键奏效")),
+      false,
+      "停在外部应用时绝不允许记「返回键奏效」",
+    );
+  } finally {
+    h.restore();
+  }
+});
+
+test("Bug1：安装浮层盲点 2 次耗尽后按返回键，而不是空转到超时", async () => {
+  /**
+   * ══ 真机实测（12-25(5).log 5550→5626 行）══
+   * 点中 Play → 商店安装浮层弹出 → 右上角盲点 2 次全空 → 旧代码
+   * 只剩「点页面唤醒」空转到 91290ms 超时重启。新契约：盲点配额
+   * 用尽的当轮就按返回键关浮层（每支广告限 1 次），交回主循环重识别。
+   */
+  const h = harness(1_000, SHEET_XML, 500, blankPng(120, 260));
+  try {
+    await h.handler.handle();
+    assert.equal(h.backs() >= 1, true, "浮层盲点耗尽后必须按过返回键");
+    assert.equal(
+      h.backTapSnapshots[0],
+      2,
+      `第一次返回键必须发生在 2 次盲点之后（实际此前已点 ${h.backTapSnapshots[0]} 次）`,
+    );
+    assert.ok(
+      h.infos.some((i) => i.message.includes("安装浮层盲点两次无效")),
+      "必须记下「安装浮层盲点两次无效，按返回键关掉浮层」",
+    );
+  } finally {
+    h.restore();
+  }
+});
+
+test("Bug2：模型报「下一段快进箭头 »」→ 点它、不判广告结束；点空 3 次拉黑", async () => {
+  /**
+   * ══ 真机实测（12-25塔.log 3115/3121 行）══
+   * Binance 广告右上角 » 被形状层误判成 close@0.68（差 0.02 不过闸），
+   * 模型旧 prompt 只问关闭入口 → 「模型没有找到关闭入口」→ 重启。
+   * 新契约：aiLook 允许报 kind:"arrow"，命中走箭头逻辑——点击 +
+   * 状态条文案「多段广告」；点了没换段与形状层同口径累计，
+   * 3 次拉黑，第 4 次直接拒绝（防 CapCut 假箭头那类海报图案）。
+   */
+  let lookCount = 0;
+  const h = harness(1_000, AD_XML_DEAD_CLOSE, 500, blankPng(120, 260), {
+    aiLook: async () => {
+      lookCount += 1;
+      return { region: "top", kind: "arrow", x: 100, y: 10, reason: "右上角 » 双箭头" };
+    },
+  });
+  try {
+    await h.handler.handle();
+    const arrowTaps = h.taps.filter((t) => Math.abs(t.x - 100) <= 6 && Math.abs(t.y - 15) <= 6);
+    assert.ok(
+      arrowTaps.length >= 1,
+      `模型报箭头后必须真的点击（top 带原点换算 ≈(100,15)，实际点击：${JSON.stringify(h.taps)}）`,
+    );
+    assert.ok(
+      arrowTaps.length <= 3,
+      `同一位置点空 3 次必须拉黑，实际点了 ${arrowTaps.length} 次`,
+    );
+    assert.ok(
+      h.infos.some((i) => i.message.includes("模型指出下一段快进箭头")),
+      "必须记下模型箭头决策日志",
+    );
+    assert.ok(
+      h.infos.some((i) => i.message.includes("模型报的箭头位置已拉黑")),
+      "第 4 次再报同位必须走拉黑闸",
+    );
+    assert.ok(
+      h.notices.includes("多段广告，点箭头进入下一段"),
+      "箭头点击必须上进度条「多段广告」文案，绝不能混进「广告结束」",
+    );
+    assert.equal(
+      h.restarts(),
+      1,
+      "箭头烧到预算后按既有契约仍走「超时→返回键无效→重启」（桩里前台一直是广告 Activity）",
+    );
+    assert.ok(lookCount >= 4, `模型至少被问过 4 次才有拉黑证据（实际 ${lookCount} 次）`);
+  } finally {
+    h.restore();
+  }
+});
+
+test("Bug1(12-28)：见过倒计时+Play 连找 3 帧落空 → 让位模型层，箭头被点", async () => {
+  /**
+   * ══ 真机实测（12-28.log 531→589 行，荣耀Magic9 ShopBack 第 1 支）══
+   * 第 1 轮 DOM 读到倒计时（sawCountdown=true）后倒计时消失；
+   * 画面上只有左上角 ▶| 换段圆钮（只有模型层认得），没有 Play 徽标、
+   * 没有叉。旧代码：唤醒闸条件 `sawCountdown || elapsed<60s` 恒开 +
+   * flashPlay 搜索失败不记配额 → 每轮都掉进 flashPlay 空转，
+   * askVision 一轮都没执行，91972ms 超时重启（用户圈出的按钮没被点）。
+   * 新契约：连续 3 帧找不到 Play 就让位模型层，箭头必须被点到。
+   */
+  let firstDump = true;
+  const xml = () => {
+    if (firstDump) {
+      firstDump = false;
+      return `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="" resource-id="com.nwz.ichampclient:id/inter_container" class="android.widget.FrameLayout" content-desc="" clickable="false" enabled="true" bounds="[0,0][1236,2664]" />
+  <node index="1" text="30" resource-id="" class="android.widget.TextView" content-desc="" clickable="false" enabled="true" bounds="[1120,80][1180,140]" />
+</hierarchy>`;
+    }
+    return AD_XML_NO_CLOSE;
+  };
+  const h = harness(1_000, xml, 500, blankPng(120, 260), {
+    aiLook: async () => ({
+      region: "top",
+      kind: "arrow",
+      x: 100,
+      y: 10,
+      reason: "左上角 ▶| 快进圆钮",
+    }),
+  });
+  try {
+    await h.handler.handle();
+    assert.ok(
+      h.infos.some((i) => i.message.includes("这一帧没有看到 Google Play")),
+      "前几轮应先进唤醒路径（保持 12-23 修复的唤醒优先）",
+    );
+    assert.ok(
+      h.infos.some((i) => i.message.includes("模型指出下一段快进箭头")),
+      "连续 3 帧找不到 Play 后必须放行进模型层，箭头决策要落日志",
+    );
+    // 截图桩是 120×260，top 带原点 y = 260×2% = 5 → 模型 (100,10) 换算回整屏 ≈ (100,15)
+    const arrowTaps = h.taps.filter((t) => Math.abs(t.x - 100) <= 6 && Math.abs(t.y - 15) <= 6);
+    assert.ok(
+      arrowTaps.length >= 1,
+      `模型报的左上角箭头必须真的被点击，实际点击：${JSON.stringify(h.taps)}`,
+    );
   } finally {
     h.restore();
   }

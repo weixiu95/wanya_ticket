@@ -111,7 +111,7 @@ export interface SkillDeps {
     bottomPng: Buffer,
   ) => Promise<{
     region: "top" | "bottom";
-    kind: "close" | "play" | "countdown";
+    kind: "close" | "play" | "countdown" | "arrow";
     x: number;
     y: number;
     reason: string;
@@ -873,6 +873,8 @@ export class StarAdSkill {
       }
 
       let adEntry: "ad" | "no-ads" | "timeout" | "aborted" = enteredAd ? "ad" : "timeout";
+      /** 入口靠视觉连续确认（Activity 名单没命中）时传给 AdHandler 复核 */
+      let adViaVision = false;
       if (!enteredAd) {
         if (await stopIfNoMoreAds(this.deps, result, { stage: "spin", current: round, total: maxRounds })) {
           break;
@@ -918,6 +920,7 @@ export class StarAdSkill {
           },
         );
         adEntry = entry.state;
+        adViaVision = entry.state === "ad" && entry.viaVision === true;
       }
 
       if (adEntry === "aborted") {
@@ -946,6 +949,7 @@ export class StarAdSkill {
         ...(this.deps.aiQuiz ? { aiQuiz: this.deps.aiQuiz } : {}),
         ...(this.deps.aiPlayLocate ? { aiPlayLocate: this.deps.aiPlayLocate } : {}),
         ...(this.deps.aiLocateText ? { aiLocateText: this.deps.aiLocateText } : {}),
+        ...(adViaVision ? { adEnteredByVision: true } : {}),
         onStatus: (message) => this.deps.onProgress?.("ad", round, maxRounds, message),
       });
       const outcome = await adHandler.handle();

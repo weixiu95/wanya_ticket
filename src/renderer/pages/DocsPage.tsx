@@ -120,7 +120,7 @@ const SECTIONS: Array<{ heading: string; intro?: string; steps?: Step[]; list?: 
       },
       {
         title: "「注意须知」",
-        detail: "程序是通过识别定位来操作，建议提前关闭微信或者QQ这类需要频繁接收消息的软件，避免因为消息弹出遮盖按钮影响识别准确性。",
+        detail: "程序是通过识别定位来操作，建议提前关闭微信或QQ这类需要频繁接收消息的软件，或者将微信或QQ等软件设置为静默通知模式，避免因为消息弹出遮盖按钮影响识别准确性。且将系统字体设置为系统默认字体或较为标准的字体再使用，切勿使用花哨或艺术字体，否则会影响识别准确性。并且将手机设置为USB调试状态或充电状态下禁止息屏或休眠，以免手机息屏中断程序运行。",
       }
     ],
   },
@@ -140,7 +140,7 @@ export function DocsPage({ report, onBack }: DocsPageProps): React.JSX.Element {
   // 自动识别手机品牌，用于机型引导的默认选中项
   const primaryDevice =
     report?.devices.find((item) => item.state === "device") ?? report?.devices[0] ?? null;
-  const detectedVendor = primaryDevice?.spec?.vendor ?? null;
+  const detectedVendor = primaryDevice?.spec?.vendor ?? null;                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           
 
   return (
     <div className="page page-enter">

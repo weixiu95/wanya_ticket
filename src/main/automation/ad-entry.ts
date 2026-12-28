@@ -99,7 +99,8 @@ export interface AdStartDeps {
 
 /** 等待广告开始的结果 */
 export type AdStartResult =
-  | { state: "ad" }
+  /** viaVision=true：广告页 Activity 名单没命中、靠视觉连续确认判定的进入 */
+  | { state: "ad"; viaVision?: boolean }
   | { state: "no-ads" }
   | { state: "timeout" }
   | { state: "aborted" };
@@ -124,11 +125,23 @@ export async function waitForAdStartWithRetry(
 
   for (;;) {
     const result = await waitForAdStart(deps);
-    // 进广告 / 用户中止 / 超时（超时说明画面既不是广告也不是不足弹窗，
-    // 属于异常状态，不做梯度重试，交调用方按原有分支处理）直接返回
-    if (result.state !== "no-ads") {
+    // 进广告 / 用户中止直接返回
+    if (result.state === "ad" || result.state === "aborted") {
       return result;
     }
+
+    /**
+     * no-ads（广告不足弹窗）与 timeout 都进梯度重试。
+     *
+     * ══ 真机实测（2026-12-28 荣耀Magic9 轮盘第 2 支，用户截图取证）══
+     * 旧代码把 timeout 当终局直接返回（注释称"异常状态交调用方处理"）：
+     * 关掉「廣告不足」弹窗后按钮进入「重試：60秒」冷却变灰，retryTap
+     * 点了灰按钮（无效），waitForAdStart 盯着一张既不是广告也不是
+     * 弹窗的冷却页空转 62 秒返回 timeout，上层红字谎称「五次等待
+     * 点击尝试均无广告」——实际只等了 1 次 15 秒。timeout 恰恰说明
+     * 「点了没反应」，正是该换更长一档等待再试的场景，与 no-ads
+     * 同走五档梯度（15s→30s→60s→3m→5m，累计约 7 分钟）。
+     */
 
     /**
      * ══ 真机实测（2026-12-25 16:55 游戏券第 3 轮，用户截图取证）══
@@ -410,7 +423,16 @@ export async function waitForAdStart(deps: AdStartDeps): Promise<AdStartResult> 
               elapsedMs: elapsed,
               sightings: adSightings,
             });
-            return { state: "ad" };
+            /**
+             * ══ 真机实测（2026-12-28 Za 轮盘第 1 支，用户录屏取证）══
+             * 视觉连续 2 帧确认进入广告，7 秒后 AdHandler 主循环第一轮
+             * adShowingFrom（Activity + 控件树）却判「不在广告」直接
+             * return closed——手机其实还停在广告页。两套判定自相矛盾，
+             * 后者一票否决，上层误以为广告看完回轮盘，最终报
+             * 「轮盘页面意外关闭」。标志传给 AdHandler：视觉确认过的
+             * 进入，前几轮「不在广告」必须连续复核才采信。
+             */
+            return { state: "ad", viaVision: true };
           }
           logger.debug("ad", "视觉判定画面像广告素材，等下一帧复核", { elapsedMs: elapsed });
         } else if (screen && screen.state !== "searching") {

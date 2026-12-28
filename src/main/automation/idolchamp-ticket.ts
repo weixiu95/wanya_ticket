@@ -211,7 +211,7 @@ export class GameTicketSkill {
         result.notice = NO_MORE_ADS_NOTICE;
         break;
       }
-      if (entered !== "ad") {
+      if (entered !== "ad" && entered !== "ad-vision") {
         result.errorMessage =
           entered === "no-ad" ? NO_ADS_RETRY_FAILED_MESSAGE : NO_ADS_ERROR_MESSAGE;
         this.emit("spin", round, maxRounds, result.errorMessage);
@@ -222,7 +222,7 @@ export class GameTicketSkill {
 
       /* ---- 4. 交给统一广告处理器（75 秒预算 / 未知广告重启） ---- */
       this.emit("ad", round, maxRounds, "处理游戏券广告");
-      const outcome = await this.runAd(round, maxRounds);
+      const outcome = await this.runAd(round, maxRounds, entered === "ad-vision");
 
       if (outcome === "aborted") {
         result.aborted = true;
@@ -566,7 +566,7 @@ export class GameTicketSkill {
   private async confirmAdEntry(
     round: number,
     total: number,
-  ): Promise<"ad" | "cooldown" | "exhausted" | "no-ad" | "aborted"> {
+  ): Promise<"ad" | "ad-vision" | "cooldown" | "exhausted" | "no-ad" | "aborted"> {
     try {
       const desc = await this.deps.driver.getForegroundWindowDescription(this.deps.serial);
       if (isAdActivityDescription(desc)) {
@@ -623,11 +623,14 @@ export class GameTicketSkill {
     if (entry.state === "aborted") {
       return "aborted";
     }
-    return entry.state === "ad" ? "ad" : "no-ad";
+    if (entry.state !== "ad") {
+      return "no-ad";
+    }
+    return entry.viaVision ? "ad-vision" : "ad";
   }
 
   /** 交给统一广告处理器 */
-  private async runAd(round: number, total: number): Promise<string> {
+  private async runAd(round: number, total: number, viaVision = false): Promise<string> {
     const handler = new AdHandler({
       driver: this.deps.driver,
       serial: this.deps.serial,
@@ -640,6 +643,7 @@ export class GameTicketSkill {
       ...(this.deps.aiQuiz ? { aiQuiz: this.deps.aiQuiz } : {}),
       ...(this.deps.aiPlayLocate ? { aiPlayLocate: this.deps.aiPlayLocate } : {}),
       ...(this.deps.aiLocateText ? { aiLocateText: this.deps.aiLocateText } : {}),
+      ...(viaVision ? { adEnteredByVision: true } : {}),
       onStatus: (message) => this.emit("ad", round, total, message),
     });
     const outcome = await handler.handle();

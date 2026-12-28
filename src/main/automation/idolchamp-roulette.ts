@@ -26,7 +26,7 @@
 import type { UiNode } from "../../shared/api";
 import type { AdbDriver } from "../device/adb";
 import type { Logger } from "../core/logger";
-import { AdHandler, clearLeftoverAdIfPresent, type AdOutcome } from "./ad-handler";
+import { AdHandler, clearLeftoverAdIfPresent, leftHostApp, type AdOutcome } from "./ad-handler";
 import { parseUiNodes, nodeCenter, adStillOpen } from "./ad-handler";
 import { dismissAdCooldown, dismissNoMoreAds, NO_MORE_ADS_NOTICE } from "./ad-cooldown";
 import {
@@ -130,7 +130,7 @@ export interface RouletteSkillDeps {
     bottomPng: Buffer,
   ) => Promise<{
     region: "top" | "bottom";
-    kind: "close" | "play" | "countdown";
+    kind: "close" | "play" | "countdown" | "arrow";
     x: number;
     y: number;
     reason: string;
@@ -576,9 +576,18 @@ export class RouletteSkill {
      * 定位照走，不值得为它烧掉大半个「打开轮盘页面」节点的预算。
      */
     const beforeNodes = await this.getNodes(6_000);
+    /**
+     * ══ 真机实测（2026-12-28 轮盘第 5 支，用户日志取证）══
+     * 广告在应用市场页超时自动结算后，「恭喜！已獲得 Ruby」弹窗
+     * 压在首页上。预检只认签到弹层的关闭 id，不认奖励弹窗的
+     * 「確定」（btnOk），像素定位对着弹窗背后的轮盘图标点了个空，
+     * 报「点击轮盘图标后未出现轮盘页面」→ 误判「轮盘页面意外关闭」
+     * 中断任务。奖励弹窗一并纳入预检：先点「確定」收下再点图标。
+     */
     const popupClose =
       RouletteSkill.findById(beforeNodes, IDS.popupClose) ??
-      RouletteSkill.findById(beforeNodes, IDS.popupMuteToday);
+      RouletteSkill.findById(beforeNodes, IDS.popupMuteToday) ??
+      RouletteSkill.findById(beforeNodes, IDS.rewardConfirm);
     if (popupClose) {
       const pc = nodeCenter(popupClose);
       this.deps.logger.info("roulette", "首页压着签到弹层，先点关闭", { x: pc.x, y: pc.y });
@@ -604,7 +613,8 @@ export class RouletteSkill {
         dumpFailed = false;
         popupGone =
           !RouletteSkill.findById(checkNodes, IDS.popupClose) &&
-          !RouletteSkill.findById(checkNodes, IDS.popupMuteToday);
+          !RouletteSkill.findById(checkNodes, IDS.popupMuteToday) &&
+          !RouletteSkill.findById(checkNodes, IDS.rewardConfirm);
         if (!popupGone && i === 0) {
           this.deps.logger.warn("roulette", "swipe 点击没关掉签到弹层，改用原生 tap 补一次", {
             x: pc.x,
@@ -867,6 +877,8 @@ export class RouletteSkill {
     } catch {
       enteredAd = false;
     }
+    /** 入口是视觉确认的（Activity 名单没命中），传给 AdHandler 复核用 */
+    let adViaVision = false;
 
     if (!enteredAd) {
       // 还没进广告：先看弹窗。额度用完就结束本阶段；要再等几秒就等完重试。
@@ -905,10 +917,11 @@ export class RouletteSkill {
         this.emit("spin", spin, total, NO_ADS_RETRY_FAILED_MESSAGE);
         return false;
       }
+      adViaVision = entry === "ad-vision";
     }
 
     // 4. 交给广告处理器（内部处理视频/答题/小游戏/下载四种类型）
-    const adOutcome = await this.runAd(spin, total);
+    const adOutcome = await this.runAd(spin, total, adViaVision);
 
     if (adOutcome === "aborted") {
       return false;
@@ -1044,15 +1057,40 @@ export class RouletteSkill {
    * 才返回 no-ad 交调用方红字终止。
    * 结果只有三种：ad（确实进了广告）、no-ad（没广告/超时没进广告）、aborted。
    */
-  private async waitForAdEntry(spin: number, total: number): Promise<"ad" | "no-ad" | "aborted"> {
+  private async waitForAdEntry(
+    spin: number,
+    total: number,
+  ): Promise<"ad" | "ad-vision" | "no-ad" | "aborted"> {
     const { logger } = this.deps;
 
-    /** 梯度等待后重新点击观看按钮；按钮不在或点了失败都算重试失败 */
+    /**
+     * 梯度等待后重新点击观看按钮；按钮不在、仍在冷却、或点了失败都算重试失败。
+     *
+     * ══ 真机实测（2026-12-28 荣耀Magic9 轮盘第 2 支，用户截图取证）══
+     * 「廣告不足」弹窗关掉后按钮进入「重試：N秒」冷却、整颗变灰。
+     * 旧代码只看按钮节点在不在，不看 enabled，对着灰按钮空点；
+     * 游戏券那边（idolchamp-ticket.confirmAdEntry）当初就是靠
+     * 「先 dismissAdCooldown 等完界面秒数」修的同款问题。这里对齐：
+     * 冷却未结束就返回 false，让外壳换下一档更长的等待再来。
+     */
     const retryTap = async (): Promise<boolean> => {
-      const nodes = await this.getNodes();
+      let nodes = await this.getNodes();
+      const blocked = await this.clearCooldown(nodes, spin, total);
+      if (blocked === "aborted") {
+        return false;
+      }
+      if (blocked === "waited") {
+        // 冷却已按界面秒数等完：重抓一帧，按钮多半恢复可点（对齐游戏券那边）
+        nodes = await this.getNodes();
+        logger.info("roulette", "重试时读到冷却并已等完，重查按钮状态", { spin });
+      }
       const joinBtn = RouletteSkill.findById(nodes, IDS.rouletteJoin);
       if (!joinBtn) {
         logger.warn("roulette", "重试点击时找不到观看按钮", { spin });
+        return false;
+      }
+      if (!joinBtn.enabled) {
+        logger.warn("roulette", "观看按钮仍是灰的（未读到冷却倒计时），本轮不点", { spin });
         return false;
       }
       const jc = nodeCenter(joinBtn);
@@ -1075,7 +1113,7 @@ export class RouletteSkill {
       retryTap,
     );
     if (result.state === "ad") {
-      return "ad";
+      return result.viaVision ? "ad-vision" : "ad";
     }
     if (result.state === "aborted") {
       return "aborted";
@@ -1087,7 +1125,7 @@ export class RouletteSkill {
     return "no-ad";
   }
 
-  private async runAd(spin: number, total: number): Promise<AdOutcome> {
+  private async runAd(spin: number, total: number, viaVision = false): Promise<AdOutcome> {
     const { logger, driver, serial, humanPause, isStopped } = this.deps;
     this.emit("ad", spin, total, "处理广告");
     const adHandler = new AdHandler({
@@ -1104,6 +1142,7 @@ export class RouletteSkill {
       ...(this.deps.aiQuiz ? { aiQuiz: this.deps.aiQuiz } : {}),
       ...(this.deps.aiPlayLocate ? { aiPlayLocate: this.deps.aiPlayLocate } : {}),
       ...(this.deps.aiLocateText ? { aiLocateText: this.deps.aiLocateText } : {}),
+      ...(viaVision ? { adEnteredByVision: true } : {}),
       onStatus: (message) => this.emit("ad", spin, total, message),
     });
 

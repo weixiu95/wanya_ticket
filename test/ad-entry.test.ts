@@ -355,4 +355,70 @@ test("重试点击第一次失败（冷却中）、第二次成功进广告：�
   assert.equal(retryCalls, 2);
 });
 
+/**
+ * ══ 契约（2026-12-28 13:48 荣耀Magic9 轮盘第 2 支，用户截图取证）══
+ * 旧外壳把 waitForAdStart 的 timeout 当终局直接返回：关掉「廣告不足」
+ * 弹窗后按钮进入「重試：60秒」冷却，retryTap 点到灰按钮没反应，
+ * 等待循环盯着一张「既不是广告也不是弹窗」的冷却页空转到 62 秒超时
+ * → 上层红字谎称「五次等待点击尝试均无广告」，实际只等了 1 次 15 秒。
+ * 新契约：timeout 与 no-ads 同走五档梯度；冷却页在第 2 档等完后
+ * 按钮恢复，正常进广告。
+ */
+test("等待超时（冷却页无广告）也进梯度重试：第 2 档按钮恢复后进广告", async () => {
+  let waitedMs = 0;
+  let retryCalls = 0;
+  const result = await waitForAdStartWithRetry(
+    baseDeps({
+      // 画面永远「其它」：不弹广告不足、也不进广告 → waitForAdStart 只能超时
+      screenshot: async () => shot(200, 400),
+      aiClassify: async () => ({ state: "other", confirm: null }),
+      maxWaitMs: 8_000,
+      humanPause: async (ms?: number) => {
+        waitedMs += ms ?? 800;
+        return true;
+      },
+      now: () => waitedMs,
+      foregroundDescription: async () =>
+        retryCalls >= 2
+          ? "Window{20c5a01 u0 com.nwz.ichampclient/com.fyber.inneractive.sdk.activities.InneractiveFullscreenAdActivity}"
+          : "Window{abc u0 com.nwz.ichampclient/.MainActivity}",
+    }),
+    async () => {
+      retryCalls += 1;
+      // 第 1 次重试点在冷却里的灰按钮（点了没广告），第 2 次按钮恢复
+      return true;
+    },
+  );
+  assert.equal(result.state, "ad", "timeout 不再一票终局，梯度走完照样能进广告");
+  assert.equal(retryCalls, 2);
+  assert.ok(waitedMs >= AD_INSUFFICIENT_WAITS_MS[0], "至少等满第一档 15 秒");
+});
+
+test("超时+按钮始终点不到：五档梯度全部走完才放弃，返回的仍是超时态", async () => {
+  let waitedMs = 0;
+  let retryCalls = 0;
+  const result = await waitForAdStartWithRetry(
+    baseDeps({
+      screenshot: async () => shot(200, 400),
+      aiClassify: async () => ({ state: "other", confirm: null }),
+      maxWaitMs: 5_000,
+      humanPause: async (ms?: number) => {
+        waitedMs += ms ?? 800;
+        return true;
+      },
+      now: () => waitedMs,
+    }),
+    async () => {
+      retryCalls += 1;
+      return false;
+    },
+  );
+  assert.equal(result.state, "timeout");
+  assert.equal(retryCalls, AD_INSUFFICIENT_WAITS_MS.length, "五档每档都要试一次点击");
+  assert.ok(
+    waitedMs >= AD_INSUFFICIENT_WAITS_MS.reduce((a, b) => a + b, 0),
+    `梯度等待必须走满（≥585秒），实际 ${waitedMs}ms`,
+  );
+});
+
 void suite.run();

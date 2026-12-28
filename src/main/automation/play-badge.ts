@@ -200,10 +200,14 @@ export function findInstallPill(image: RgbaImage): { x: number; y: number } | nu
    * 20% → 14%（2026-12-24 真机，同 findPlayBadge 的收紧理由）：
    * Míntegral 广告左上角的蓝色「MY SUPERMARKET」招牌在 8%~13% 高度，
    * 又宽又扁、纯蓝，正好命中本函数所有形状闸，早检路照着它点下去
-   * 触发了商店跳转。真正的 INSTALL 蓝条贴屏幕顶端（y < 10%），
-   * 收到 14% 保留余量又能排除游戏 UI 内容区。
+   * 触发了商店跳转。真正的 INSTALL 蓝条贴屏幕顶端（y < 10%）。
+   * 14% → 11%（2026-12-28 真机，用户截图取证）：ShopBack 海报的
+   * 蓝色背景在 12.6% 高度被白色标题字截断出一条「又宽又扁的蓝条」，
+   * 假命中 (403,337) 被当 Play 徽标连点两次，点进了应用市场；
+   * 真胶囊/蓝条都在 10% 以内（同帧真命中 (122,202)=7.6%），
+   * 收到 11% 即可排除海报背景区。
    */
-  const yEnd = Math.floor(height * 0.14);
+  const yEnd = Math.floor(height * 0.11);
   const xEnd = Math.floor(width * 0.5);
   let minX = width;
   let minY = height;
@@ -402,14 +406,23 @@ export function bottomLeftCountdown(image: RgbaImage): boolean {
  * 四色的（findPlayBadge 要求蓝黄红同现，白色三角同样认不到）。
  * 结果用户都截到图了，程序却判「找不到关闭控件」重启。
  *
- * 判据（滑窗限定在屏幕左上角带内）：
- *   1. 暗底：整窗 ≥60% 像素是深色（深灰胶囊压在任意画面上都成立）；
- *   2. 白像素按列投影切成簇：第一簇窄（≤36px，播放三角）、
- *      第二簇宽（≥40px，文字行），两簇之间有空隙——
+ * 判据（滑窗限定在屏幕左上角带内，按屏幕宽度自适应尺度）：
+ *   1. 暗底：整窗 ≥50% 像素是深色（深灰胶囊压在任意画面上都成立）；
+ *   2. 亮像素按列投影切成簇：第一簇窄（播放三角）、
+ *      第二簇宽（文字行），两簇之间有空隙——
  *      「▶ Google Play」的固有结构。高光斑/文字块凑不出
  *      「窄簇+空隙+宽簇」的排布。
  * 只认 y < 22% 屏高、x < 60% 屏宽的窗口——这颗按钮固定出现在左上，
  * 画面中部的白字是广告文案，不是它。
+ *
+ * ══ 真机实测（2026-12-28 荣耀Magic9 ShopBack 大胶囊，用户截图取证）══
+ * 两个旧假设在这台机器上同时崩掉：
+ * 1. 「白字」阈值 >200：adb 截图经压缩后胶囊白字灰度只有 140~190，
+ *    整行文字一个像素都不达标——唤醒四五次，识别器全程「看不见」；
+ * 2. 固定 200×56 窗：这颗胶囊约 380×70（1236 宽屏基准），
+ *    小窗只能裁到半截字，永远凑不出「窄团+空隙+宽行」整行结构。
+ * 改为：亮像素阈值降到 >140（暗底占比闸不变，误报由假点黑名单兜底），
+ * 窗口按屏宽跑两档尺度（基准 200×56 与 1.9×），各自判据随尺度缩放。
  *
  * @returns 胶囊中心（点它即可跳转）；找不到返回 null
  */
@@ -420,7 +433,18 @@ export function findPlayCapsule(image: RgbaImage): { x: number; y: number } | nu
 
   const isWhite = (x: number, y: number): boolean => {
     const i = (y * width + x) * 4;
-    return (data[i] ?? 0) > 200 && (data[i + 1] ?? 0) > 200 && (data[i + 2] ?? 0) > 200;
+    const r = data[i] ?? 0;
+    const g = data[i + 1] ?? 0;
+    const b = data[i + 2] ?? 0;
+    // >140：真机 adb 截图里胶囊白字被压缩到 140~190（2026-12-28），
+    // 旧值 >200 在这类机型上整行失明。
+    // 低饱和闸（max-min<45）：胶囊白字是灰白（r≈g≈b），彩色亮背景
+    // （黄色海报底 230,210,160 / 蓝色底）通道差大，不算白字——
+    // 否则阈值降到 140 后整片亮底都会污染白像素包围盒判据。
+    // 误报风险由暗底占比 + 结构判据 + 假点黑名单（同点 ≥3 次无效拉黑）共同兜底。
+    const min = Math.min(r, g, b);
+    const max = Math.max(r, g, b);
+    return min > 140 && max - min < 45;
   };
   const isDark = (x: number, y: number): boolean => {
     const i = (y * width + x) * 4;
@@ -429,162 +453,175 @@ export function findPlayCapsule(image: RgbaImage): { x: number; y: number } | nu
 
   let best: { x: number; y: number; white: number } | null = null;
 
-  // 胶囊约 180×48，用 200×56 的窗按 8px 步进滑
-  const winW = Math.min(200, maxX);
-  const winH = Math.min(56, maxY);
+  /**
+   * 两档窗：s=1 是 2026-12-21 TikTok 小胶囊（1236 宽屏约 170×46）；
+   * s=1.9 是 2026-12-28 ShopBack 大胶囊（同屏约 380×70）。
+   * 其余判据阈值全部随 s 缩放。
+   */
+  for (const s of [1, 1.9]) {
+    const winW = Math.min(Math.round(200 * s), maxX);
+    const winH = Math.min(Math.round(56 * s), maxY);
+    const stride = Math.max(4, Math.round(8 * s));
 
-  for (let wy = 0; wy + winH <= maxY; wy += 8) {
-    for (let wx = 0; wx + winW <= maxX; wx += 8) {
-      let dark = 0;
-      let total = 0;
-      let whiteCount = 0;
-      // 列占用（每列是否有白像素）+ 白像素包围盒
-      const occupied: boolean[] = new Array(winW).fill(false);
-      let minWy = height;
-      let maxWy = -1;
-      let minWx = width;
-      let maxWx = -1;
+    for (let wy = 0; wy + winH <= maxY; wy += stride) {
+      for (let wx = 0; wx + winW <= maxX; wx += stride) {
+        let dark = 0;
+        let total = 0;
+        let whiteCount = 0;
+        // 列占用（每列是否有白像素）+ 白像素包围盒
+        const occupied: boolean[] = new Array(winW).fill(false);
+        let minWy = height;
+        let maxWy = -1;
+        let minWx = width;
+        let maxWx = -1;
 
-      for (let y = wy; y < wy + winH; y += 2) {
-        for (let x = wx; x < wx + winW; x += 2) {
-          total += 1;
-          if (isDark(x, y)) {
-            dark += 1;
+        for (let y = wy; y < wy + winH; y += 2) {
+          for (let x = wx; x < wx + winW; x += 2) {
+            total += 1;
+            if (isDark(x, y)) {
+              dark += 1;
+            }
+            if (isWhite(x, y)) {
+              whiteCount += 1;
+              occupied[x - wx] = true;
+              if (y < minWy) minWy = y;
+              if (y > maxWy) maxWy = y;
+              if (x < minWx) minWx = x;
+              if (x > maxWx) maxWx = x;
+            }
           }
-          if (isWhite(x, y)) {
-            whiteCount += 1;
-            occupied[x - wx] = true;
-            if (y < minWy) minWy = y;
-            if (y > maxWy) maxWy = y;
-            if (x < minWx) minWx = x;
-            if (x > maxWx) maxWx = x;
-          }
         }
-      }
 
-      // 1. 暗底占比（白字/三角本身占去一部分，0.5 已足够排除亮底文案）
-      if (dark / total < 0.5 || whiteCount < 14) {
-        continue;
-      }
-      // 白像素整体必须扁：胶囊文字行约 26px 高。
-      // 上限 38 排除大号广告文案（汉字 80~90px，被窗口裁到边缘时
-      // 行高虽能变小，但会被下面的「垂直居中」闸挡住）。
-      const rowH = maxWy - minWy;
-      const rowW = maxWx - minWx;
-      if (rowH < 10 || rowH > 38) {
-        continue;
-      }
-      // 胶囊整颗要被窗口包住：白字行必须位于窗口竖直方向的中部，
-      // 且整行宽度符合「▶ Google Play」的 130~200px 区间。
-      const rowMidY = (minWy + maxWy) / 2;
-      const winMidY = wy + winH / 2;
-      if (Math.abs(rowMidY - winMidY) > winH * 0.28) {
-        continue;
-      }
-      if (rowW < 100 || rowW > 210) {
-        continue;
-      }
-      // 白字行必须被暗底完整包住：上下各留 ≥6px 暗边。
-      // 大号广告文案被窗口裁切时白像素必然贴窗口上下边缘，
-      // 而胶囊里的文字行四周都是胶囊暗底。
-      if (minWy - wy < 6 || wy + winH - maxWy < 6) {
-        continue;
-      }
-
-      // 2. 列投影切簇：连续 occupied 列 = 一簇，空列 = 间隔
-      const clusters: Array<{ start: number; end: number }> = [];
-      let runStart = -1;
-      for (let col = 0; col <= winW; col += 2) {
-        const on = col < winW && occupied[col];
-        if (on && runStart < 0) {
-          runStart = col;
-        }
-        if (!on && runStart >= 0) {
-          clusters.push({ start: runStart, end: col });
-          runStart = -1;
-        }
-      }
-      if (clusters.length < 2) {
-        continue;
-      }
-      // 「▶ Google Play」整行约 150~190px 宽。短白字条（如 "zeta"、
-      // 时间戳）即便凑出窄-宽分界也不算胶囊。
-      const firstCluster = clusters[0];
-      const lastCluster = clusters[clusters.length - 1];
-      if (!firstCluster || !lastCluster) {
-        continue;
-      }
-      const totalW = lastCluster.end - firstCluster.start;
-      if (totalW < 90) {
-        continue;
-      }
-
-      // 结构判据：存在一处「窄-宽」分界。
-      // 分界左边的簇合并后 ≤46px（播放三角，可能和首字粘连），
-      // 分界右边的簇合并后 ≥40px（文字行），分界本身是空隙。
-      // 高光斑/纯文字块凑不出「窄团+空隙+宽行」的排布。
-      let matched = false;
-      for (let split = 1; split < clusters.length && !matched; split += 1) {
-        const leftLast = clusters[split - 1];
-        const first = clusters[0];
-        const rightFirst = clusters[split];
-        const last = clusters[clusters.length - 1];
-        if (!leftLast || !first || !rightFirst || !last) {
+        // 1. 暗底占比（白字/三角本身占去一部分，0.5 已足够排除亮底文案）
+        if (dark / total < 0.5 || whiteCount < Math.round(14 * s)) {
           continue;
         }
-        const leftW = leftLast.end - first.start;
-        const rightW = last.end - rightFirst.start;
-        const gap = rightFirst.start - leftLast.end;
-        // 右侧文字行要够宽（"Google Play" 约 130px），短标题不算
-        if (gap >= 4 && leftW >= 10 && leftW <= 46 && rightW >= 90) {
-          // 左侧窄团必须是实心小图标（播放三角）：
-          // 高度与文字行相当、填充密度 ≥0.3（三角约 0.5，笔画碎点更低），
-          // 且行宽呈「帐篷形」——中间行明显比上下行宽（▶ 的固有形状，
-          // 字母竖条每行等宽、整屏暗底时也能过前面几关，靠这条挡住）。
-          let lo = height;
-          let hi = -1;
-          let leftWhite = 0;
-          const rowSpans: number[] = [];
-          for (let y = wy; y < wy + winH; y += 2) {
-            let rowMin = width;
-            let rowMax = -1;
-            for (let x = wx + first.start; x < wx + leftLast.end && x < wx + winW; x += 2) {
-              if (isWhite(x, y)) {
-                leftWhite += 1;
-                if (x < rowMin) rowMin = x;
-                if (x > rowMax) rowMax = x;
-              }
-            }
-            if (rowMax >= 0) {
-              rowSpans.push(rowMax - rowMin);
-              lo = Math.min(lo, y);
-              hi = Math.max(hi, y);
-            }
+        // 亮像素整体必须扁：s=1 时胶囊文字行约 26px 高。
+        // 上限 38·s 排除大号广告文案（汉字 80~90px，被窗口裁到边缘时
+        // 行高虽能变小，但会被下面的「垂直居中」闸挡住）。
+        const rowH = maxWy - minWy;
+        const rowW = maxWx - minWx;
+        if (rowH < 10 * s || rowH > 38 * s) {
+          continue;
+        }
+        // 胶囊整颗要被窗口包住：白字行必须位于窗口竖直方向的中部，
+        // 且整行宽度符合「▶ Google Play」的 130~200px 区间（×s）。
+        const rowMidY = (minWy + maxWy) / 2;
+        const winMidY = wy + winH / 2;
+        if (Math.abs(rowMidY - winMidY) > winH * 0.28) {
+          continue;
+        }
+        if (rowW < 100 * s || rowW > 210 * s) {
+          continue;
+        }
+        // 白字行必须被暗底完整包住：上下各留 ≥6·s 暗边。
+        // 大号广告文案被窗口裁切时白像素必然贴窗口上下边缘，
+        // 而胶囊里的文字行四周都是胶囊暗底。
+        if (minWy - wy < 6 * s || wy + winH - maxWy < 6 * s) {
+          continue;
+        }
+
+        // 2. 列投影切簇：连续 occupied 列 = 一簇，空列 = 间隔
+        const clusters: Array<{ start: number; end: number }> = [];
+        let runStart = -1;
+        for (let col = 0; col <= winW; col += 2) {
+          const on = col < winW && occupied[col];
+          if (on && runStart < 0) {
+            runStart = col;
           }
-          const leftH = hi - lo;
-          const density = leftWhite / (Math.max(1, leftW / 2) * Math.max(1, leftH / 2));
-          let taperOk = false;
-          if (rowSpans.length >= 5) {
-            const mid = rowSpans[Math.floor(rowSpans.length / 2)] ?? 0;
-            const edgeAvg = ((rowSpans[0] ?? 0) + (rowSpans[rowSpans.length - 1] ?? 0)) / 2;
-            // ▶ 中间行必须明显宽于上下边缘行
-            taperOk = mid >= edgeAvg + 4;
-          }
-          if (leftH >= 6 && leftH >= rowH * 0.6 && leftH <= rowH + 8 && density >= 0.3 && taperOk) {
-            matched = true;
+          if (!on && runStart >= 0) {
+            clusters.push({ start: runStart, end: col });
+            runStart = -1;
           }
         }
-      }
-      if (!matched) {
-        continue;
-      }
+        if (clusters.length < 2) {
+          continue;
+        }
+        // 「▶ Google Play」整行约 150~190px 宽（×s）。短白字条（如 "zeta"、
+        // 时间戳）即便凑出窄-宽分界也不算胶囊。
+        const firstCluster = clusters[0];
+        const lastCluster = clusters[clusters.length - 1];
+        if (!firstCluster || !lastCluster) {
+          continue;
+        }
+        const totalW = lastCluster.end - firstCluster.start;
+        if (totalW < 90 * s) {
+          continue;
+        }
 
-      if (!best || whiteCount > best.white) {
-        best = {
-          x: Math.round(wx + winW / 2),
-          y: Math.round(wy + winH / 2),
-          white: whiteCount,
-        };
+        // 结构判据：存在一处「窄-宽」分界。
+        // 分界左边的簇合并后 ≤46·s（播放三角，可能和首字粘连），
+        // 分界右边的簇合并后 ≥90·s（文字行），分界本身是空隙。
+        // 高光斑/纯文字块凑不出「窄团+空隙+宽行」的排布。
+        let matched = false;
+        for (let split = 1; split < clusters.length && !matched; split += 1) {
+          const leftLast = clusters[split - 1];
+          const first = clusters[0];
+          const rightFirst = clusters[split];
+          const last = clusters[clusters.length - 1];
+          if (!leftLast || !first || !rightFirst || !last) {
+            continue;
+          }
+          const leftW = leftLast.end - first.start;
+          const rightW = last.end - rightFirst.start;
+          const gap = rightFirst.start - leftLast.end;
+          // 右侧文字行要够宽（"Google Play" 约 130·s px），短标题不算
+          if (gap >= 4 && leftW >= 10 * s && leftW <= 46 * s && rightW >= 90 * s) {
+            // 左侧窄团必须是实心小图标（播放三角）：
+            // 高度与文字行相当、填充密度 ≥0.3（三角约 0.5，笔画碎点更低），
+            // 且行宽呈「帐篷形」——中间行明显比上下行宽（▶ 的固有形状，
+            // 字母竖条每行等宽、整屏暗底时也能过前面几关，靠这条挡住）。
+            let lo = height;
+            let hi = -1;
+            let leftWhite = 0;
+            const rowSpans: number[] = [];
+            for (let y = wy; y < wy + winH; y += 2) {
+              let rowMin = width;
+              let rowMax = -1;
+              for (let x = wx + first.start; x < wx + leftLast.end && x < wx + winW; x += 2) {
+                if (isWhite(x, y)) {
+                  leftWhite += 1;
+                  if (x < rowMin) rowMin = x;
+                  if (x > rowMax) rowMax = x;
+                }
+              }
+              if (rowMax >= 0) {
+                rowSpans.push(rowMax - rowMin);
+                lo = Math.min(lo, y);
+                hi = Math.max(hi, y);
+              }
+            }
+            const leftH = hi - lo;
+            const density = leftWhite / (Math.max(1, leftW / 2) * Math.max(1, leftH / 2));
+            let taperOk = false;
+            if (rowSpans.length >= 5) {
+              const mid = rowSpans[Math.floor(rowSpans.length / 2)] ?? 0;
+              const edgeAvg = ((rowSpans[0] ?? 0) + (rowSpans[rowSpans.length - 1] ?? 0)) / 2;
+              // ▶ 中间行必须明显宽于上下边缘行
+              taperOk = mid >= edgeAvg + 4;
+            }
+            if (
+              leftH >= 6 * s &&
+              leftH >= rowH * 0.6 &&
+              leftH <= rowH + 8 * s &&
+              density >= 0.3 &&
+              taperOk
+            ) {
+              matched = true;
+            }
+          }
+        }
+        if (!matched) {
+          continue;
+        }
+
+        if (!best || whiteCount > best.white) {
+          best = {
+            x: Math.round(wx + winW / 2),
+            y: Math.round(wy + winH / 2),
+            white: whiteCount,
+          };
+        }
       }
     }
   }

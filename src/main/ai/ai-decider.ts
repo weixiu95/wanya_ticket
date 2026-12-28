@@ -271,7 +271,18 @@ export function resolveDecision(
 /** 模型在裁剪图上指出的按钮。坐标是那张小图里的像素 */
 export interface VisionHit {
   region: "top" | "bottom";
-  kind: "close" | "play" | "countdown";
+  /**
+   * arrow = 多段广告的「下一段」快进按钮（»、▶|）。
+   * ══ 真机实测（2026-12-25 塔用户，Meta Binance 广告）══
+   * 右上角 » 被形状层误判成 0.68 分叉（差 0.02 不过闸）、模板层
+   * 没命中，模型层 prompt 只问「关闭入口」两轮都答没有——没人知道
+   * 那是要点的换段箭头。补上 arrow 类型，样式无关识别。
+   * ══ 真机实测（2026-12-28 荣耀Magic9 轮盘第 1 支 ShopBack）══
+   * ▶| 圆钮贴在**左上角**（用户截图圈出）。prompt 位置描述已放宽到
+   * 左上/右上都算；同支广告还暴露「唤醒空转饿死模型层」的主因，
+   * 见 ad-handler.playSearchFails。
+   */
+  kind: "close" | "play" | "countdown" | "arrow";
   x: number;
   y: number;
   reason: string;
@@ -290,12 +301,13 @@ export async function locateCloseInCrop(
 ): Promise<VisionHit | null> {
   const prompt =
     "这两张图是同一条广告的局部。第一张是顶部，第二张是底部。\n" +
-    "请只在这两张图里找：关闭叉、跳过、倒计时数字、Google Play 小图标。\n" +
+    "请只在这两张图里找：关闭叉、跳过、倒计时数字、Google Play 小图标、下一段快进按钮。\n" +
+    "下一段快进按钮是多段广告专用的「»」双箭头或「▶|」播放跳段样式，贴在画面右上角或左上角的小圆钮/半透明钮，点它进入下一段广告。\n" +
     "不要选安装、下载、了解更多、立即下载、游戏摇杆，也不要选画面中间。\n" +
     "坐标是该张图内部的像素，左上角是 0,0。\n" +
     "只输出 JSON：" +
     '{"found":true,"region":"top","kind":"close","x":0,"y":0,"reason":"简短理由"}。\n' +
-    "kind 只能是 close、play、countdown。没有就 {\"found\":false}。";
+    "kind 只能是 close、play、countdown、arrow。没有就 {\"found\":false}。";
 
   const result = await callVision(
     config,
@@ -322,7 +334,13 @@ export async function locateCloseInCrop(
   }
 
   const region = parsed.region === "bottom" ? "bottom" : parsed.region === "top" ? "top" : "";
-  const kind = parsed.kind === "play" || parsed.kind === "countdown" || parsed.kind === "close" ? parsed.kind : "";
+  const kind =
+    parsed.kind === "play" ||
+    parsed.kind === "countdown" ||
+    parsed.kind === "close" ||
+    parsed.kind === "arrow"
+      ? parsed.kind
+      : "";
   const x = typeof parsed.x === "number" ? parsed.x : Number(parsed.x);
   const y = typeof parsed.y === "number" ? parsed.y : Number(parsed.y);
   if (!region || !kind || !Number.isFinite(x) || !Number.isFinite(y)) {
