@@ -63,7 +63,7 @@ function parseArgs(argv) {
  * api.cnb.cool 偶发返回 errcode 5（Resource not found）——2026-12-28 实测
  * 同一命令连续调用会时好时坏，是网关抖动不是资源缺失，必须重试。
  */
-function cnbApi(method, url, body, attempts = 8) {
+function cnbApi(method, url, body, attempts = 12) {
   let last = null;
   for (let i = 1; i <= attempts; i += 1) {
     const argv = [
@@ -87,7 +87,7 @@ function cnbApi(method, url, body, attempts = 8) {
       console.log(`[CNB] ${method} ${url.slice(-40)} 返回 errcode ${parsed.errcode}，第 ${i} 次重试…`);
       // 同步退避（setTimeout 不阻塞，必须忙等或 Atomics.wait）；
       // 抖动是波次的，坏窗口可达数十秒，退避要够长
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000 * i);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000 * i);
       last = parsed;
       continue;
     }
