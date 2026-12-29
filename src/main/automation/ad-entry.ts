@@ -95,6 +95,18 @@ export interface AdStartDeps {
   maxWaitMs?: number;
   /** 当前时间戳（毫秒），单测可注入假时钟；默认 Date.now */
   now?: () => number;
+  /**
+   * 「今日额度已用满」早停检查（可选，游戏券节点注入）。
+   *
+   * ══ 真机实测（2026-12-29 17:45 游戏券第 10 轮，用户录屏取证）══
+   * 最后一支广告到账延迟没弹窗 → 上层判「没到账」回退重打 →
+   * 按钮已是 (10/10) 变灰 → findTicketWatchRow 落空 → 被当成
+   * 「广告不足」走 15/30/60/180/300 秒五档梯度，白等约 10 分钟。
+   * 「额度用满」和「暂时没广告」是两种语义：前者是本阶段正常
+   * 结束，绝不该梯度重试。调用方每档等待前先问一次，答 true
+   * 立刻返回 exhausted。轮盘/星星不传此钩子，行为不变。
+   */
+  quotaExhausted?: () => Promise<boolean>;
 }
 
 /** 等待广告开始的结果 */
@@ -103,6 +115,8 @@ export type AdStartResult =
   | { state: "ad"; viaVision?: boolean }
   | { state: "no-ads" }
   | { state: "timeout" }
+  /** quotaExhausted 钩子判定今日额度已用满：本阶段正常结束，不是失败 */
+  | { state: "exhausted" }
   | { state: "aborted" };
 
 /**
@@ -156,6 +170,15 @@ export async function waitForAdStartWithRetry(
      */
     let tapped = false;
     while (!tapped) {
+      /**
+       * 每档等待前先问「今日额度是不是已经用满」。
+       * 用满 = 按钮 (10/10) 变灰，再怎么等也不会有广告进来，
+       * 梯度重试纯属空耗——立刻按 exhausted 交调用方正常收尾。
+       */
+      if (deps.quotaExhausted && (await deps.quotaExhausted())) {
+        logger.info("ad", "今日额度已用满，停止广告不足梯度重试", { attempt });
+        return { state: "exhausted" };
+      }
       attempt += 1;
       if (attempt > AD_INSUFFICIENT_WAITS_MS.length) {
         logger.warn("ad", "五次等待点击尝试均无广告，终止", { attempts: attempt });

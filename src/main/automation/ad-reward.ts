@@ -174,6 +174,37 @@ export function findTicketWatchRow(nodes: UiNode[]): UiNode | null {
   return containers[0] ?? null;
 }
 
+/**
+ * 「奖励延迟到账」提示。
+ *
+ * ══ 真机实测（2026-12-29 17:45 游戏券第 10 轮，用户录屏取证）══
+ * 最后一条广告看完不弹「广告观看完毕」窗口，只在屏幕下方出一个
+ * 两三秒即消失的 toast：「抽奖券到账延迟，请稍后确认[剩余抽奖券]」，
+ * 券在几十秒后才加到张数上。旧代码只认弹窗，等 12 秒判「没到账」
+ * → 回退重打 → 按钮已 (10/10) 变灰 → 又当「广告不足」空耗十分钟。
+ * 简繁都覆盖。
+ */
+const TICKET_DELAY_NOTICE_PATTERN = /到[帐賬帳]延[迟遲]|請稍後確認|请稍后确认/;
+
+/** 页面这一帧有没有出现「到账延迟」提示（toast 存活短，抓到即算证据） */
+export function hasTicketDelayNotice(nodes: UiNode[]): boolean {
+  return nodes.some((node) =>
+    hanTest(TICKET_DELAY_NOTICE_PATTERN, `${node.text} ${node.desc}`),
+  );
+}
+
+/**
+ * 游戏券额度是否已用满：按钮文案「观看广告获取游戏券 (10/10)」。
+ *
+ * 这是「本阶段正常结束」的凭证——与「廣告不足」弹窗（填充率问题，
+ * 值得梯度重试）语义完全不同。冷却期间按钮被换成「距離下一條廣告
+ * 還有N秒」，读不到次数，返回 false（继续等冷却，不算用满）。
+ */
+export function ticketQuotaExhausted(nodes: UiNode[]): boolean {
+  const { done, limit } = readTicketProgress(nodes);
+  return done !== null && limit !== null && done >= limit;
+}
+
 /* -------------------------------------------------------------------------- */
 /*                              奖励弹窗                                       */
 /* -------------------------------------------------------------------------- */

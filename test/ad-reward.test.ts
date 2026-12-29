@@ -13,10 +13,12 @@ import {
   adFlowFinished,
   findRewardPopup,
   findTicketWatchRow,
+  hasTicketDelayNotice,
   isTicketPage,
   readHeartBalance,
   readStarBalance,
   readTicketProgress,
+  ticketQuotaExhausted,
 } from "../src/main/automation/ad-reward";
 import { AD_ACTIVITY_PATTERN } from "../src/main/automation/ad-layers";
 import { isAdActivityDescription } from "../src/main/automation/ad-entry";
@@ -254,6 +256,54 @@ test("统一正则：商店 / 小游戏商店 / 首页都不是广告页", () =>
   ]) {
     assert.equal(isAdActivityDescription(activity), false, `${activity} 不是广告页`);
   }
+});
+
+test("到账延迟 toast 识别：简体/繁体都认，普通文案不误认", () => {
+  // ══ 真机实测（2026-12-29 17:45 第 10 轮，用户录屏取证）══
+  // 「抽奖券到账延迟，请稍后确认[剩余抽奖券]」——存活两三秒的 toast
+  assert.equal(
+    hasTicketDelayNotice([node({ text: "抽奖券到账延迟，\n请稍后确认[剩余抽奖券]。" })]),
+    true,
+  );
+  assert.equal(
+    hasTicketDelayNotice([node({ text: "抽獎券到賬延遲，\n請稍後確認[剩餘抽獎券]。" })]),
+    true,
+  );
+  // 到账提示也可能只出现在 content-desc 上
+  assert.equal(
+    hasTicketDelayNotice([node({ text: "", desc: "奖励到账延迟，请稍后确认" })]),
+    true,
+  );
+  // 正常奖励弹窗、普通说明文字绝不能误认
+  assert.equal(hasTicketDelayNotice([node({ text: "广告观看完毕！已充值1张游戏券。" })]), false);
+  assert.equal(hasTicketDelayNotice([node({ text: "今日剩余游戏券" })]), false);
+  assert.equal(hasTicketDelayNotice([]), false);
+});
+
+test("额度用满判定：(10/10) 为真；冷却页/未用满为假", () => {
+  // 用户投诉（2026-12-29）：10/10 后仍被当「广告不足」梯度空耗十分钟
+  assert.equal(ticketQuotaExhausted(ticketPage("10张", 10)), true);
+  assert.equal(ticketQuotaExhausted(ticketPage("14张", 10)), true);
+  assert.equal(ticketQuotaExhausted(ticketPage("9张", 9)), false);
+  // 冷却期间按钮换成「距離下一條廣告還有N秒」，读不到 (N/N)，不算用满
+  assert.equal(
+    ticketQuotaExhausted([
+      node({ text: "今日剩余游戏券", x: 96, y: 713, width: 938, height: 72 }),
+      node({ text: "9张", x: 1034, y: 707, width: 106, height: 84 }),
+      node({ text: "距離下一條廣告還有25秒", x: 320, y: 857, width: 597, height: 72 }),
+    ]),
+    false,
+  );
+  // 繁体按钮同样认
+  assert.equal(
+    ticketQuotaExhausted(
+      ticketPage("10張", 10).map((item) => ({
+        ...item,
+        text: item.text.replace("观看广告获取游戏券", "觀看廣告獲取遊戲券"),
+      })),
+    ),
+    true,
+  );
 });
 
 void suite.run();

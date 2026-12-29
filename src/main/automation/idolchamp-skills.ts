@@ -872,7 +872,7 @@ export class StarAdSkill {
         enteredAd = false;
       }
 
-      let adEntry: "ad" | "no-ads" | "timeout" | "aborted" = enteredAd ? "ad" : "timeout";
+      let adEntry: "ad" | "no-ads" | "timeout" | "exhausted" | "aborted" = enteredAd ? "ad" : "timeout";
       /** 入口靠视觉连续确认（Activity 名单没命中）时传给 AdHandler 复核 */
       let adViaVision = false;
       if (!enteredAd) {

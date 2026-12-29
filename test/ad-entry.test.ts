@@ -421,4 +421,61 @@ test("超时+按钮始终点不到：五档梯度全部走完才放弃，返回�
   );
 });
 
+test("quotaExhausted 钩子：额度用满立刻停止梯度，不再空等", async () => {
+  /**
+   * ══ 真机实测（2026-12-29 17:45 游戏券第 10 轮，用户录屏取证）══
+   * 最后一支到账延迟没弹窗 → 上层回退重打 → 按钮 (10/10) 变灰 →
+   * 被当「广告不足」走五档梯度白等约 10 分钟。
+   * 新契约：调用方注入 quotaExhausted，每档等待前核对；答 true
+   * 立刻返回 exhausted（本阶段正常结束），一次梯度等待都不发生。
+   */
+  let waitedMs = 0;
+  let retryCalls = 0;
+  const result = await waitForAdStartWithRetry(
+    baseDeps({
+      screenshot: async () => shot(200, 400),
+      aiClassify: async () => ({ state: "insufficient", confirm: [500, 750] }),
+      humanPause: async (ms?: number) => {
+        waitedMs += ms ?? 800;
+        return true;
+      },
+      now: () => waitedMs,
+      quotaExhausted: async () => true,
+    }),
+    async () => {
+      retryCalls += 1;
+      return false;
+    },
+  );
+  assert.equal(result.state, "exhausted");
+  assert.equal(retryCalls, 0, "额度用满后一次重试点击都不该发生");
+  assert.ok(
+    waitedMs < AD_INSUFFICIENT_WAITS_MS[0],
+    `不该进入第一档 15 秒等待，实际累计 ${waitedMs}ms`,
+  );
+});
+
+test("quotaExhausted 答 false：梯度照旧走完（钩子不改变既有行为）", async () => {
+  let waitedMs = 0;
+  let retryCalls = 0;
+  const result = await waitForAdStartWithRetry(
+    baseDeps({
+      screenshot: async () => shot(200, 400),
+      aiClassify: async () => ({ state: "insufficient", confirm: [500, 750] }),
+      humanPause: async (ms?: number) => {
+        waitedMs += ms ?? 800;
+        return true;
+      },
+      now: () => waitedMs,
+      quotaExhausted: async () => false,
+    }),
+    async () => {
+      retryCalls += 1;
+      return false;
+    },
+  );
+  assert.equal(result.state, "no-ads");
+  assert.equal(retryCalls, AD_INSUFFICIENT_WAITS_MS.length);
+});
+
 void suite.run();

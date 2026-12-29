@@ -42,8 +42,10 @@ import {
   adFlowFinished,
   findRewardPopup,
   findTicketWatchRow,
+  hasTicketDelayNotice,
   isTicketPage,
   readTicketProgress,
+  ticketQuotaExhausted,
 } from "./ad-reward";
 import type { SkillDeps, SkillResult } from "./idolchamp-skills";
 
@@ -609,6 +611,12 @@ export class GameTicketSkill {
         humanPause: this.deps.humanPause,
         logger: this.deps.logger,
         onStatus: (message) => this.emit("spin", round, total, message),
+        /**
+         * 额度用满早停（2026-12-29 事故）：到账延迟没弹窗 → 回退重打 →
+         * (10/10) 灰按钮被当「广告不足」空耗十分钟。每档等待前核对
+         * 按钮上的 (N/N)，用满直接 exhausted 收尾，不再空等。
+         */
+        quotaExhausted: async () => ticketQuotaExhausted(await this.getNodes()),
       },
       async () => {
         const again = findTicketWatchRow(await this.getNodes());
@@ -622,6 +630,9 @@ export class GameTicketSkill {
     );
     if (entry.state === "aborted") {
       return "aborted";
+    }
+    if (entry.state === "exhausted") {
+      return "exhausted";
     }
     if (entry.state !== "ad") {
       return "no-ad";
@@ -672,6 +683,8 @@ export class GameTicketSkill {
   ): Promise<number | "aborted"> {
     this.emit("reward", round, total, "确认游戏券奖励");
 
+    /** 本轮是否看到过「到账延迟」toast（2026-12-29 真机：最后一支不弹窗） */
+    let sawDelayNotice = false;
     for (let attempt = 0; attempt < 6; attempt += 1) {
       if (this.deps.isStopped()) {
         return "aborted";
@@ -709,6 +722,16 @@ export class GameTicketSkill {
         }
         break;
       }
+      /**
+       * 没有弹窗，但这一帧抓到了「抽奖券到账延迟」toast——
+       * 券会在几十秒后静默加上去，不用点任何东西。记下证据，
+       * 后面的核对阶段据此延长等待而不是判「没到账」。
+       */
+      if (hasTicketDelayNotice(nodes)) {
+        sawDelayNotice = true;
+        this.deps.logger.info("ticket", "看到到账延迟提示，本轮转入延时核对", { round, attempt });
+        this.emit("reward", round, total, "提示到账延迟，等待券自动入账");
+      }
       if (!(await this.deps.humanPause(2_000))) {
         return "aborted";
       }
@@ -723,6 +746,50 @@ export class GameTicketSkill {
       // 读不到看之前的张数时，退一步用「已看次数」判断，只按 1 张计
       this.deps.logger.info("ticket", "读不到看广告前的张数，按已看次数计 1 张", { ...after });
       return 1;
+    }
+    /**
+     * ══ 真机实测（2026-12-29 17:45 第 10 轮）══
+     * 到账延迟 toast 出现过、或按钮已显示 (10/10)：券大概率还在路上
+     * （游戏服务端异步入账），12 秒轮询窗口太短。给最多 5 分钟、
+     * 每 15 秒核对一次张数/进度；期间张数增加或 done 增加都算到账。
+     * 绝不回退重打——(10/10) 时按钮已灰，重打只会掉进「广告不足」
+     * 梯度空耗（本次事故根因）。
+     */
+    const quotaFull = after.done !== null && after.limit !== null && after.done >= after.limit;
+    if (sawDelayNotice || quotaFull) {
+      this.deps.logger.info("ticket", "券未即时入账但有延迟到账证据，转入延时核对", {
+        round,
+        sawDelayNotice,
+        quotaFull,
+        ...after,
+      });
+      for (let tick = 0; tick < 20; tick += 1) {
+        if (this.deps.isStopped()) {
+          return "aborted";
+        }
+        if (!(await this.deps.humanPause(15_000))) {
+          return "aborted";
+        }
+        const late = readTicketProgress(await this.getNodes());
+        if (beforeLeft !== null && late.left !== null && late.left > beforeLeft) {
+          this.deps.logger.info("ticket", "延迟到账确认，张数已增加", {
+            round,
+            tick,
+            left: late.left,
+          });
+          return late.left - beforeLeft;
+        }
+        if (
+          late.done !== null &&
+          after.done !== null &&
+          late.done > after.done
+        ) {
+          this.deps.logger.info("ticket", "延迟到账确认，已看次数增加", { round, tick });
+          return 1;
+        }
+        // 按钮回到 (N/N) 之外且张数没变 = 真没发券，再等下一 tick
+      }
+      this.deps.logger.warn("ticket", "等了 5 分钟券仍未入账", { round });
     }
     return 0;
   }

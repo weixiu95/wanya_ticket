@@ -66,8 +66,9 @@ const RUSH_THRESHOLD_S = 8;
 /** 默认轮数上限（游戏券日上限约 14，界面滑块控制，这里兜底） */
 const DEFAULT_MAX_ROUNDS = 10;
 
-/** 连续失败多少轮就收手（识别再怎么稳，连败说明环境不对，别烧券） */
-const MAX_CONSECUTIVE_FAILS = 2;
+/** 连续失败多少轮就收手（识别再怎么稳，连败说明环境不对，别烧券）。
+ * 2026-12-29 用户要求 2→5：两轮连败概率太大（开局手顺/偶发识别抖动就误杀），放宽到五轮。 */
+const MAX_CONSECUTIVE_FAILS = 5;
 
 /** 弹窗/按钮文案（真机截图确认，简繁折叠匹配） */
 const TEXT_GO = "前往游戏";
@@ -313,7 +314,7 @@ export class MatchCardsSkill {
           consecutiveFails,
         });
         if (consecutiveFails >= MAX_CONSECUTIVE_FAILS) {
-          result.notice = "连续两轮挑战失败，暂停小游戏任务";
+          result.notice = `连续 ${MAX_CONSECUTIVE_FAILS} 轮挑战失败，暂停小游戏任务`;
           logger.warn("matchcards", "连续失败达上限，提前收手", { consecutiveFails });
           break;
         }
