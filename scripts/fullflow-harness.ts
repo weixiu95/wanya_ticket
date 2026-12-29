@@ -15,15 +15,24 @@
 import { app } from "electron";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { ADB_SERVER_PORT } from "../src/shared/constants";
+import { ADB_SERVER_PORT, APP_INTERNAL_NAME } from "../src/shared/constants";
 import { initLogger } from "../src/main/core/logger";
 import { resolveAppPaths } from "../src/main/core/paths";
 import { DeviceService } from "../src/main/device/device-service";
 import { AiConfigStore } from "../src/main/ai/config-store";
 import { TaskRunner } from "../src/main/automation/task-runner";
 
+/**
+ * 必须和生产主进程一样先改名：app.getName() 默认 "Electron"，
+ * userData 会指到 %APPDATA%\Electron（旧密文），而不是用户真正配置的
+ * %APPDATA%\wanyaAuto —— 之前「密钥解密失败」的根因就是这个。
+ */
+app.setName(APP_INTERNAL_NAME);
+
 const SERIAL = "ABJR026830000542";
 const maxSpins = Number(process.argv[2] ?? 10);
+/** 起跑节点（第 3 个参数），队列会从该节点开始依次跑完后续所有任务 */
+const startSkill = process.argv[3] ?? "idolchamp.roulette";
 const EVIDENCE_DIR = "docs/evidence/fullflow";
 
 let shotSeq = 0;
@@ -62,7 +71,7 @@ async function main(): Promise<void> {
   const t0 = Date.now();
   const result = await runner.start({
     serial: SERIAL,
-    skillId: "idolchamp.roulette",
+    skillId: startSkill,
     maxSpins,
     game: "match-cards",
   });

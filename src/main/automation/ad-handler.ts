@@ -3349,6 +3349,21 @@ export class AdHandler {
         this.deps.logger.info("ad", "奖励锁定期内，暂不点模型报的顶部叉", { x: hit.x, y: hit.y });
         return "wait";
       }
+      /**
+       * 模型报的叉位置已被拉黑 → 不再点（与形状层 2436 行同一口径）。
+       *
+       * ══ 真机实测（2026-12-29 全流程，星星广告两支）══
+       * 模型两次把 endcard 装饰图案报成 close @(928,249)/(918,220)，
+       * 一点就跳 honor.browser。写入侧（tapChecked 跳出应用即 push
+       * failedClosePoints）本来就有，缺的是读取侧——askVision 与
+       * 形状层是两条独立路径，没共用黑名单。同一支广告里模型
+       * attempt1→2 反复指同一假点时，第二次起在这里拦下。
+       * 注意：黑名单命中 ≠ 模型不可靠，不消耗 visionMisses 预算。
+       */
+      if (hit.kind === "close" && this.closeAlreadyFailed(hit.x, hit.y)) {
+        this.deps.logger.info("ad", "模型报的叉位置已拉黑，不再点", { x: hit.x, y: hit.y });
+        return "none";
+      }
       const tapped = await this.tapChecked(hit.x, hit.y, hit.kind === "play", "模型指出的按钮", hit.kind);
       return tapped === "same" ? "wait" : tapped;
     }

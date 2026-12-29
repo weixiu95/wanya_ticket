@@ -156,6 +156,33 @@ test("UI 树卡槽提取：叠层去重、排序稳定、HUD/背景被过滤", (
   assert.deepEqual(slots2[4], { x1: 456, y1: 1039, x2: 781, y2: 1472 });
 });
 
+test("UI 树卡槽提取：泡用户机型回归（1264×2809 屏、460×616 卡，旧版恒为 0）", () => {
+  // 2026-12-29 泡用户日志：卡槽提取 count:0。她的屏幕约 1264×2809，
+  // 卡片节点约 460×616（视频帧实测换算）。旧版按硬编码 1236 算出
+  // 边长上限 618 + 底部过滤带 2530，616 贴边 + 第三排底边 2653 越带，
+  // 全部节点被滤光。新版按「同尺寸聚类取最大组」，跨机型不依赖屏宽比例。
+  const nodes: Array<{ className: string; x: number; y: number; width: number; height: number }> = [];
+  const xs = [141, 665];
+  const ys = [671, 1355, 2038];
+  for (const y of ys) {
+    for (const x of xs) {
+      for (let dup = 0; dup < 2; dup += 1) {
+        nodes.push({ className: "android.view.View", x, y, width: 460, height: 616 });
+      }
+    }
+  }
+  // 干扰：HUD 大背景、分数卡、小图标、贴顶节点
+  nodes.push({ className: "android.view.View", x: 0, y: 0, width: 1264, height: 700 });
+  nodes.push({ className: "android.view.View", x: 60, y: 300, width: 1140, height: 240 });
+  nodes.push({ className: "android.view.View", x: 600, y: 1200, width: 48, height: 48 });
+  const slots = extractCardSlots(nodes, 1264, 2809);
+  assert.equal(slots.length, 6, `应聚出 6 个卡槽，实际 ${slots.length}`);
+  // 排序 = 先行后列
+  assert.deepEqual(slots[0], { x1: 141, y1: 671, x2: 601, y2: 1287 });
+  assert.deepEqual(slots[1], { x1: 665, y1: 671, x2: 1125, y2: 1287 });
+  assert.deepEqual(slots[5], { x1: 665, y1: 2038, x2: 1125, y2: 2654 });
+});
+
 test("hueCosine：自身=1，正交分布≈0", () => {
   const a = new Array(36).fill(0);
   a[5] = 1;

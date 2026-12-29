@@ -11,6 +11,7 @@
 
 import { useEffect } from "react";
 import type { UseTaskRunResult } from "../hooks/useTaskRun";
+import { GameSelect } from "./GameSelect";
 import { TaskTimeline } from "./TaskTimeline";
 
 interface TaskPanelProps {
@@ -319,30 +320,16 @@ export function TaskPanel({
         )}
 
         {/*
-         * 小游戏选择（2026-12-28 用户要求）：任务 5/6 合并后，
+         * 小游戏选择（2026-12-28 用户要求，2026-12-29 重做）：任务 5/6 合并后，
          * 选中「小游戏」节点时出现下拉单选，默认「寻找相同卡片」。
          * 游戏券两种游戏通用，一轮消耗一张。
+         * 图2反馈：原生 select 的系统展开菜单又丑又挤且不受 CSS 控制，
+         * 换成自绘 GameSelect 组件。
          */}
         {selected?.id === "idolchamp.mini-games" && (
           <div className="row row--between game-select-row">
-            <label className="text-sm" htmlFor="game-choice">
-              玩哪个小游戏
-            </label>
-            <div className="game-select-wrap">
-              <select
-                id="game-choice"
-                className="game-select"
-                value={task.game}
-                onChange={(event) => task.setGame(event.target.value as "match-cards" | "sit-down")}
-                disabled={busy}
-              >
-                <option value="match-cards">寻找相同卡片</option>
-                <option value="sit-down">大家快坐好</option>
-              </select>
-              <span className="game-select-chevron" aria-hidden="true">
-                ▾
-              </span>
-            </div>
+            <span className="text-sm">玩哪个小游戏</span>
+            <GameSelect value={task.game} onChange={task.setGame} disabled={busy} />
           </div>
         )}
 

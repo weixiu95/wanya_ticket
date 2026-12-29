@@ -388,11 +388,16 @@ export function useTaskRun(): UseTaskRunResult {
   const selectSkill = useCallback((skillId: string) => {
     setSelectedSkillId(skillId);
     /**
-     * 运行次数上限联动（2026-12-28 用户要求）：
+     * 运行次数上限联动（2026-12-28 用户要求，同日补正）：
      * 「小游戏」节点上限 14（每日游戏券约 14 张，一轮耗一张），
-     * 其余节点维持 10。从小游戏切走时把超出的值收敛回 10。
+     * 其余节点维持 10。
+     * 用户指出（图1）：选中小游戏后滑块上限虽变成 14，但值仍停在 10，
+     * 等于默认只跑 10 次——进入小游戏时必须把次数直接顶到 14；
+     * 从小游戏切走时再把超出的值收敛回 10。
      */
-    if (skillId !== "idolchamp.mini-games") {
+    if (skillId === "idolchamp.mini-games") {
+      setMaxSpins(14);
+    } else {
       setMaxSpins((prev) => (prev > 10 ? 10 : prev));
     }
     setLastResult(null);

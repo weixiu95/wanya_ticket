@@ -307,43 +307,104 @@ export function pairCards(features: CardFeature[]): Array<[number, number]> {
  * 从 UI 节点里提取卡槽网格。
  *
  * 真机实测：每张卡是 2~3 个**同 bounds** 的 android.view.View 叠层，
- * 按 bounds 去重即得卡槽。同时按尺寸过滤掉 HUD/背景（卡近似正方形，
- * 边长在屏幕宽的 0.15~0.5 倍之间），按 (y, x) 排序保证下标稳定。
+ * 按 bounds 去重即得卡槽。
+ *
+ * ══ 为什么改成「众数尺寸聚类」（2026-12-29 泡用户日志排查）══
+ * 旧版用固定比例带（边长 ∈ 屏宽 0.15~0.5、底边 ≤ 屏高 95%）过滤，
+ * 且调用方硬编码 1236×2664。泡用户手机屏幕不同（实测约 1264×2809，
+ * 卡片节点约 460×616）：616 贴着按 1236 算出的上限 618，UI 树 bounds
+ * 比可见卡面略大一圈就整组被滤光 → count:0 → 每关零操作直接超时。
+ * 新算法不猜单卡尺寸：同屏所有卡**尺寸相同**（6 或 12 张），HUD/背景
+ * 都是孤例。把候选节点按尺寸分组，取成员最多的组即卡阵，天然跨机型。
  */
 export function extractCardSlots(
   nodes: Array<{ className: string; x: number; y: number; width: number; height: number }>,
   screenWidth: number,
   screenHeight: number,
 ): CardSlot[] {
-  const seen = new Set<string>();
-  const slots: CardSlot[] = [];
-  const minSide = screenWidth * 0.15;
-  const maxSide = screenWidth * 0.5;
+  // 粗过滤只排除明显不可能的：太小（图标）、太大（整屏背景）、太扁/太瘦
+  const minSide = screenWidth * 0.12;
+  const maxW = screenWidth * 0.6;
+  const maxH = screenHeight * 0.5;
+  const topBand = screenHeight * 0.15;
+  const bottomBand = screenHeight * 0.98;
+
+  // 相似度贪心聚类：同网格的卡尺寸一致（叠层 bounds 完全相同），
+  // 宽高与组代表相差 ≤5% 归同组；按 10px 取整归桶在 ±1px 抖动时
+  // 可能把同一卡阵劈成两桶，聚类没有这个边界效应。
+  interface Cluster {
+    repW: number;
+    repH: number;
+    slots: CardSlot[];
+    seen: Set<string>;
+  }
+  const clusters: Cluster[] = [];
   for (const n of nodes) {
     // 真机实测卡槽类名固定为 android.view.View；
     // 不能用 /View$/i —— TextView 也以 View 结尾会误入
     if (n.className !== "android.view.View") {
       continue;
     }
-    if (n.width < minSide || n.width > maxSide || n.height < minSide || n.height > maxSide) {
+    if (n.width < minSide || n.height < minSide) {
       continue;
     }
-    // 卡片近似正方形（实测 325×433，宽高比 ≤1.4）
+    if (n.width > maxW || n.height > maxH) {
+      continue;
+    }
+    // 卡片近似正方形（实测宽高比 0.74~0.75，留宽余量）
     const ratio = n.width / n.height;
-    if (ratio < 0.6 || ratio > 1.6) {
+    if (ratio < 0.5 || ratio > 1.8) {
       continue;
     }
-    // 排除状态栏/HUD 区域（顶部 20% 屏高以内不是卡片区）
-    if (n.y < screenHeight * 0.2 || n.y + n.height > screenHeight * 0.95) {
+    // 排除状态栏与贴底导航区
+    if (n.y < topBand || n.y + n.height > bottomBand) {
       continue;
+    }
+    let hit: Cluster | undefined;
+    for (const c of clusters) {
+      if (Math.abs(n.width - c.repW) <= c.repW * 0.05 && Math.abs(n.height - c.repH) <= c.repH * 0.05) {
+        hit = c;
+        break;
+      }
+    }
+    if (!hit) {
+      hit = { repW: n.width, repH: n.height, slots: [], seen: new Set() };
+      clusters.push(hit);
     }
     const key = `${n.x},${n.y},${n.width},${n.height}`;
-    if (seen.has(key)) {
+    if (hit.seen.has(key)) {
       continue;
     }
-    seen.add(key);
-    slots.push({ x1: n.x, y1: n.y, x2: n.x + n.width, y2: n.y + n.height });
+    hit.seen.add(key);
+    hit.slots.push({ x1: n.x, y1: n.y, x2: n.x + n.width, y2: n.y + n.height });
   }
-  slots.sort((a, b) => a.y1 - b.y1 || a.x1 - b.x1);
-  return slots;
+
+  // 取成员最多的组 = 卡阵；并列时取面积大的（卡阵叠层去重后仍远多于杂项）
+  let best: CardSlot[] = [];
+  let bestArea = 0;
+  for (const c of clusters) {
+    const area = c.repW * c.repH;
+    if (c.slots.length > best.length || (c.slots.length === best.length && area > bestArea)) {
+      best = c.slots;
+      bestArea = area;
+    }
+  }
+  best.sort((a, b) => a.y1 - b.y1 || a.x1 - b.x1);
+  return best;
+}
+
+/**
+ * 诊断辅助：卡槽提取失败时，把 UI 树里最像卡片的候选节点摘要列出来
+ * （泡用户案例 count:0 时日志只有数字，定位不到是过滤带设错了）。
+ */
+export function describeCardCandidates(
+  nodes: Array<{ className: string; x: number; y: number; width: number; height: number }>,
+  limit = 8,
+): string {
+  const views = nodes
+    .filter((n) => n.className === "android.view.View" && n.width > 60 && n.height > 60)
+    .sort((a, b) => b.width * b.height - a.width * a.height)
+    .slice(0, limit)
+    .map((n) => `${n.width}x${n.height}@(${n.x},${n.y})`);
+  return views.join(" | ");
 }

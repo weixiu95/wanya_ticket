@@ -2695,31 +2695,31 @@ select.field-input::-ms-expand {
 }
 
 /* -------------------------------------------------------------------------- */
-/*                    27. 小游戏下拉单选（任务5/6 合并）                        */
+/*                    27. 小游戏下拉单选（自绘 GameSelect）                     */
 /* -------------------------------------------------------------------------- */
 
 /*
- * 用户要求（2026-12-28）：任务 5/6 合并为「小游戏」节点后，选中该节点
- * 出现下拉单选，样式要精致。与「运行次数」行同宽同高，视觉平行。
- * 暖色令牌复用，不引入冷色。
+ * 用户要求（2026-12-28 合并任务，2026-12-29 看图2重做）：
+ * 原生 select 的展开菜单由系统绘制（蓝色高亮、行距挤压），CSS 管不了，
+ * 换成自绘触发按钮 + 暖色弹层。全部复用现有设计令牌，不引入冷色。
  */
 .game-select-row {
   margin-top: var(--space-4);
 }
 
-.game-select-wrap {
+.game-select {
   position: relative;
   display: inline-flex;
-  align-items: center;
 }
 
-.game-select {
-  appearance: none;
-  -webkit-appearance: none;
-  -moz-appearance: none;
-  min-width: 168px;
-  height: 40px;
-  padding: 0 40px 0 var(--space-4);
+.game-select-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-width: 196px;
+  height: 42px;
+  padding: 0 var(--space-4);
   font-family: var(--font-sans);
   font-size: 14px;
   color: var(--ink-strong, #3a3229);
@@ -2733,29 +2733,119 @@ select.field-input::-ms-expand {
     box-shadow 0.15s ease;
 }
 
-.game-select:hover:not(:disabled) {
+.game-select-trigger:hover:not(:disabled) {
   background: var(--card-bg-hover);
   border-color: var(--border-strong);
 }
 
-.game-select:focus-visible {
+.game-select-trigger:focus-visible {
   outline: none;
   border-color: var(--caramel);
   box-shadow: 0 0 0 2px var(--caramel-soft);
 }
 
-.game-select:disabled {
+.game-select-trigger--open {
+  border-color: var(--caramel);
+  box-shadow: 0 0 0 2px var(--caramel-soft);
+}
+
+.game-select-trigger:disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }
 
-.game-select-chevron {
-  position: absolute;
-  right: 14px;
-  pointer-events: none;
+.game-select-label {
+  white-space: nowrap;
+}
+
+.game-select-arrow {
+  flex: none;
   color: var(--caramel-deep);
-  font-size: 13px;
-  line-height: 1;
+  transition: transform 0.15s ease;
+}
+
+.game-select-trigger--open .game-select-arrow {
+  transform: rotate(180deg);
+}
+
+.game-select-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  z-index: 30;
+  padding: 6px;
+  background: var(--cream-light);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  box-shadow: 0 10px 28px rgba(84, 62, 38, 0.18);
+  animation: game-select-in 0.14s ease;
+}
+
+@keyframes game-select-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.game-select-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  width: 100%;
+  padding: 9px 12px;
+  font-family: var(--font-sans);
+  text-align: left;
+  color: var(--ink-strong, #3a3229);
+  background: transparent;
+  border: none;
+  border-radius: 9px;
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+
+.game-select-option + .game-select-option {
+  margin-top: 2px;
+}
+
+.game-select-option:hover {
+  background: var(--caramel-soft);
+}
+
+.game-select-option--active {
+  background: var(--caramel-soft);
+}
+
+.game-select-option-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.game-select-option-label {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.game-select-option--active .game-select-option-label {
+  color: var(--caramel-deep);
+}
+
+.game-select-option-hint {
+  font-size: 12px;
+  color: var(--text-faint, rgba(58, 50, 41, 0.55));
+}
+
+.game-select-check {
+  flex: none;
+  color: var(--caramel-deep);
 }
 
 /* -------------------------------------------------------------------------- */

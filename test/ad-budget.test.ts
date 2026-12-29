@@ -1291,4 +1291,44 @@ test("Bug1(12-28)：见过倒计时+Play 连找 3 帧落空 → 让位模型层�
   }
 });
 
+test("模型报的假叉跳出应用后拉黑 —— 第二轮同位不再点（12-29 全流程回归）", async () => {
+  /**
+   * ══ 真机实测（12-29 全流程 15:12/13:49，星星广告两支）══
+   * 第3层模型把 endcard 装饰图案报成 close @(928,249)/(918,220)，
+   * 一点就跳 com.honor.browser。写入侧（tapChecked 跳出/无变化即
+   * push failedClosePoints）本来就有，缺的是 askVision 的读取侧——
+   * 模型是独立路径，与形状层不共用黑名单，同一假点会被反复指。
+   * 新契约：模型报 close 命中黑名单（±90px）→ 直接 return none，
+   * 同位只允许点 1 次；不消耗 visionMisses（黑名单≠模型不可靠）。
+   */
+  let lookCount = 0;
+  const h = harness(1_000, AD_XML_NO_CLOSE, 500, blankPng(120, 260), {
+    aiLook: async () => {
+      lookCount += 1;
+      return { region: "top", kind: "close", x: 100, y: 10, reason: "右上角圆形按钮内含白色叉号" };
+    },
+  });
+  try {
+    await h.handler.handle();
+    // 截图桩 120×260，top 带原点 y=5 → 模型 (100,10) 换算回整屏 ≈ (100,15)
+    const closeTaps = h.taps.filter((t) => Math.abs(t.x - 100) <= 6 && Math.abs(t.y - 15) <= 6);
+    assert.equal(
+      closeTaps.length,
+      1,
+      `静止帧第一次点假叉 changed=false 已入黑名单，后续绝不能再点同位，实际 ${closeTaps.length} 次`,
+    );
+    assert.ok(
+      h.infos.some((i) => i.message.includes("模型报的叉位置已拉黑")),
+      "第二轮起模型再报同位必须走拉黑闸并落日志",
+    );
+    assert.ok(lookCount >= 2, `模型至少被问过 2 次才有拦截证据（实际 ${lookCount} 次）`);
+    assert.ok(
+      h.restarts() >= 1,
+      "假叉被拦后该广告按既有契约走超时→返回键→重启脱困",
+    );
+  } finally {
+    h.restore();
+  }
+});
+
 void suite.run();

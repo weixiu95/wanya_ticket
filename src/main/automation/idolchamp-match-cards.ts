@@ -39,6 +39,7 @@ import { recoverHome } from "./home-cleaner";
 import type { SkillDeps, SkillResult } from "./idolchamp-skills";
 import { decodePngRgba } from "./play-badge";
 import {
+  describeCardCandidates,
   extractCardFeatures,
   extractCardSlots,
   pairCards,
@@ -191,6 +192,16 @@ export class MatchCardsSkill {
   /** 置 true 后抢拍线程提前收工，把 USB 通道让给点击期 */
   private revealDone = false;
 
+  /**
+   * 真实屏幕尺寸（wm size），run() 开头探测一次。
+   * ══ 为什么不能硬编码（2026-12-29 泡用户日志排查）══
+   * 旧版把 1236×2664（我的测试机）写死进卡槽过滤，泡用户手机约 1264×2809、
+   * 卡片节点约 460×616，恰好越过按 1236 算出的边长上限与底部过滤带，
+   * 提取恒为 count:0 → 每关零操作干等倒计时 → 两轮全败。
+   */
+  private screenW = 1236;
+  private screenH = 2664;
+
   /** 启动一轮亮牌抢拍（fire-and-forget，buildStagePlan 里 await）。
    * 帧数要盖住「加载 2~8s + 亮牌 2~5s」：实测亮牌在加载完成之后才开始，
    * 固定 6 帧（~4s）会整轮抓在加载纯色屏上（ink 全 1.0、phash 全同）。 */
@@ -233,6 +244,16 @@ export class MatchCardsSkill {
     };
 
     logger.info("matchcards", "开始小游戏：寻找相同卡片", { maxRounds });
+
+    // 探测真实屏幕尺寸（泡用户案例：不同机型 wm size 不同，
+    // 卡槽过滤阈值必须按实际屏幕算，失败回退 1236×2664）
+    const spec = await this.deps.driver.getSpec(this.deps.serial).catch(() => null);
+    if (spec && spec.width > 0 && spec.height > 0) {
+      this.screenW = spec.width;
+      this.screenH = spec.height;
+    }
+    logger.info("matchcards", "屏幕尺寸", { w: this.screenW, h: this.screenH });
+
     this.emit("prepare", 0, maxRounds, "进入小游戏商店");
 
     /* ---- 1. 确保停在 GameShopActivity ---- */
@@ -375,9 +396,8 @@ export class MatchCardsSkill {
       return true;
     }
 
-    const spec = await driver.getSpec(serial).catch(() => null);
-    const w = spec?.width ?? 1236;
-    const h = spec?.height ?? 2664;
+    const w = this.screenW;
+    const h = this.screenH;
     for (let attempt = 1; attempt <= 2; attempt += 1) {
       if (isStopped()) {
         return "aborted";
@@ -697,7 +717,7 @@ export class MatchCardsSkill {
         return "aborted";
       }
       const nodes = await this.getNodes(3_500);
-      slots = extractCardSlots(nodes, 1236, 2664);
+      slots = extractCardSlots(nodes, this.screenW, this.screenH);
       if (slots.length >= 4 && slots.length % 2 === 0) {
         break;
       }
@@ -706,7 +726,14 @@ export class MatchCardsSkill {
       }
     }
     if (slots.length < 4 || slots.length % 2 !== 0) {
-      logger.warn("matchcards", "卡槽提取异常", { count: slots.length });
+      // 带上候选摘要：泡用户案例 count:0，光有数字定位不到是过滤阈值问题
+      const nodes = await this.getNodes(3_000);
+      logger.warn("matchcards", "卡槽提取异常", {
+        count: slots.length,
+        screen: `${this.screenW}x${this.screenH}`,
+        nodes: nodes.length,
+        candidates: describeCardCandidates(nodes),
+      });
       return null;
     }
 
@@ -795,7 +822,7 @@ export class MatchCardsSkill {
    * 用记忆期特征 + 黑名单生成新队列。
    */
   private replan(plan: StagePlan, latestNodes: UiNode[]): "ok" | "stuck" | "aborted" {
-    const newSlots = extractCardSlots(latestNodes, 1236, 2664);
+    const newSlots = extractCardSlots(latestNodes, this.screenW, this.screenH);
     if (newSlots.length === 0 || newSlots.length >= plan.slots.length) {
       // 树还没刷新或异常：保留原槽位，仅剔除已点过/拉黑的
       plan.queue = plan.queue.filter(([a, b]) => !plan.blacklisted.has(`${Math.min(a, b)}-${Math.max(a, b)}`));
@@ -917,7 +944,8 @@ export class MatchCardsSkill {
     }
 
     // 情况①：超时失败 → 返回大厅，本轮终结
-    if (joined.includes(TEXT_GAME_OVER) || joined.toUpperCase().includes("GAME OVER")) {
+    // 简繁折叠交给 hanIncludes：繁体界面文案是「挑戰失敗」，原文 includes 会失配
+    if (hanIncludes(joined, TEXT_GAME_OVER) || joined.toUpperCase().includes("GAME OVER")) {
       logger.info("matchcards", `第 ${stage} 关挑战失败`, {});
       const back = findText(nodes, TEXT_BACK_LOBBY);
       if (back) {
