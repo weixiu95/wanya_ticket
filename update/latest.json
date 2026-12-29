@@ -1,14 +1,14 @@
 {
-  "version": "1.0.17",
-  "url": "https://cnb.cool/wanyaauto.cloud/wanyaAuto/-/releases/download/v1.0.17/wanyaAuto.exe",
+  "version": "1.0.18",
+  "url": "https://cnb.cool/wanyaauto.cloud/wanyaAuto/-/releases/download/v1.0.18/wanyaAuto.exe",
   "mirrors": [
-    "https://github.com/weixiu95/wanya_ticket/releases/download/v1.0.17/wanyaAuto.exe",
+    "https://github.com/weixiu95/wanya_ticket/releases/download/v1.0.18/wanyaAuto.exe",
     "https://cnb.cool/wanyaauto.cloud/wanyaAuto/-/releases/download/latest/wanyaAuto.exe"
   ],
-  "sha256": "08f21fdf6e43ac2157484da24fc1d9154d405bb8e8b4120015a92cdd259ffd28",
-  "size": 124462440,
-  "publishedAt": "2026-12-29T09:15:23.786Z",
-  "notes": "v1.0.17：卡槽识别跨机型重构（不同分辨率手机的小游戏不再空转）；假关闭按钮拦截加强；小游戏选择界面改版",
+  "sha256": "06d332418640f8cbba95487769464d0196f20dd23d417443898317d8c7e5584b",
+  "size": 124443798,
+  "publishedAt": "2026-12-29T10:47:40.195Z",
+  "notes": "v1.0.18：修游戏券到账延迟时误判广告不足空耗10分钟；小游戏连败收手放宽到5轮",
   "force": true,
   "fallbackUrl": "https://github.com/weixiu95/wanya_ticket/releases"
 }
