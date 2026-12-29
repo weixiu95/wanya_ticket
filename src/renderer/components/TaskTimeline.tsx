@@ -107,24 +107,14 @@ const SKILL_FLOWS: Record<string, FlowStep[]> = {
     { stage: "done", label: "收尾", hint: "把界面交还给你", loop: false },
   ],
 
-  /* ---- 小游戏：寻找相同卡片 ---- */
-  "idolchamp.match-cards": [
-    { stage: "prepare", label: "进入小游戏", hint: "从首页打开游戏列表", loop: false },
-    { stage: "open", label: "选择寻找相同卡片", hint: "点进这一个游戏", loop: false },
-    { stage: "spin", label: "消耗游戏券开始", hint: "用已有的游戏机会开一局", loop: true },
-    { stage: "ad", label: "翻开卡片", hint: "找出图案相同的一对", loop: true },
-    { stage: "reward", label: "完成本局", hint: "配对完成后结算", loop: true },
-    { stage: "done", label: "退出游戏", hint: "回到上一页", loop: false },
-  ],
-
-  /* ---- 小游戏：大家快坐好 ---- */
-  "idolchamp.sit-down": [
-    { stage: "prepare", label: "进入小游戏", hint: "从首页打开游戏列表", loop: false },
-    { stage: "open", label: "选择大家快坐好", hint: "点进这一个游戏", loop: false },
-    { stage: "spin", label: "消耗游戏券开始", hint: "用已有的游戏机会开一局", loop: true },
-    { stage: "ad", label: "完成入座", hint: "按游戏提示把角色安排坐好", loop: true },
-    { stage: "reward", label: "完成本局", hint: "入座完成后结算", loop: true },
-    { stage: "done", label: "退出游戏", hint: "回到上一页", loop: false },
+  /* ---- 小游戏（合并节点：寻找相同卡片 / 大家快坐好，下拉选择）---- */
+  "idolchamp.mini-games": [
+    { stage: "prepare", label: "进入小游戏商店", hint: "从商店页找到「寻找相同卡片」入口", loop: false },
+    { stage: "open", label: "消耗游戏券开局", hint: "点「前往游戏」，券不足会提示结束", loop: false },
+    { stage: "spin", label: "逐关配对闯关", hint: "记住卡面，在倒计时内凑完所有对（1/7…7/7）", loop: true },
+    { stage: "ad", label: "处理结算与弹窗", hint: "失败/退出确认/券不足弹窗自动点「继续/返回大厅」", loop: true },
+    { stage: "reward", label: "关卡结算与领奖", hint: "7 关全通领 8 个 CHAMSIM，回大厅开下一轮", loop: true },
+    { stage: "done", label: "返回大厅并回首页", hint: "把手机交还给你", loop: false },
   ],
 
   /* ---- 明星捐赠 ---- */

@@ -63,16 +63,10 @@ const FLOW_STEPS: Array<{
     estimatedTime: "约 16 分钟",
   },
   {
-    id: "idolchamp.match-cards",
-    name: "小游戏：寻找相同卡片",
-    description: "手机操作尚未接入，当前会提示并跳过",
-    estimatedTime: "约 10 秒（未接入）",
-  },
-  {
-    id: "idolchamp.sit-down",
-    name: "小游戏：大家快坐好",
-    description: "手机操作尚未接入，当前会提示并跳过",
-    estimatedTime: "约 10 秒（未接入）",
+    id: "idolchamp.mini-games",
+    name: "小游戏",
+    description: "用游戏券玩小游戏，下拉选择「寻找相同卡片」或「大家快坐好」",
+    estimatedTime: "约 10 分钟",
   },
 ];
 
@@ -86,13 +80,13 @@ const PER_ROUND_SEC: Record<string, number> = {
   "idolchamp.roulette": 105,
   "idolchamp.star-ad": 130,
   "idolchamp.game-ticket": 95,
+  /** 小游戏一轮（最多 7 关）实测约 2.5 分钟 */
+  "idolchamp.mini-games": 150,
 };
 
-/** 与次数无关的固定耗时（秒）：捐赠单次；未接入的小游戏几秒即跳过 */
+/** 与次数无关的固定耗时（秒）：捐赠单次 */
 const FIXED_SEC: Record<string, number> = {
   "idolchamp.donation": 100,
-  "idolchamp.match-cards": 10,
-  "idolchamp.sit-down": 10,
 };
 
 /** 按运行次数生成估算文案 */
@@ -324,6 +318,34 @@ export function TaskPanel({
           </p>
         )}
 
+        {/*
+         * 小游戏选择（2026-12-28 用户要求）：任务 5/6 合并后，
+         * 选中「小游戏」节点时出现下拉单选，默认「寻找相同卡片」。
+         * 游戏券两种游戏通用，一轮消耗一张。
+         */}
+        {selected?.id === "idolchamp.mini-games" && (
+          <div className="row row--between game-select-row">
+            <label className="text-sm" htmlFor="game-choice">
+              玩哪个小游戏
+            </label>
+            <div className="game-select-wrap">
+              <select
+                id="game-choice"
+                className="game-select"
+                value={task.game}
+                onChange={(event) => task.setGame(event.target.value as "match-cards" | "sit-down")}
+                disabled={busy}
+              >
+                <option value="match-cards">寻找相同卡片</option>
+                <option value="sit-down">大家快坐好</option>
+              </select>
+              <span className="game-select-chevron" aria-hidden="true">
+                ▾
+              </span>
+            </div>
+          </div>
+        )}
+
         {/* 次数选择 */}
         {selected && (
           <div className="row row--between" style={{ marginTop: "var(--space-4)" }}>
@@ -335,9 +357,9 @@ export function TaskPanel({
                 id="max-spins"
                 type="range"
                 min={1}
-                max={10}
+                max={selected.id === "idolchamp.mini-games" ? 14 : 10}
                 step={1}
-                value={task.maxSpins}
+                value={Math.min(task.maxSpins, selected.id === "idolchamp.mini-games" ? 14 : 10)}
                 onChange={(event) => task.setMaxSpins(Number(event.target.value))}
                 disabled={busy}
                 style={{ width: 140, accentColor: "var(--color-primary)" }}

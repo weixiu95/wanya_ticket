@@ -1568,7 +1568,36 @@ export class AdHandler {
           shot !== null &&
           this.lastNotAdFrame !== null &&
           frameDistance(this.lastNotAdFrame, shot) < 2;
-        if (frozen) {
+        /**
+         * ══ 真机实测（2026-12-28 塔1 轮盘第 2 支，用户录屏取证）══
+         * 「静止」对**视频**广告成立，对**静态海报**广告恰好反噬：
+         * 跳回应用后屏幕停在一帧不动的多段海报页（右上角挂着 »），
+         * round6 满足 frozen → 判「广告已结束」return closed，
+         * attempts:0，从头到尾没做过一次关闭尝试；上层去等结算，
+         * 手机却还停在广告页 → 按钮读不到 ×3 → 任务中断。
+         * 修闸：宣布结束前必须看一眼这一帧——画面上部若还能辨认出
+         * 关闭叉或换段箭头，说明广告根本没完，转入正常的关闭流程
+         * （advanceClose 内部按 控件树→模板→形状→模型 逐层处理）。
+         */
+        let stillVisible = false;
+        if (frozen && shot) {
+          const glyphs = this.glyphsOf(shot);
+          stillVisible =
+            glyphs.some(
+              (g) =>
+                g.kind === "close" &&
+                g.y < shot.height * 0.5 &&
+                g.score >= 0.7 &&
+                closeHitNearEdge(g.x, g.y, shot.width, shot.height),
+            ) ||
+            glyphs.some(
+              (g) =>
+                g.kind === "arrow" &&
+                g.y < shot.height * 0.3 &&
+                g.score >= 0.5,
+            );
+        }
+        if (frozen && !stillVisible) {
           this.stats.elapsedMs = this.adElapsedMs(Date.now());
           logger.info("ad", "广告已结束", {
             round,
@@ -1580,6 +1609,25 @@ export class AdHandler {
             elapsedMs: this.stats.elapsedMs,
           });
           return "closed";
+        }
+        if (frozen) {
+          logger.info("ad", "画面静止但仍有可见的关闭/换段入口，按广告未结束处理", {
+            round,
+            hits: this.glyphsOf(shot!).map((g) => `${g.kind}@${g.x},${g.y}:${g.score}`).join(" "),
+          });
+          this.notAdRounds = 0;
+          this.lastNotAdFrame = null;
+          const step = await this.advanceClose(nodes, elapsedMs);
+          if (step === "closed") {
+            this.stats.elapsedMs = this.adElapsedMs(Date.now());
+            logger.info("ad", "关闭成功", { round, ...this.getStats() });
+            return "closed";
+          }
+          if (step === "aborted") {
+            return "aborted";
+          }
+          await humanPause(TIMING.pollIntervalMs);
+          continue;
         }
         logger.info("ad", "视觉确认过的广告，单轮判「已离开」不采信", {
           round,

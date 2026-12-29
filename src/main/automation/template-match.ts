@@ -4,8 +4,10 @@ import { decodePngRgba } from "./play-badge";
 import { downscaleImage, type RgbaImage } from "./image-util";
 import {
   glyphShapeGate,
+  mergePairedBlobs,
   scoreArrowGlyph,
   verifyGlyphAt,
+  type Blob as GlyphBlob,
   type GlyphKind,
 } from "./ad-glyphs";
 
@@ -104,13 +106,16 @@ function kindFromName(name: string): ButtonKind | null {
  *
  * 文件名不可靠：img/btn/skip1.png 画的其实是 »（跳转箭头），
  * 按名字归类会把它当成关闭按钮。这里直接看模板像素的形状。
+ * 连通块先过 mergePairedBlobs 配对合并：» 在模板里就是两个分离
+ * 折角，逐角评分双方都是 0，默认落到 close —— 箭头模板被归错类，
+ * 模板层即使高分命中也会在 verifyGlyphAt 被形状复核拒掉（塔1 实况）。
  */
 function templateGlyphKind(template: ButtonTemplate): GlyphKind {
   const binary = binarizeTemplate(template.image);
   if (!binary) {
     return "close";
   }
-  const blobs = findTemplateBlobs(binary);
+  const blobs = mergePairedBlobs(findTemplateBlobs(binary));
   let closeScore = 0;
   let arrowScore = 0;
   for (const blob of blobs) {
@@ -157,9 +162,33 @@ function binarizeTemplate(image: RgbaImage): { ink: Uint8Array; width: number; h
   return { ink, width, height };
 }
 
-/** 模板里的连通块（不限尺寸，模板本身就一个小图标） */
+/**
+ * 模板里的连通块（不限尺寸，模板本身就一个小图标）。
+ *
+ * ══ 2026-12-29 塔1 复现修复：先 1px 膨胀 + 8 邻域再切块 ══
+ * skip1.png 的 » 在模板里就是两个分离折角（实测 23×38 与 22×37，
+ * 中间隔空列）。旧实现逐角切块，单角网格既不像叉也不像箭头
+ * （» 单角上下镜像巧合过 close 闸、箭头的「上下都要有墨」等判据又不够），
+ * templateGlyphKind 两个分数都是 0，默认归 close —— 现成的箭头模板
+ * 被白白归错类，模板层相关 0.76 过闸后又被形状复核拒掉。
+ * 合并成 46×38 整块后才是真正的 » 形状。与 ad-glyphs.findBlobs 同一套路。
+ */
 function findTemplateBlobs(binary: { ink: Uint8Array; width: number; height: number }): TemplateBlob[] {
-  const { ink, width, height } = binary;
+  const { width, height } = binary;
+  // 1px 膨胀只用于连通分析，templateGrid 仍用原始 ink 构网格
+  const ink = new Uint8Array(width * height);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      if (!binary.ink[y * width + x]) {
+        continue;
+      }
+      for (let ny = Math.max(0, y - 1); ny <= Math.min(height - 1, y + 1); ny += 1) {
+        for (let nx = Math.max(0, x - 1); nx <= Math.min(width - 1, x + 1); nx += 1) {
+          ink[ny * width + nx] = 1;
+        }
+      }
+    }
+  }
   const seen = new Uint8Array(width * height);
   const blobs: TemplateBlob[] = [];
   const stack: number[] = [];
@@ -184,6 +213,10 @@ function findTemplateBlobs(binary: { ink: Uint8Array; width: number; height: num
         x < width - 1 ? index + 1 : -1,
         y > 0 ? index - width : -1,
         y < height - 1 ? index + width : -1,
+        x > 0 && y > 0 ? index - width - 1 : -1,
+        x < width - 1 && y > 0 ? index - width + 1 : -1,
+        x > 0 && y < height - 1 ? index + width - 1 : -1,
+        x < width - 1 && y < height - 1 ? index + width + 1 : -1,
       ]) {
         if (next >= 0 && ink[next] && !seen[next]) {
           seen[next] = 1;

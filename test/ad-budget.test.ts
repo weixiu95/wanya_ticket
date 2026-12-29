@@ -986,6 +986,95 @@ test("Bug4 另一半：视觉进入 + 连续两轮不在广告且画面静止 �
   }
 });
 
+/**
+ * ══ 真机实测（2026-12-28 塔1，用户录屏取证）══
+ * 冻结帧上仍挂着换段箭头 » 却判「广告已结束」：整对回归见 ad-glyphs。
+ * 这里锁主循环契约：静止两帧 + enteredByVision，但只要当帧形状层还能
+ * 认出 »，就不许 closed，必须转入关闭流程（点箭头换段 / 找叉）。
+ */
+/**
+ * ══ 真机实测（2026-12-28 塔1，用户录屏取证）══
+ * 冻结帧上仍挂着换段箭头 » 却判「广告已结束」：整对回归见 ad-glyphs。
+ * 这里锁主循环契约：静止两帧 + enteredByVision，但只要当帧形状层还能
+ * 认出 »，就不许 closed，必须转入关闭流程（点箭头换段 / 找叉）。
+ */
+function splitArrowShot(): Buffer {
+  const W = 1236;
+  const H = 2664;
+  const data = new Uint8Array(W * H * 4);
+  for (let i = 0; i < W * H; i += 1) {
+    data[i * 4] = 12;
+    data[i * 4 + 1] = 12;
+    data[i * 4 + 2] = 14;
+    data[i * 4 + 3] = 255;
+  }
+  const put = (x: number, y: number): void => {
+    if (x < 0 || y < 0 || x >= W || y >= H) return;
+    const i = (y * W + x) * 4;
+    data[i] = 255;
+    data[i + 1] = 255;
+    data[i + 2] = 255;
+  };
+  const stroke = (x0: number, y0: number, x1: number, y1: number, th: number): void => {
+    const steps = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0)) * 2;
+    const r = Math.max(1, Math.round(th / 2));
+    for (let s = 0; s <= steps; s += 1) {
+      const t = steps === 0 ? 0 : s / steps;
+      const cx = Math.round(x0 + (x1 - x0) * t);
+      const cy = Math.round(y0 + (y1 - y0) * t);
+      for (let dy = -r; dy <= r; dy += 1)
+        for (let dx = -r; dx <= r; dx += 1) if (dx * dx + dy * dy <= r * r) put(cx + dx, cy + dy);
+    }
+  };
+  // 海报底纹抬升右上角窗口 ink 比例（单点 <minSize，findBlobs 全部丢弃）
+  for (let k = 0; k < 260; k += 1) {
+    put(840 + ((k * 7) % 380), 20 + ((k * 13) % 760));
+    put(840 + ((k * 7) % 380) + 1, 20 + ((k * 13) % 760));
+  }
+  // 塔1 换段箭头：1130,230，双折角各 <minSize、中间留缝
+  const scale = W / 1080;
+  const off = Math.round(12 * scale);
+  const arm = Math.round(11 * scale);
+  const half = Math.round(17 * scale);
+  const thick = Math.max(3, Math.round(5 * scale));
+  for (const o of [-off, off]) {
+    const tip = 1130 + o;
+    stroke(tip - arm, 230 - half, tip, 230, thick);
+    stroke(tip, 230, tip - arm, 230 + half, thick);
+  }
+  return encodePngRgba({ width: W, height: H, data });
+}
+
+test("Bug4 补：静止帧仍有可见 » —— 绝不判闭，转去点箭头换段", async () => {
+  const h = harness(1_000, HOST_XML, 500, splitArrowShot(), {
+    adEnteredByVision: true,
+    window: HOST_DESC,
+  });
+  try {
+    await h.handler.handle();
+    assert.ok(
+      !h.infos.some(
+        (i) => i.message === "广告已结束" && i.extra?.note === "视觉确认进入后连续两轮不在广告页且画面静止",
+      ),
+      "画面上还有 » 时不得用「静止双帧」谎报广告已结束",
+    );
+    assert.ok(
+      h.infos.some((i) => i.message.includes("静止但仍有可见")),
+      "必须记下「静止但仍有可见入口」的决策",
+    );
+    // 转进关闭流程：要么点了换段箭头，要么点了叉，总之有针对图标的点击
+    assert.ok(
+      h.taps.some((t) => t.x > 1236 * 0.7 && t.y < 2664 * 0.35),
+      `应点击右上区域的箭头/叉，实际点击 ${JSON.stringify(h.taps)}`,
+    );
+  } finally {
+    h.restore();
+  }
+});
+
+/**
+ * ══ 真机实测（12-25(5).log 与 12-25Za.log）══
+ */
 test("Bug1/3：判卡死重启前先按返回键，奏效就不重启、按 closed 交还", async () => {
   /**
    * ══ 真机实测（12-25(5).log 与 12-25Za.log）══

@@ -794,6 +794,24 @@ export class RouletteSkill {
           nodes = retryNodes;
           break;
         }
+        /**
+         * ══ 真机实测（2026-12-29 轮盘联调 spin 9）══
+         * 奖励弹窗「確定」若因 swipe 点击失效残留，会永远压住轮盘按钮。
+         * 重探发现它就直接补点（原生 tap 立即生效），不要白耗重试额度。
+         */
+        const strayReward = RouletteSkill.findById(retryNodes, IDS.rewardConfirm);
+        if (strayReward) {
+          const sc = nodeCenter(strayReward);
+          logger.warn("roulette", "轮盘上压着未关闭的奖励弹窗，原生 tap 补点確定", {
+            x: sc.x,
+            y: sc.y,
+          });
+          try {
+            await this.deps.driver.tapNative(this.deps.serial, sc.x, sc.y, "claim-reward");
+          } catch {
+            // 补点失败交给下一轮重探
+          }
+        }
         // 重探期间额度弹窗可能才刷出来，每一帧都要再查一遍
         const againLimited = await this.clearNoMoreAds(retryNodes, spin, total);
         if (againLimited === "aborted") {
@@ -1219,7 +1237,39 @@ export class RouletteSkill {
       const c = nodeCenter(confirmBtn);
       this.deps.logger.info("roulette", "确认领取奖励", { hearts });
       await this.deps.humanTap(c.x, c.y, "claim-reward");
-      await this.deps.humanPause(1_500);
+      /**
+       * ══ 真机实测（2026-12-29 轮盘联调 spin 9）══
+       * 「確定」对 swipe 式按压点击偶发不响应（与 12-21 签到弹层同款坑，
+       * 见 openRoulette 预检注释）。旧版点完不回查，弹窗压在轮盘上，
+       * 下一轮「观看广告并玩轮盘」按钮永远读不到 → 连败 3 次任务终止。
+       * 这里点完必须回查：弹窗还在就用原生 tap 补一次，再回查一次。
+       */
+      for (let i = 0; i < 2; i += 1) {
+        await this.deps.humanPause(1_200);
+        const checkNodes = await this.getNodes(8_000);
+        if (checkNodes.length === 0) {
+          // dump 失败（页面动画/受保护内容）不能证明弹窗还在，也不能证明已关，
+          // 保守起见按坐标原生补点一次后交给下一轮预检兜底
+          try {
+            await this.deps.driver.tapNative(this.deps.serial, c.x, c.y, "claim-reward");
+          } catch {
+            // 补点失败交给外层重试路径
+          }
+          break;
+        }
+        if (!RouletteSkill.findById(checkNodes, IDS.rewardConfirm)) {
+          break; // 弹窗已关
+        }
+        this.deps.logger.warn("roulette", "swipe 点击没关掉奖励弹窗，改用原生 tap 补一次", {
+          x: c.x,
+          y: c.y,
+        });
+        try {
+          await this.deps.driver.tapNative(this.deps.serial, c.x, c.y, "claim-reward");
+        } catch {
+          // 补点失败交给下一轮 doOneSpin 的弹窗兜底
+        }
+      }
     } else {
       // 没有确定按钮时尝试关闭 X
       const closeX = RouletteSkill.findById(nodes, IDS.rouletteClose);

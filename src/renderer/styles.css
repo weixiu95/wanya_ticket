@@ -2695,7 +2695,71 @@ select.field-input::-ms-expand {
 }
 
 /* -------------------------------------------------------------------------- */
-/*                            27. 尊重减少动效偏好                              */
+/*                    27. 小游戏下拉单选（任务5/6 合并）                        */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * 用户要求（2026-12-28）：任务 5/6 合并为「小游戏」节点后，选中该节点
+ * 出现下拉单选，样式要精致。与「运行次数」行同宽同高，视觉平行。
+ * 暖色令牌复用，不引入冷色。
+ */
+.game-select-row {
+  margin-top: var(--space-4);
+}
+
+.game-select-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.game-select {
+  appearance: none;
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  min-width: 168px;
+  height: 40px;
+  padding: 0 40px 0 var(--space-4);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  color: var(--ink-strong, #3a3229);
+  background: var(--cream-light);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.game-select:hover:not(:disabled) {
+  background: var(--card-bg-hover);
+  border-color: var(--border-strong);
+}
+
+.game-select:focus-visible {
+  outline: none;
+  border-color: var(--caramel);
+  box-shadow: 0 0 0 2px var(--caramel-soft);
+}
+
+.game-select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.game-select-chevron {
+  position: absolute;
+  right: 14px;
+  pointer-events: none;
+  color: var(--caramel-deep);
+  font-size: 13px;
+  line-height: 1;
+}
+
+/* -------------------------------------------------------------------------- */
+/*                            28. 尊重减少动效偏好                              */
 /* -------------------------------------------------------------------------- */
 
 /*

@@ -38,7 +38,7 @@ export interface GlyphHit {
 }
 
 /** 一个候选连通块 */
-interface Blob {
+export interface Blob {
   minX: number;
   minY: number;
   maxX: number;
@@ -197,13 +197,19 @@ function binarize(image: RgbaImage, box: number): { ink: Uint8Array; width: numb
   return { ink, width, height };
 }
 
-/** 四邻域连通块。只保留尺寸像小图标的块 */
+/**
+ * 四邻域连通块，**不做尺寸过滤**（塔1 修复后尺寸判定移到合并之后）。
+ *
+ * 为什么不能膨胀（12-29 回归实锤）：曾试过 1px 膨胀桥接 » 的缝隙，
+ * 结果 ⊗（环套叉）的叉梢被膨胀粘到环上，合成 34×33 大块整体被
+ * maxSize 淘汰，「当帧有叉先点叉」回归直接挂掉。4-邻域下叉与环
+ * 保持分离、叉块自身照常命中，故切块回到旧版 4-邻域，
+ * » 的分离折角交给 mergePairedBlobs 处理。
+ */
 function findBlobs(
   ink: Uint8Array,
   width: number,
   height: number,
-  minSize: number,
-  maxSize: number,
 ): Blob[] {
   const seen = new Uint8Array(width * height);
   const blobs: Blob[] = [];
@@ -239,13 +245,86 @@ function findBlobs(
         }
       }
     }
-    const w = blob.maxX - blob.minX + 1;
-    const h = blob.maxY - blob.minY + 1;
-    if (w >= minSize && h >= minSize && w <= maxSize && h <= maxSize) {
+    if (blob.pixels >= 6) {
       blobs.push(blob);
     }
   }
   return blobs;
+}
+
+/**
+ * 把「同一图标裂成的左右两块」合并成一个候选块。
+ *
+ * ══ 为什么必须成对合并（2026-12-29 塔1 录屏取证）══
+ * 荣耀 Magic9 的多段海报广告里 » 只有约 49×36px，两折角之间
+ * 实测隔 7px 空列——膨胀/邻域都桥接不了（扩到 4px 会把 ✕ 和
+ * 邻近装饰粘成一团）。但 » 天然就是**两个镜像折角**：
+ * 同高、垂直范围对齐、左右相邻、间距不超过块宽的一半。
+ * 满足这组约束的两块按「同一颗图标」处理：合并外接框，
+ * 网格仍用原始 ink 构建。合并块随后照常过 scoreArrowGlyph——
+ * 单角过不了「上下都有墨」等判据，双角合并后才是真正的 » 形状。
+ * 叉不会受害：✕ 本来就是一整块，找不到配对就原样返回。
+ */
+export function mergePairedBlobs<T extends { minX: number; minY: number; maxX: number; maxY: number; pixels?: number }>(
+  blobs: T[],
+): Array<{ minX: number; minY: number; maxX: number; maxY: number; pixels: number }> {
+  if (blobs.length < 2) {
+    return blobs.map((b) => ({ ...b, pixels: b.pixels ?? 0 }));
+  }
+  const used = new Set<number>();
+  const out: Array<{ minX: number; minY: number; maxX: number; maxY: number; pixels: number }> = [];
+  const sorted = [...blobs.keys()].sort((a, b) => blobs[a]!.minX - blobs[b]!.minX);
+  for (const ia of sorted) {
+    if (used.has(ia)) {
+      continue;
+    }
+    const a = blobs[ia]!;
+    const wa = a.maxX - a.minX + 1;
+    const ha = a.maxY - a.minY + 1;
+    let partner = -1;
+    for (const ib of sorted) {
+      if (ib === ia || used.has(ib)) {
+        continue;
+      }
+      const b = blobs[ib]!;
+      const wb = b.maxX - b.minX + 1;
+      const hb = b.maxY - b.minY + 1;
+      // b 必须在 a 右侧
+      const gap = b.minX - a.maxX - 1;
+      /**
+       * 只合并「竖长」的块：» 的单折角必然高>宽（实测 21×34 / 23×38，
+       * h/w≈1.5+），而 ✕ 是方块（h/w≈1）。加这条闸，防止把并排两颗
+       * 小 ✕（海报花纹）粘成一块误判成叉。
+       */
+      const chevronA = ha >= wa * 1.25;
+      const chevronB = hb >= wb * 1.25;
+      const heightClose = Math.abs(ha - hb) <= Math.max(4, Math.min(ha, hb) * 0.25);
+      const verticalAligned =
+        Math.abs(a.minY - b.minY) <= Math.max(4, Math.min(ha, hb) * 0.3) &&
+        Math.abs(a.maxY - b.maxY) <= Math.max(4, Math.min(ha, hb) * 0.3);
+      const gapOk = gap >= 0 && gap <= Math.max(4, Math.min(wa, wb) * 0.5);
+      if (chevronA && chevronB && heightClose && verticalAligned && gapOk) {
+        partner = ib;
+        break;
+      }
+    }
+    if (partner >= 0) {
+      const b = blobs[partner]!;
+      used.add(ia);
+      used.add(partner);
+      out.push({
+        minX: Math.min(a.minX, b.minX),
+        minY: Math.min(a.minY, b.minY),
+        maxX: Math.max(a.maxX, b.maxX),
+        maxY: Math.max(a.maxY, b.maxY),
+        pixels: (a.pixels ?? 0) + (b.pixels ?? 0),
+      });
+    } else {
+      used.add(ia);
+      out.push({ ...a, pixels: a.pixels ?? 0 });
+    }
+  }
+  return out;
 }
 
 /** 把连通块归一化成 16×16 的占用网格，便于形状判定 */
@@ -573,22 +652,37 @@ export function scoreCloseGlyph(grid: number[][]): number {
 }
 
 /**
- * 判定一个连通块是不是向右的跳转箭头（» / › / →）。
+ * 判定一个连通块是不是向右的跳转箭头（» / › / → / 实心 ▶）。
  *
  * 这类箭头在规则文档里是「点它进入下一段广告」的入口，**不是关闭按钮**，
  * 必须与叉分开处理，否则会把还没播完的广告当成已结束。
  *
- * ══ 判据：每一行的墨都从中线往右收拢 ══
- *
- * 旧实现只看「右半墨量 > 左半」。但 » 的两个折角左右对称分布，
- * 实测左 24 / 右 40，bias 仅 0.25，算出来 0.4 分低于 0.5 阈值，箭头识别不出来。
- *
- * 箭头真正的形状特征是**尖端在右、开口在左**：
- * 上半部分墨的 x 随行号增大而右移，下半部分左移，在中线处到达最右。
- * 因此比较「中线附近墨的平均 x」与「上下两端墨的平均 x」，
- * 前者明显更靠右才算箭头。这个判据对 ›、»、→ 都成立，且叉/圆环都不满足。
+ * ══ 2026-12-29 新增实心三角分支 ══
+ * 用户补充了 arrow2/arrow3 模板：实心右指三角（部分带右侧竖条，▶|）。
+ * 细笔画判据（每行最长连续墨 ≤ 45% 宽）天然把它们拒掉，
+ * 模板命中后 verifyGlyphAt 形状复核返回 0，模板等于白存。
+ * 因此拆成两个独立判据取最大值：
+ *   - scoreThinArrowGlyph：» / › / → 这类细笔画；
+ *   - scoreSolidArrowGlyph：实心 ▶，特征是「左缘竖直、行宽中段最宽、
+ *     上下两端收拢成短段且仍贴左缘」。菱形/圆环的端行墨居中不贴左，
+ *     方块的端行和中间一样宽，✕ 的中段反而最窄，全部被排除。
  */
 export function scoreArrowGlyph(grid: number[][]): number {
+  return Math.max(scoreThinArrowGlyph(grid), scoreSolidArrowGlyph(grid));
+}
+
+function scoreThinArrowGlyph(grid: number[][]): number {
+  /**
+   * ══ 判据：每一行的墨都从中线往右收拢 ══
+   *
+   * 旧实现只看「右半墨量 > 左半」。但 » 的两个折角左右对称分布，
+   * 实测左 24 / 右 40，bias 仅 0.25，算出来 0.4 分低于 0.5 阈值，箭头识别不出来。
+   *
+   * 箭头真正的形状特征是**尖端在右、开口在左**：
+   * 上半部分墨的 x 随行号增大而右移，下半部分左移，在中线处到达最右。
+   * 因此比较「中线附近墨的平均 x」与「上下两端墨的平均 x」，
+   * 前者明显更靠右才算箭头。这个判据对 ›、»、→ 都成立，且叉/圆环都不满足。
+   */
   const size = grid.length;
   if (size < 6) {
     return 0;
@@ -618,14 +712,29 @@ export function scoreArrowGlyph(grid: number[][]): number {
   }
 
   /**
-   * 箭头是细笔画，填充率不会高。
+   * 箭头是细笔画，不能是实心图形。
    *
-   * 真机 after_close.png 里橙色爱心图标中的白色心形被判成 arrow(0.55)：
-   * 心形上宽下尖，恰好满足「中线墨靠右」的指向判据。
-   * 但它是**实心图形**（填充率约 0.6+），而 »/›/→ 都是细折线（约 0.25）。
-   * 卡一道填充率上限即可排除，不影响真箭头。
+   * ══ 实心判据改为「最长连续行墨」+ 总填充硬顶（2026-12-29 塔1 复现修复）══
+   * 旧阈值 total/256 > 0.45 是按「单块、正方形」标定的。塔1 的 »
+   * 合并块 44×34 归一化后填充率实测 0.52（双折角铺满宽度），0.45 误杀真箭头。
+   * 实心图形与 » 的真正区别不在总量，而在**每行墨的连续段长度**：
+   * 爱心（after_close.png 误报回归）每行都是一整条横贯的连续段；
+   * » 每行只有折笔画掠过的 2~6 格短段。
+   * 因此：单行最长连续墨 > 45% 宽 → 实心，拒；总填充 > 62% 兜底极粗图形。
    */
-  if (total / (size * size) > 0.45) {
+  let maxRun = 0;
+  for (let y = 0; y < size; y += 1) {
+    let run = 0;
+    for (let x = 0; x < size; x += 1) {
+      if (grid[y]?.[x]) {
+        run += 1;
+        if (run > maxRun) maxRun = run;
+      } else {
+        run = 0;
+      }
+    }
+  }
+  if (maxRun > size * 0.45 || total / (size * size) > 0.62) {
     return 0;
   }
 
@@ -665,6 +774,157 @@ export function scoreArrowGlyph(grid: number[][]): number {
 }
 
 /**
+ * 实心右指三角（▶ / ▶|）评分。
+ *
+ * 形状特征（16×16 归一化网格上）：
+ * 1. 每行墨是一段**左缘对齐**的连续横条：所有行的最小 x 几乎相同；
+ * 2. 行宽从两端向中间递增，中线行最宽（尖端），端行最窄（三角的上下角）；
+ * 3. 上下半区镜像对称（等腰三角形横放）。
+ *
+ * 排除项：
+ * - ✕：中段行宽最窄（两笔画交叉处反而细，且中段出现双段），端行宽、中段窄，
+ *   与三角的「中段最宽」相反；
+ * - ■ 方块：端行和中间一样宽，行宽方差不足；
+ * - ◆ 菱形 / ● 圆：左缘不齐（端行墨居中，minX 明显大于整体 minX）；
+ * - 竖条 / 文字笔画：行宽几乎不变。
+ *
+ * 带右竖条的 ▶|：竖条使每行都延伸到最右，行宽差异变小，
+ * 但「左缘对齐 + 中段最宽」仍成立（竖条只加常数宽度）。
+ * 实测 arrow2 网格行宽 3→14→3，arrow3 行宽 2→15→2，均满足。
+ */
+export function scoreSolidArrowGlyph(grid: number[][]): number {
+  const size = grid.length;
+  if (size < 6) {
+    return 0;
+  }
+  const half = Math.floor(size / 2);
+
+  /** 每行：最左墨 x、最右墨 x、墨量、最长连续段 */
+  const rows: Array<{ minX: number; maxX: number; count: number; run: number }> = [];
+  let total = 0;
+  for (let y = 0; y < size; y += 1) {
+    let minX = -1;
+    let maxX = -1;
+    let count = 0;
+    let run = 0;
+    let bestRun = 0;
+    for (let x = 0; x < size; x += 1) {
+      if (grid[y]?.[x]) {
+        if (minX < 0) minX = x;
+        maxX = x;
+        count += 1;
+        run += 1;
+        if (run > bestRun) bestRun = run;
+      } else {
+        run = 0;
+      }
+    }
+    if (count > 0) {
+      rows.push({ minX, maxX, count, run: bestRun });
+      total += count;
+    }
+  }
+  // 实心三角墨多、行数满；墨太少或行不全（斜线、点）不算
+  if (total < size * 2 || rows.length < size * 0.7) {
+    return 0;
+  }
+
+  /**
+   * 判据 1：左缘对齐 —— 各行 minX 的极差 ≤ 20% 宽
+   *
+   * 忽略墨量 ≤2 的稀疏行：▶| 的竖条在三角尖被裁掉的行里会单独留墨
+   * （arrow2 模板顶行只有竖条 2 格，minX=13），这类行不代表形状。
+   */
+  const alignRows = rows.filter((r) => r.count > 2);
+  if (alignRows.length < rows.length * 0.6) {
+    return 0;
+  }
+  const minLeft = Math.min(...alignRows.map((r) => r.minX));
+  const maxLeft = Math.max(...alignRows.map((r) => r.minX));
+  if (maxLeft - minLeft > Math.max(2, size * 0.2)) {
+    return 0;
+  }
+
+  /** 判据 2：每行墨基本是一整段（run ≈ count），允许 ▶| 的竖条断开 1~2 格 */
+  const solidRows = rows.filter((r) => r.count - r.run <= 2);
+  if (solidRows.length < rows.length * 0.8) {
+    return 0;
+  }
+
+  /**
+   * 判据 3：中段行墨显著大于端行 —— 中线行均墨 ≥ 端行均墨 × 1.6
+   *
+   * 用**每行墨量**而不是行跨度：▶| 的竖条让每行跨度都到最右，
+   * 跨度比失去区分度；墨量只加一个常数，三角的楔形仍然明显。
+   */
+  const rowCount = new Array<number>(size).fill(0);
+  for (let y = 0; y < size; y += 1) {
+    let c = 0;
+    for (let x = 0; x < size; x += 1) {
+      if (grid[y]?.[x]) c += 1;
+    }
+    rowCount[y] = c;
+  }
+  const bandInk = (y0: number, y1: number): number => {
+    let sum = 0;
+    let n = 0;
+    for (let y = Math.max(0, y0); y < Math.min(size, y1); y += 1) {
+      if (rowCount[y]! > 0) {
+        sum += rowCount[y]!;
+        n += 1;
+      }
+    }
+    return n === 0 ? 0 : sum / n;
+  };
+  const midW = bandInk(half - Math.floor(size * 0.15), half + Math.ceil(size * 0.15) + 1);
+  /**
+   * 端行取上下两带均值，不取较大值：▶| 模板的竖条常比三角高，
+   * 一端带只剩竖条墨（arrow2 顶带均墨 3），另一端带是三角底+竖条（7）。
+   * 取 max 会把真实快进键压到 0.29 过不了复核闸；取均值 5 → 0.53。
+   * 直角三角形（◣◥）仍被拒：它们中段带和端行均值差距不足 1.6 倍。
+   */
+  const topBand = bandInk(0, Math.floor(size * 0.2));
+  const bottomBand = bandInk(Math.ceil(size * 0.8), size);
+  const endW = Math.max(1, (topBand + bottomBand) / 2);
+  if (midW < endW * 1.6) {
+    return 0;
+  }
+
+  /** 判据 4：尖端在右 —— 最宽行的右缘必须越过中线（▶| 竖条时尖端与竖条同右） */
+  const midRow = rows.reduce(
+    (best, r) => (r.count > best.count ? r : best),
+    rows[0]!,
+  );
+  if (midRow.maxX < size * 0.55) {
+    // 最宽行的右缘没到中线右侧，说明不是右指
+    return 0;
+  }
+
+  /** 判据 5：上下半区墨量大致对称（排除「⌐」形、箭头下半被截） */
+  let topInk = 0;
+  let bottomInk = 0;
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      if (grid[y]?.[x]) {
+        if (y < half) topInk += 1;
+        else bottomInk += 1;
+      }
+    }
+  }
+  if (Math.min(topInk, bottomInk) < total * 0.25) {
+    return 0;
+  }
+
+  /**
+   * 打分：中段/端行的墨量比越悬殊越像标准三角，4.2 倍封顶 1 分。
+   * 1.6 倍 → 0.19，2.5 倍 → 0.47，3.5 倍以上 → 0.78+。
+   * （arrow2 实测 14/4=3.5 → 0.78，arrow3 实测 15/3=5 → 1.0）
+   */
+  const ratio = midW / endW;
+  return Math.round(Math.min(1, (ratio - 1) / 3.2) * 100) / 100;
+}
+
+/**
  * 复核一处模板命中：把命中点周围裁出来，二值化后做形状判定。
  *
  * 灰度相关只说明「明暗走势像」，不说明「形状是叉」。
@@ -695,13 +955,16 @@ export function verifyGlyphAt(
   if (!binary) {
     return 0;
   }
-  // 取离命中点最近、尺寸最接近模板的那个连通块
-  const blobs = findBlobs(
-    binary.ink,
-    binary.width,
-    binary.height,
-    Math.max(8, Math.round(size * 0.4)),
-    Math.round(size * 2.2),
+  // 取离命中点最近、尺寸最接近模板的那个连通块。
+  // 切块用膨胀墨 + 8 邻域，再配对合并 » 的双折角；网格用原始 ink。
+  const minBlob = Math.max(8, Math.round(size * 0.25));
+  const maxBlob = Math.round(size * 2.2);
+  const blobs = mergePairedBlobs(findBlobs(binary.ink, binary.width, binary.height)).filter(
+    (b) => {
+      const w = b.maxX - b.minX + 1;
+      const h = b.maxY - b.minY + 1;
+      return w >= minBlob && h >= minBlob && w <= maxBlob && h <= maxBlob;
+    },
   );
   let best = 0;
   for (const blob of blobs) {
@@ -758,7 +1021,15 @@ export function findAdGlyphs(image: RgbaImage, minRatio = 0.02, maxRatio = 0.11)
     if (!binary) {
       continue;
     }
-    const blobs = findBlobs(binary.ink, binary.width, binary.height, minSize, maxSize);
+    // 4-邻域切块（不膨胀——1px 膨胀会把 ⊗ 的叉梢粘到环上打成超尺寸
+    // 大块，塔1 修复实测）→ 配对合并 » 的两个镜像折角 → 再过滤尺寸。
+    const blobs = mergePairedBlobs(findBlobs(binary.ink, binary.width, binary.height)).filter(
+      (b) => {
+        const w = b.maxX - b.minX + 1;
+        const h = b.maxY - b.minY + 1;
+        return w >= minSize && h >= minSize && w <= maxSize && h <= maxSize;
+      },
+    );
     for (const blob of blobs) {
       const w = blob.maxX - blob.minX + 1;
       const h = blob.maxY - blob.minY + 1;
@@ -822,7 +1093,13 @@ export function debugCornerBlobs(image: RgbaImage): string {
       lines.push(`win${i} ${window.x},${window.y} ${window.width}x${window.height} binarize=null`);
       continue;
     }
-    const blobs = findBlobs(binary.ink, binary.width, binary.height, minSize, maxSize);
+    const blobs = mergePairedBlobs(findBlobs(binary.ink, binary.width, binary.height)).filter(
+      (b) => {
+        const w = b.maxX - b.minX + 1;
+        const h = b.maxY - b.minY + 1;
+        return w >= minSize && h >= minSize && w <= maxSize && h <= maxSize;
+      },
+    );
     lines.push(
       `win${i} ${window.x},${window.y} ${window.width}x${window.height} ink=${binary.ink.reduce((a, b) => a + b, 0)} blobs=` +
         blobs
@@ -846,7 +1123,15 @@ export function debugGridNear(image: RgbaImage, hx: number, hy: number, size: nu
   if (!binary) {
     return "binarize=null";
   }
-  const blobs = findBlobs(binary.ink, binary.width, binary.height, Math.max(8, Math.round(size * 0.4)), Math.round(size * 2.2));
+  const minBlob = Math.max(8, Math.round(size * 0.25));
+  const maxBlob = Math.round(size * 2.2);
+  const blobs = mergePairedBlobs(findBlobs(binary.ink, binary.width, binary.height)).filter(
+    (b) => {
+      const w = b.maxX - b.minX + 1;
+      const h = b.maxY - b.minY + 1;
+      return w >= minBlob && h >= minBlob && w <= maxBlob && h <= maxBlob;
+    },
+  );
   const lines: string[] = [];
   for (const blob of blobs) {
     const w = blob.maxX - blob.minX + 1;

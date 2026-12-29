@@ -106,7 +106,7 @@ function drawCross(
   stroke(image, cx + half, cy - half, cx - half, cy + half, thickness, color);
 }
 
-/** 画一个向右的 » （两个折角，墨偏右） */
+/** 画一个 » （两个折角，墨偏右） */
 function drawArrow(
   image: RgbaImage,
   cx: number,
@@ -120,6 +120,31 @@ function drawArrow(
   for (const offset of [-Math.round(size * 0.22), Math.round(size * 0.22)]) {
     stroke(image, cx + offset - half * 0.4, cy - half, cx + offset + half * 0.4, cy, thick, color);
     stroke(image, cx + offset + half * 0.4, cy, cx + offset - half * 0.4, cy + half, thick, color);
+  }
+}
+
+/**
+ * 画一个**分离的小尺寸** »：两个折角各自宽度不足 minSize、中间留缝，
+ * 复刻 2026-12-28 塔1 荣耀Magic9 多段海报广告的换段箭头（真机约 42px，
+ * 两角隔约 7px）。旧实现 4-邻域切块把 » 拆成左右两半角，单块过不了
+ * minSize，整颗箭头形状层完全漏检。参数按 1080 宽的 debug_split3 实测
+ * 命中几何缩放到 1236 宽（比例 1.14）。
+ */
+function drawSplitArrow(
+  image: RgbaImage,
+  cx: number,
+  cy: number,
+  color: [number, number, number],
+): void {
+  const scale = image.width / 1080;
+  const off = Math.round(12 * scale);
+  const arm = Math.round(11 * scale);
+  const half = Math.round(17 * scale);
+  const thick = Math.max(3, Math.round(5 * scale));
+  for (const o of [-off, off]) {
+    const tip = cx + o;
+    stroke(image, tip - arm, cy - half, tip, cy, thick, color);
+    stroke(image, tip, cy, tip - arm, cy + half, thick, color);
   }
 }
 
@@ -363,6 +388,41 @@ test("右上角 » 被识别为 arrow，而不是 close", () => {
   assert.ok(Math.abs(arrow.x - cx) <= 25 && Math.abs(arrow.y - cy) <= 25);
 });
 
+/**
+ * ══ 真机实测（2026-12-28 塔1 荣耀Magic9，用户录屏取证）══
+ * 多段海报广告右上角的换段箭头 » 很小（真机约 44×34px），两个折角
+ * 之间隔着约 7px 空列。旧实现 4-邻域切块把 » 拆成左右两半角，单块
+ * 宽度过不了 minSize，整颗箭头形状层完全漏检——明明画面上挂着 »，
+ * 上层却误判「广告已结束」，任务中断。
+ * 修好后 mergePairedBlobs 会把两个镜像折角合并成整块再评分，这颗
+ * 小尺寸分离 » 必须重新被识别为 arrow（且仍不能当成 close）。
+ */
+test("小尺寸分离 » （塔1 换段箭头）双折角合并后识别为 arrow", () => {
+  const image = canvas(SCREEN_W, SCREEN_H, [12, 12, 14]);
+  // 海报底纹：右上角窗口内撒大量 2px 小点（真机海报本就有纹理）。
+  // 单点尺寸远小于 minSize，findBlobs 全部丢弃，只负责把整窗 ink
+  // 比例抬过 binarize 的 0.002 下限，不产生任何候选块。
+  for (let k = 0; k < 260; k += 1) {
+    const x = 840 + ((k * 7) % 380);
+    const y = 20 + ((k * 13) % 760);
+    put(image, x, y, [200, 200, 205]);
+    put(image, x + 1, y, [200, 200, 205]);
+  }
+  const cx = 1130;
+  const cy = 230;
+  drawSplitArrow(image, cx, cy, [255, 255, 255]);
+
+  const hits = findAdGlyphs(image);
+  assert.equal(
+    hits.find((h) => h.kind === "close"),
+    undefined,
+    "分离双折角仍是箭头，不能当关闭叉",
+  );
+  const arrow = hits.find((h) => h.kind === "arrow");
+  assert.ok(arrow, `合并后应识别为 arrow，实际 ${JSON.stringify(hits)}`);
+  assert.ok(Math.abs(arrow.x - cx) <= 30 && Math.abs(arrow.y - cy) <= 30);
+});
+
 test("韩文「즈」形（上横下撇捺）不算叉 —— sa4/sa6 真机误报回归", () => {
   const image = canvas(SCREEN_W, SCREEN_H, [12, 12, 14]);
   const cx = 357;
@@ -501,6 +561,95 @@ test("彩色横幅（微信绿色图标条）不算 —— 只认低饱和度高
     }
   }
   assert.equal(hasNotificationBanner(image), false);
+});
+
+/* -------------------------------------------------------------------------- */
+/*                  实心右指三角（arrow2/arrow3 快进键）                        */
+/* -------------------------------------------------------------------------- */
+
+/** 生成一个实心右指三角的 16×16 网格（可带右侧竖条，即 ▶|） */
+function solidTriangleGrid(withBar: boolean): number[][] {
+  const size = 16;
+  const grid: number[][] = Array.from({ length: size }, () => Array<number>(size).fill(0));
+  for (let y = 0; y < size; y += 1) {
+    const width = Math.max(1, Math.round(size * (1 - Math.abs(y - 7.5) / 8)));
+    for (let x = 1; x <= width; x += 1) {
+      grid[y][x] = 1;
+    }
+    if (withBar) {
+      for (let x = 13; x <= 14; x += 1) grid[y][x] = 1;
+    }
+  }
+  return grid;
+}
+
+test("实心 ▶ 网格算箭头（scoreArrowGlyph 实心分支）", () => {
+  const score = scoreArrowGlyph(solidTriangleGrid(false));
+  assert.ok(score >= 0.5, `实心三角应 ≥0.5，实际 ${score}`);
+});
+
+test("实心 ▶| 网格算箭头（arrow2/arrow3 模板形状）", () => {
+  const score = scoreArrowGlyph(solidTriangleGrid(true));
+  assert.ok(score >= 0.5, `带竖条的快进键应 ≥0.5，实际 ${score}`);
+});
+
+test("实心三角不算叉（findAdGlyphs 先判箭头，不得归 close）", () => {
+  const image = canvas(SCREEN_W, SCREEN_H, [12, 12, 14]);
+  // 海报底纹小点：把右上角窗口的 ink 比例抬过 binarize 的 0.002 下限
+  for (let k = 0; k < 260; k += 1) {
+    const x = 840 + ((k * 7) % 380);
+    const y = 20 + ((k * 13) % 760);
+    put(image, x, y, [200, 200, 205]);
+    put(image, x + 1, y, [200, 200, 205]);
+  }
+  const cx = 1150;
+  const cy = 240;
+  const half = 32;
+  // 右上贴边的实心 ▶（宽度需过 findAdGlyphs 的 minSize≈25px 尺寸闸）
+  for (let y = -half; y <= half; y += 1) {
+    const width = Math.max(2, Math.round(half * (1 - Math.abs(y) / (half + 1))));
+    for (let x = -half; x <= -half + width; x += 1) {
+      put(image, cx + x, cy + y, [255, 255, 255]);
+    }
+  }
+  const hits = findAdGlyphs(image);
+  const arrow = hits.find((h) => h.kind === "arrow");
+  const close = hits.find((h) => h.kind === "close");
+  assert.ok(arrow, `实心 ▶ 应被认成 arrow，实际 ${JSON.stringify(hits)}`);
+  assert.equal(close, undefined, `实心 ▶ 绝不能当 close，否则多段广告被误判结束`);
+});
+
+test("verifyGlyphAt：实心 ▶ 位置给出正分（arrow2/3 模板命中能过复核）", () => {
+  const image = canvas(SCREEN_W, SCREEN_H, [12, 12, 14]);
+  const cx = 1142;
+  const cy = 296;
+  const half = 25;
+  for (let y = -half; y <= half; y += 1) {
+    const width = Math.max(2, Math.round(half * (1 - Math.abs(y) / (half + 1))));
+    for (let x = -half; x <= -half + width; x += 1) {
+      put(image, cx + x, cy + y, [255, 255, 255]);
+    }
+    // 右侧竖条，做成 ▶|
+    put(image, cx + half + 3, cy + y, [255, 255, 255]);
+    put(image, cx + half + 5, cy + y, [255, 255, 255]);
+  }
+  const score = verifyGlyphAt(image, { x: cx, y: cy }, 56, "arrow");
+  assert.ok(score >= 0.35, `▶| 复核应过 0.35 门禁，实际 ${score}`);
+});
+
+test("实心三角分支不误伤：✕ / 方块 / 心形仍不算箭头", () => {
+  // ✕：端行宽中段窄，判据 3 拒
+  assert.ok(scoreArrowGlyph(crossGrid()) < 0.5, "✕ 不算箭头");
+  // 方块：端行和中段一样宽，判据 3 拒
+  const block: number[][] = Array.from({ length: 16 }, () => Array<number>(16).fill(1));
+  assert.ok(scoreArrowGlyph(block) < 0.5, "实心方块不算箭头");
+  // 菱形：左缘不齐（端行墨居中），判据 1 拒
+  const diamond: number[][] = Array.from({ length: 16 }, (_unused, y) =>
+    Array.from({ length: 16 }, (_u, x) =>
+      Math.abs(x - 7.5) + Math.abs(y - 7.5) <= 8 ? 1 : 0,
+    ),
+  );
+  assert.ok(scoreArrowGlyph(diamond) < 0.5, "菱形不算箭头");
 });
 
 void suite.run();

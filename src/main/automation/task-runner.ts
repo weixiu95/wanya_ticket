@@ -27,6 +27,7 @@ import { cleanHome } from "./home-cleaner";
 import { classifyAdEntryWithAi } from "./ad-entry";
 import { DonationSkill } from "./idolchamp-donation";
 import { GameTicketSkill } from "./idolchamp-ticket";
+import { MatchCardsSkill } from "./idolchamp-match-cards";
 import { IDOLCHAMP_PACKAGE, RouletteSkill, ROULETTE_SKILL_META } from "./idolchamp-roulette";
 import {
   IDOLCHAMP_SKILL_METAS,
@@ -45,6 +46,11 @@ export interface StartRunParams {
   skillId: string;
   /** 运行次数（轮盘次数），不传用默认值 */
   maxSpins?: number;
+  /**
+   * 「小游戏」节点里选择玩哪个（界面下拉单选，2026-12-28 用户要求）。
+   * match-cards=寻找相同卡片（默认）；sit-down=大家快坐好（尚未接入）。
+   */
+  game?: "match-cards" | "sit-down";
 }
 
 /**
@@ -55,9 +61,9 @@ export interface StartRunParams {
  *   2. 星星广告
  *   3. 明星捐赠
  *   4. 获取游戏券
- *   5. 小游戏：寻找相同卡片
- *   6. 小游戏：大家快坐好
- * 前四项已接入真机操作；后两项当前只有占位提示，不会执行手机点击。
+ *   5. 小游戏（下拉选：寻找相同卡片 / 大家快坐好，默认前者）
+ * 前四项已接入真机操作；第 5 项中「寻找相同卡片」已接入，
+ * 「大家快坐好」选中时仍走占位提示。
  */
 export const AVAILABLE_SKILLS: SkillDescriptor[] = IDOLCHAMP_SKILL_METAS.map((meta) => ({
   id: meta.id,
@@ -76,6 +82,7 @@ const CLEAN_HOME_SKILLS = new Set([
   "idolchamp.game-ticket",
   "idolchamp.minigame",
   "idolchamp.star-exchange",
+  "idolchamp.mini-games",
 ]);
 
 /**
@@ -483,9 +490,22 @@ export class TaskRunner {
          * 用户规则（2026-12-22）：每一步任务开始前必须回到首页顶部。
          * 上一个节点可能停在商店 / 小游戏 / 捐赠内页，甚至首页已经滑到中部，
          * 直接跑下一个节点会找不到入口。先退到 MainActivity 再滑回顶部。
-         * 占位节点（match-cards / sit-down）不碰手机，跳过。
+         *
+         * 例外（2026-12-28）：「小游戏」节点若已停在 GameShopActivity
+         * （任务4结束页面本来就停留在这里），回首页反而多一跳；
+         * 技能内部自带「在商店页直接点按钮，不在才回首页重进」两段式。
          */
-        if (CLEAN_HOME_SKILLS.has(skillId)) {
+        let skipHomePrep = false;
+        if (skillId === "idolchamp.mini-games") {
+          const desc = await driver
+            .getForegroundWindowDescription(params.serial)
+            .catch(() => "");
+          skipHomePrep = /GameShopActivity/i.test(desc);
+          if (skipHomePrep) {
+            logger.info("runner", "已停在小游戏商店页，跳过回首页与弹层清理");
+          }
+        }
+        if (CLEAN_HOME_SKILLS.has(skillId) && !skipHomePrep) {
           await this.returnHomeTop(params.serial, driver, logger, () => this.stopRequested);
         }
 
@@ -500,7 +520,7 @@ export class TaskRunner {
          * 清理成功才置 true，轮盘技能据此跳过自己那份 cleanHome 预检。
          */
         let homePrepared = false;
-        if (CLEAN_HOME_SKILLS.has(skillId)) {
+        if (CLEAN_HOME_SKILLS.has(skillId) && !skipHomePrep) {
           try {
             const foreground = await driver.getForegroundPackage(params.serial).catch(() => null);
             if (foreground === IDOLCHAMP_PACKAGE) {
@@ -544,7 +564,7 @@ export class TaskRunner {
           }
         }
 
-        const step = await this.runSkill(skillId, params.maxSpins, deps, homePrepared);
+        const step = await this.runSkill(skillId, params.maxSpins, deps, homePrepared, params.game);
         completed += step.completed;
         if (step.heartsGained > 0) {
           const unit = step.rewardUnit ?? "颗心";
@@ -718,6 +738,7 @@ export class TaskRunner {
     maxSpins: number | undefined,
     deps: SkillDeps,
     homePrepared = false,
+    game: "match-cards" | "sit-down" = "match-cards",
   ): Promise<{
     completed: number;
     heartsGained: number;
@@ -784,14 +805,22 @@ export class TaskRunner {
       case "idolchamp.game-ticket":
         outcome = await new GameTicketSkill(deps).run(maxSpins ?? 10);
         break;
-      case "idolchamp.match-cards":
-      case "idolchamp.sit-down":
-        outcome = {
-          completed: 0,
-          gained: 0,
-          aborted: false,
-          errorMessage: "这一步的手机操作还在接入，流程顺序已经排好。",
-        };
+      case "idolchamp.mini-games":
+        /**
+         * 合并节点（2026-12-28 用户要求）：下拉选「寻找相同卡片」或「大家快坐好」。
+         * 游戏券两种游戏通用，一轮消耗一张；寻找相同卡片已接入真机操作，
+         * 大家快坐好仍是占位（保持原「还在接入」文案，runner 记 notice 后继续）。
+         */
+        if (game === "sit-down") {
+          outcome = {
+            completed: 0,
+            gained: 0,
+            aborted: false,
+            errorMessage: "这一步的手机操作还在接入，流程顺序已经排好。",
+          };
+        } else {
+          outcome = await new MatchCardsSkill(deps).run(maxSpins ?? 10);
+        }
         break;
       default:
         outcome = {

@@ -69,6 +69,10 @@ export interface UseTaskRunResult {
   maxSpins: number;
   /** 修改计划次数 */
   setMaxSpins: (value: number) => void;
+  /** 「小游戏」节点选玩哪个（下拉单选，默认寻找相同卡片） */
+  game: "match-cards" | "sit-down";
+  /** 切换小游戏选择 */
+  setGame: (game: "match-cards" | "sit-down") => void;
   /** 运行状态 */
   state: TaskState;
   /** 当前进度，未开始时为 null */
@@ -132,6 +136,7 @@ export function useTaskRun(): UseTaskRunResult {
   const [skillsLoaded, setSkillsLoaded] = useState(false);
   const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
   const [maxSpins, setMaxSpins] = useState(10);
+  const [game, setGame] = useState<"match-cards" | "sit-down">("match-cards");
   const [state, setState] = useState<TaskState>("idle");
   const [progress, setProgress] = useState<TaskProgress | null>(null);
   const [lastResult, setLastResult] = useState<RunResult | null>(null);
@@ -382,6 +387,14 @@ export function useTaskRun(): UseTaskRunResult {
 
   const selectSkill = useCallback((skillId: string) => {
     setSelectedSkillId(skillId);
+    /**
+     * 运行次数上限联动（2026-12-28 用户要求）：
+     * 「小游戏」节点上限 14（每日游戏券约 14 张，一轮耗一张），
+     * 其余节点维持 10。从小游戏切走时把超出的值收敛回 10。
+     */
+    if (skillId !== "idolchamp.mini-games") {
+      setMaxSpins((prev) => (prev > 10 ? 10 : prev));
+    }
     setLastResult(null);
     setRemarks({});
     setError(null);
@@ -408,7 +421,7 @@ export function useTaskRun(): UseTaskRunResult {
       setState("running");
 
       try {
-        const result = await window.wanya.run.start(serial, selectedSkillId, maxSpins);
+        const result = await window.wanya.run.start(serial, selectedSkillId, maxSpins, game);
         if (!mountedRef.current) {
           return;
         }
@@ -424,7 +437,7 @@ export function useTaskRun(): UseTaskRunResult {
         }
       }
     },
-    [selectedSkillId, maxSpins],
+    [selectedSkillId, maxSpins, game],
   );
 
   const stop = useCallback(async (): Promise<void> => {
@@ -456,6 +469,8 @@ export function useTaskRun(): UseTaskRunResult {
     selectSkill,
     maxSpins,
     setMaxSpins,
+    game,
+    setGame,
     state,
     progress,
     remarks,

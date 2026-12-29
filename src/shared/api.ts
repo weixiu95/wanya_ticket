@@ -112,9 +112,15 @@ export interface WanyaApi {
      * 启动任务。
      * @param serial 目标设备序列号
      * @param skillId 技能 id
-     * @param maxSpins 轮盘次数（1~10），不传用默认值
+     * @param maxSpins 运行次数（一般 1~10；「小游戏」节点上限 14），不传用默认值
+     * @param game 「小游戏」节点选玩哪个：match-cards=寻找相同卡片（默认）、sit-down=大家快坐好
      */
-    start(serial: string, skillId: string, maxSpins?: number): Promise<RunResult | null>;
+    start(
+      serial: string,
+      skillId: string,
+      maxSpins?: number,
+      game?: "match-cards" | "sit-down",
+    ): Promise<RunResult | null>;
     /** 请求停止当前任务 */
     stop(): Promise<{ ok: boolean }>;
     /** 查询当前运行状态 */

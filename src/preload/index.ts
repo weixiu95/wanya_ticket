@@ -74,8 +74,13 @@ const api: WanyaApi = {
     listSkills: () =>
       ipcRenderer.invoke(IPC.RUN_LIST_SKILLS) as ReturnType<WanyaApi["run"]["listSkills"]>,
 
-    start: (serial: string, skillId: string, maxSpins?: number) =>
-      ipcRenderer.invoke(IPC.RUN_START, serial, skillId, maxSpins) as ReturnType<
+    start: (
+      serial: string,
+      skillId: string,
+      maxSpins?: number,
+      game?: "match-cards" | "sit-down",
+    ) =>
+      ipcRenderer.invoke(IPC.RUN_START, serial, skillId, maxSpins, game) as ReturnType<
         WanyaApi["run"]["start"]
       >,
 

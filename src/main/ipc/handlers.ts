@@ -231,11 +231,11 @@ export function registerIpcHandlers(context: IpcContext): void {
    * 启动任务。
    *
    * 参数校验：序列号必须合法、技能 id 必须在清单内、
-   * 次数必须在 1~10 之间（App 每日上限 10 次）。
+   * 次数上限按技能区分（「小游戏」节点 14 = 每日游戏券上限，其余 10）。
    */
   safeHandle(
     IPC.RUN_START,
-    async (_event, serial: unknown, skillId: unknown, maxSpins: unknown) => {
+    async (_event, serial: unknown, skillId: unknown, maxSpins: unknown, game: unknown) => {
       const safeSerial = assertSerial(serial);
 
       if (typeof skillId !== "string" || !AVAILABLE_SKILLS.some((s) => s.id === skillId)) {
@@ -243,14 +243,18 @@ export function registerIpcHandlers(context: IpcContext): void {
       }
 
       // 次数限制：不给参数就用默认 10，超出范围夹紧到合法区间
+      const maxAllowed = skillId === "idolchamp.mini-games" ? 14 : 10;
       const spins =
         typeof maxSpins === "number" && Number.isFinite(maxSpins)
-          ? Math.max(1, Math.min(10, Math.floor(maxSpins)))
+          ? Math.max(1, Math.min(maxAllowed, Math.floor(maxSpins)))
           : undefined;
 
-      logger.info("ipc", "启动任务", { serial: safeSerial, skillId, spins });
+      // 小游戏下拉：非法值回退默认「寻找相同卡片」
+      const gameChoice = game === "sit-down" ? "sit-down" : "match-cards";
 
-      return runner.start({ serial: safeSerial, skillId, maxSpins: spins });
+      logger.info("ipc", "启动任务", { serial: safeSerial, skillId, spins, game: gameChoice });
+
+      return runner.start({ serial: safeSerial, skillId, maxSpins: spins, game: gameChoice });
     },
   );
 
