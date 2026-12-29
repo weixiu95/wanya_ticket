@@ -1,14 +1,14 @@
 {
-  "version": "1.0.16",
-  "url": "https://cnb.cool/wanyaauto.cloud/wanyaAuto/-/releases/download/v1.0.16/wanyaAuto.exe",
+  "version": "1.0.17",
+  "url": "https://cnb.cool/wanyaauto.cloud/wanyaAuto/-/releases/download/v1.0.17/wanyaAuto.exe",
   "mirrors": [
-    "https://github.com/weixiu95/wanya_ticket/releases/download/v1.0.16/wanyaAuto.exe",
+    "https://github.com/weixiu95/wanya_ticket/releases/download/v1.0.17/wanyaAuto.exe",
     "https://cnb.cool/wanyaauto.cloud/wanyaAuto/-/releases/download/latest/wanyaAuto.exe"
   ],
-  "sha256": "28af5f1fe8b44eee1ec11ebd36a4e94bc7f2c2e649fd99369debeb9e116aec20",
-  "size": 124450414,
-  "publishedAt": "2026-12-29T06:31:57.212Z",
-  "notes": "v1.0.16：新增小游戏「寻找相同卡片」自动化（亮牌记忆+配对校验+限时冲刺）；形状层与新模板增强；游戏券用尽正常收尾",
+  "sha256": "08f21fdf6e43ac2157484da24fc1d9154d405bb8e8b4120015a92cdd259ffd28",
+  "size": 124462440,
+  "publishedAt": "2026-12-29T09:15:23.786Z",
+  "notes": "v1.0.17：卡槽识别跨机型重构（不同分辨率手机的小游戏不再空转）；假关闭按钮拦截加强；小游戏选择界面改版",
   "force": true,
   "fallbackUrl": "https://github.com/weixiu95/wanya_ticket/releases"
 }
