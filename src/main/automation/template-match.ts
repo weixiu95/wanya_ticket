@@ -320,21 +320,54 @@ function grayAt(image: RgbaImage, x: number, y: number): number {
 }
 
 /**
- * 在缩小后的画面上滑动一块模板，返回最像的位置。
- * 分数是相关系数，1 表示一模一样。
+ * 整幅画面的灰度图（与 grayAt 逐像素同式，保证浮点结果一致）。
+ * 每帧只算一次，供全部模板 × 全部尺度复用——真机 1236 宽帧上
+ * 这是把单次 matchButtonTemplates 从 ~4s 压下来的最大单项。
  */
-function bestScore(
-  image: RgbaImage,
+function grayMap(image: RgbaImage): Float64Array {
+  const out = new Float64Array(image.width * image.height);
+  for (let y = 0; y < image.height; y += 1) {
+    for (let x = 0; x < image.width; x += 1) {
+      out[y * image.width + x] = grayAt(image, x, y);
+    }
+  }
+  return out;
+}
+
+/**
+ * 一个模板在某个显示尺度下的取样集（相对滑窗左上角的偏移 + 灰度）。
+ *
+ * 模板集与尺度都是固定枚举，取样集只跟「模板名 × 尺度 × 小图宽」
+ * 有关，跨帧缓存后每帧直接复用（真机每轮都要跑同一个模板集）。
+ * diffT/denT 只依赖模板自身：提前算好，热循环里每个滑位原代码要
+ * 白算一遍 ΣdiffT²，这 n 次乘加直接省掉。
+ */
+interface SampleSet {
+  offs: Int32Array;
+  diffT: Float64Array;
+  denT: number;
+  meanT: number;
+  n: number;
+  halfW: number;
+  halfH: number;
+}
+
+const sampleSetCache = new Map<string, SampleSet | null>();
+/** 极端情况下（用户换机、多屏并行）键会缓慢增长，封顶清空重建 */
+const SAMPLE_SET_CACHE_MAX = 128;
+
+function buildSampleSet(
   template: ButtonTemplate,
   scale: number,
-): { score: number; x: number; y: number } | null {
+  smallWidth: number,
+): SampleSet | null {
   const tplWidth = Math.max(6, Math.round(template.image.width * scale));
   const tplHeight = Math.max(6, Math.round(template.image.height * scale));
-  if (tplWidth >= image.width || tplHeight >= image.height) {
+  if (tplWidth >= smallWidth) {
     return null;
   }
-
-  const samples: Array<{ tx: number; ty: number; gray: number }> = [];
+  const offsList: number[] = [];
+  const graysList: number[] = [];
   const stepIn = 2;
   for (let ty = 0; ty < tplHeight; ty += stepIn) {
     for (let tx = 0; tx < tplWidth; tx += stepIn) {
@@ -348,18 +381,72 @@ function bestScore(
       if (!keepsPixel(template.kind, r, g, b, a)) {
         continue;
       }
-      samples.push({ tx, ty, gray: r * 0.3 + g * 0.59 + b * 0.11 });
+      offsList.push(ty * smallWidth + tx);
+      graysList.push(r * 0.3 + g * 0.59 + b * 0.11);
     }
   }
-  if (samples.length < 12) {
+  if (offsList.length < 12) {
+    return null;
+  }
+  const n = offsList.length;
+  const offs = Int32Array.from(offsList);
+  const grays = Float64Array.from(graysList);
+  let meanT = 0;
+  for (const gray of grays) {
+    meanT += gray;
+  }
+  meanT /= n;
+  const diffT = new Float64Array(n);
+  let denT = 0;
+  for (let k = 0; k < n; k += 1) {
+    const d = grays[k]! - meanT;
+    diffT[k] = d;
+    denT += d * d;
+  }
+  return { offs, diffT, denT, meanT, n, halfW: tplWidth / 2, halfH: tplHeight / 2 };
+}
+
+function sampleSetFor(template: ButtonTemplate, scale: number, smallWidth: number): SampleSet | null {
+  const key = `${template.kind}|${template.name}|${template.image.width}x${template.image.height}|${scale}|${smallWidth}`;
+  if (sampleSetCache.has(key)) {
+    return sampleSetCache.get(key)!;
+  }
+  const set = buildSampleSet(template, scale, smallWidth);
+  if (sampleSetCache.size >= SAMPLE_SET_CACHE_MAX) {
+    sampleSetCache.clear();
+  }
+  sampleSetCache.set(key, set);
+  return set;
+}
+
+/**
+ * 在缩小后的画面上滑动一块模板，返回最像的位置。
+ * 分数是相关系数，1 表示一模一样。
+ *
+ * 性能（2026-12-30）：原实现每个滑位对每个样本做两次 RGBA→灰度换算
+ * + 一次 ΣdiffT²，大 fixture 上单帧 4~6 秒，测试套件被拖爆、真机
+ * 每轮白烧一秒多 CPU。现在：
+ *   1. 小图灰度表每帧算一次（与 grayAt 同式，浮点位级一致）；
+ *   2. 样本偏移/差值/denT 按「模板×尺度×小图尺寸」缓存，跨帧复用；
+ *   3. 热循环里样本序与原版完全相同，浮点累加顺序不变 → 结果逐位一致。
+ */
+function bestScore(
+  image: RgbaImage,
+  gray: Float64Array,
+  template: ButtonTemplate,
+  scale: number,
+): { score: number; x: number; y: number } | null {
+  const tplWidth = Math.max(6, Math.round(template.image.width * scale));
+  const tplHeight = Math.max(6, Math.round(template.image.height * scale));
+  if (tplWidth >= image.width || tplHeight >= image.height) {
     return null;
   }
 
-  let meanT = 0;
-  for (const sample of samples) {
-    meanT += sample.gray;
+  const set = sampleSetFor(template, scale, image.width);
+  if (!set) {
+    return null;
   }
-  meanT /= samples.length;
+  const { offs, diffT, denT, meanT, n, halfW, halfH } = set;
 
   let best: { score: number; x: number; y: number } | null = null;
   /**
@@ -378,6 +465,7 @@ function bestScore(
     { x: Math.floor(image.width * 0.62), y: Math.floor(image.height * 0.74), w: Math.floor(image.width * 0.38), h: Math.floor(image.height * 0.18) },
   ];
 
+  const W = image.width;
   for (const window of windows) {
     const maxX = Math.min(image.width - tplWidth, window.x + window.w - tplWidth);
     const maxY = Math.min(image.height - tplHeight, window.y + window.h - tplHeight);
@@ -385,26 +473,24 @@ function bestScore(
     const stride = Math.max(1, Math.min(3, Math.round(Math.min(tplWidth, tplHeight) / 10)));
     for (let y = window.y; y <= maxY; y += stride) {
       for (let x = window.x; x <= maxX; x += stride) {
+        const base = y * W + x;
         let meanI = 0;
-        for (const sample of samples) {
-          meanI += grayAt(image, x + sample.tx, y + sample.ty);
+        for (let k = 0; k < n; k += 1) {
+          meanI += gray[base + offs[k]!]!;
         }
-        meanI /= samples.length;
+        meanI /= n;
 
         let num = 0;
-        let denT = 0;
         let denI = 0;
-        for (const sample of samples) {
-          const diffT = sample.gray - meanT;
-          const diffI = grayAt(image, x + sample.tx, y + sample.ty) - meanI;
-          num += diffT * diffI;
-          denT += diffT * diffT;
+        for (let k = 0; k < n; k += 1) {
+          const diffI = gray[base + offs[k]!]! - meanI;
+          num += diffT[k]! * diffI;
           denI += diffI * diffI;
         }
         const den = Math.sqrt(denT * denI);
         const score = den === 0 ? 0 : num / den;
-        const centerX = x + tplWidth / 2;
-        const centerY = y + tplHeight / 2;
+        const centerX = x + halfW;
+        const centerY = y + halfH;
         if (!best || score > best.score) {
           best = { score, x: centerX, y: centerY };
         }
@@ -432,6 +518,7 @@ export function matchButtonTemplates(image: RgbaImage, templates: ButtonTemplate
   // 大图先缩小再搜，小图保持原尺寸，避免叉被缩没
   const factor = image.width >= 700 ? MATCH_SCALE : 1;
   const small = downscaleImage(image, factor);
+  const gray = grayMap(small);
   const found: ButtonMatches = { close: null, arrow: null, countdown: null, play: null };
 
   for (const template of templates) {
@@ -450,7 +537,7 @@ export function matchButtonTemplates(image: RgbaImage, templates: ButtonTemplate
     };
     const scales = kind === "close" || kind === "arrow" ? [0.45, 0.7, 1, 1.25] : [0.75, 1, 1.25];
     for (const scale of scales) {
-      const hit = bestScore(small, smallTemplate, scale);
+      const hit = bestScore(small, gray, smallTemplate, scale);
       if (!hit || !acceptScore(kind, hit.score)) {
         continue;
       }
