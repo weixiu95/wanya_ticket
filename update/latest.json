@@ -1,14 +1,14 @@
 {
-  "version": "1.0.18",
-  "url": "https://cnb.cool/wanyaauto.cloud/wanyaAuto/-/releases/download/v1.0.18/wanyaAuto.exe",
-  "mirrors": [
-    "https://github.com/weixiu95/wanya_ticket/releases/download/v1.0.18/wanyaAuto.exe",
-    "https://cnb.cool/wanyaauto.cloud/wanyaAuto/-/releases/download/latest/wanyaAuto.exe"
-  ],
-  "sha256": "06d332418640f8cbba95487769464d0196f20dd23d417443898317d8c7e5584b",
-  "size": 124443798,
-  "publishedAt": "2026-12-29T10:47:40.195Z",
-  "notes": "v1.0.18：修游戏券到账延迟时误判广告不足空耗10分钟；小游戏连败收手放宽到5轮",
+  "version": "1.0.19",
+  "url": "https://cnb.cool/wanyaauto.cloud/wanyaAuto/-/releases/download/v1.0.19/wanyaAuto.exe",
+  "sha256": "9865b199eb2a4d5565cccd35d2dde61c7c35ecf7a0cec76fc221cc1b719bb399",
+  "size": 124455585,
+  "publishedAt": "2026-12-30T10:46:16.853Z",
+  "notes": "v1.0.19：新增小游戏「大家快坐好」自动化；圆形换段箭头识别修复；广告中断兜底加强；换机兼容",
   "force": true,
-  "fallbackUrl": "https://github.com/weixiu95/wanya_ticket/releases"
+  "fallbackUrl": "https://github.com/weixiu95/wanya_ticket/releases",
+  "mirrors": [
+    "https://github.com/weixiu95/wanya_ticket/releases/download/v1.0.19/wanyaAuto.exe",
+    "https://cnb.cool/wanyaauto.cloud/wanyaAuto/-/releases/download/latest/wanyaAuto.exe"
+  ]
 }
