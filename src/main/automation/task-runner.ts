@@ -28,6 +28,7 @@ import { classifyAdEntryWithAi } from "./ad-entry";
 import { DonationSkill } from "./idolchamp-donation";
 import { GameTicketSkill } from "./idolchamp-ticket";
 import { MatchCardsSkill } from "./idolchamp-match-cards";
+import { SitDownSkill } from "./idolchamp-sit-down";
 import { IDOLCHAMP_PACKAGE, RouletteSkill, ROULETTE_SKILL_META } from "./idolchamp-roulette";
 import {
   IDOLCHAMP_SKILL_METAS,
@@ -48,7 +49,7 @@ export interface StartRunParams {
   maxSpins?: number;
   /**
    * 「小游戏」节点里选择玩哪个（界面下拉单选，2026-12-28 用户要求）。
-   * match-cards=寻找相同卡片（默认）；sit-down=大家快坐好（尚未接入）。
+   * match-cards=寻找相同卡片（默认）；sit-down=大家快坐好（2026-12-29 已接入）。
    */
   game?: "match-cards" | "sit-down";
 }
@@ -62,8 +63,7 @@ export interface StartRunParams {
  *   3. 明星捐赠
  *   4. 获取游戏券
  *   5. 小游戏（下拉选：寻找相同卡片 / 大家快坐好，默认前者）
- * 前四项已接入真机操作；第 5 项中「寻找相同卡片」已接入，
- * 「大家快坐好」选中时仍走占位提示。
+ * 五个节点均已接入真机操作（大家快坐好 2026-12-29 接入）。
  */
 export const AVAILABLE_SKILLS: SkillDescriptor[] = IDOLCHAMP_SKILL_METAS.map((meta) => ({
   id: meta.id,
@@ -809,18 +809,13 @@ export class TaskRunner {
         /**
          * 合并节点（2026-12-28 用户要求）：下拉选「寻找相同卡片」或「大家快坐好」。
          * 游戏券两种游戏通用，一轮消耗一张；寻找相同卡片已接入真机操作，
-         * 大家快坐好仍是占位（保持原「还在接入」文案，runner 记 notice 后继续）。
+         * 大家快坐好 2026-12-29 接入：打 1~4 关，第 5 关故意输（人工过不了，
+         * 防机器识别），每轮过 4 关自动发 10 心。
          */
-        if (game === "sit-down") {
-          outcome = {
-            completed: 0,
-            gained: 0,
-            aborted: false,
-            errorMessage: "这一步的手机操作还在接入，流程顺序已经排好。",
-          };
-        } else {
-          outcome = await new MatchCardsSkill(deps).run(maxSpins ?? 10);
-        }
+        outcome =
+          game === "sit-down"
+            ? await new SitDownSkill(deps).run(maxSpins ?? 14)
+            : await new MatchCardsSkill(deps).run(maxSpins ?? 10);
         break;
       default:
         outcome = {

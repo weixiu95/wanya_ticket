@@ -23,7 +23,7 @@
  */
 
 import { createSuite } from "./helpers/assert";
-import { AdHandler, AD_TIMEOUT_NOTICE, AD_TOTAL_TIMEOUT_MS, UNKNOWN_AD_RESTART_NOTICE } from "../src/main/automation/ad-handler";
+import { AdHandler, AD_TIMEOUT_NOTICE, AD_TOTAL_TIMEOUT_MS, UNKNOWN_AD_RESTART_NOTICE, blacklistRadiusFor } from "../src/main/automation/ad-handler";
 import type { AdHandlerDeps } from "../src/main/automation/ad-handler";
 import { findInstallPill, findPlayCapsule } from "../src/main/automation/play-badge";
 import type { AdbDriver } from "../src/main/device/adb";
@@ -183,9 +183,15 @@ interface HarnessOpts {
    *  pkg：返回键后前台包名（默认宿主包；填 com.hihonor.appmarket
    *  即可复现 12-28「返回键落回应用市场」场景）。
    *  bringFails：true = bringAppToFront 拉不动，前台仍停在外部包。 */
-  afterBack?: { desc: string; xml: string; pkg?: string; bringFails?: boolean };
+  afterBack?: { desc: string; xml: string; pkg?: string; bringFails?: boolean; keepDesc?: boolean };
   /** 前台窗口描述（默认广告 Activity；换成应用页面即可测「不在广告」路径） */
   window?: string;
+  /** 前台包名（默认宿主包；填 com.heytap.browser 即测「点偏跳出后谎报结束」闸） */
+  foregroundPkg?: string;
+  /** 每次 tap 落点回调（供用例按「点过箭头后画面换段」联动截图桩） */
+  onTap?: (x: number, y: number) => void;
+  /** 按返回键那一刻回调（供用例把「返回键后的画面」切换成指定截图） */
+  onBack?: () => void;
 }
 
 /**
@@ -240,12 +246,25 @@ function harness(
 
   const driver = {
     getSpec: async () => ({ width: 1236, height: 2664, density: 476 }),
-    getForegroundWindowDescription: async () =>
-      backs > 0 && opts.afterBack ? opts.afterBack.desc : opts.window ?? AD_ACTIVITY,
+    getForegroundWindowDescription: async () => {
+      if (backs > 0 && opts.afterBack) {
+        /**
+         * 拉回成功时前台窗口描述会随包名一起切回宿主（真机行为：
+         * bringAppToFront 生效后 dumpsys 的 mCurrentFocus 就是宿主页面）；
+         * bringFails = 外部应用赖着不走，描述停在原值。
+         */
+        if (opts.afterBack.pkg && broughtBack) {
+          /** keepDesc = 拉回后窗口描述仍停在外部页面（真机上的滞后/假成功） */
+          return opts.afterBack.keepDesc ? opts.afterBack.desc : HOST_DESC;
+        }
+        return opts.afterBack.desc;
+      }
+      return opts.window ?? AD_ACTIVITY;
+    },
     getForegroundPackage: async () =>
       backs > 0 && opts.afterBack?.pkg && !broughtBack
         ? opts.afterBack.pkg
-        : "com.nwz.ichampclient",
+        : opts.foregroundPkg ?? "com.nwz.ichampclient",
     screenshot: async () => ({
       buffer: typeof shot === "function" ? shot(shotIndex++) : shot,
       tookMs: 10,
@@ -262,6 +281,7 @@ function harness(
     },
     tap: async (_serial: string, x: number, y: number) => {
       taps.push({ x, y });
+      opts.onTap?.(x, y);
     },
     back: async () => {
       backs += 1;
@@ -998,14 +1018,18 @@ test("Bug4 另一半：视觉进入 + 连续两轮不在广告且画面静止 �
  * 这里锁主循环契约：静止两帧 + enteredByVision，但只要当帧形状层还能
  * 认出 »，就不许 closed，必须转入关闭流程（点箭头换段 / 找叉）。
  */
-function splitArrowShot(): Buffer {
+/**
+ * 右上角 » 双折角假帧工厂：背景 shade 可调，» 恒为白色。
+ * splitArrowShot（静止海报帧）与 movingArrowShots（视频在播帧）共用。
+ */
+function arrowShotWithShade(shade: number): Buffer {
   const W = 1236;
   const H = 2664;
   const data = new Uint8Array(W * H * 4);
   for (let i = 0; i < W * H; i += 1) {
-    data[i * 4] = 12;
-    data[i * 4 + 1] = 12;
-    data[i * 4 + 2] = 14;
+    data[i * 4] = shade;
+    data[i * 4 + 1] = shade;
+    data[i * 4 + 2] = shade + 2;
     data[i * 4 + 3] = 255;
   }
   const put = (x: number, y: number): void => {
@@ -1045,6 +1069,21 @@ function splitArrowShot(): Buffer {
   return encodePngRgba({ width: W, height: H, data });
 }
 
+function splitArrowShot(): Buffer {
+  return arrowShotWithShade(12);
+}
+
+/**
+ * 背景在两个色调之间逐帧切换（frameDistance ≥2 = 画面在动），
+ * 右上角 » 双折角保持不动——复刻 12-29 塔2 那支 Bigo 多段广告：
+ * 视频画面一直在播，可换段箭头从第一秒就挂在右上角。
+ */
+function movingArrowShots(): (i: number) => Buffer {
+  const dark = arrowShotWithShade(12);
+  const bright = arrowShotWithShade(64);
+  return (i: number) => (i % 2 === 0 ? dark : bright);
+}
+
 test("Bug4 补：静止帧仍有可见 » —— 绝不判闭，转去点箭头换段", async () => {
   const h = harness(1_000, HOST_XML, 500, splitArrowShot(), {
     adEnteredByVision: true,
@@ -1066,6 +1105,193 @@ test("Bug4 补：静止帧仍有可见 » —— 绝不判闭，转去点箭头�
     assert.ok(
       h.taps.some((t) => t.x > 1236 * 0.7 && t.y < 2664 * 0.35),
       `应点击右上区域的箭头/叉，实际点击 ${JSON.stringify(h.taps)}`,
+    );
+  } finally {
+    h.restore();
+  }
+});
+
+test("黑名单半径随屏宽缩放（换机兼容审计 12-30）", () => {
+  // 基准：测试机 1236 宽 = 旧版写死的 90px，保证既有真机标定不变
+  assert.equal(blacklistRadiusFor(1236), 90);
+  // 720p 低端机：不再膨胀到屏宽 12.5%，避免右上角真叉被左上假叉冤枉
+  assert.equal(blacklistRadiusFor(720), 53);
+  // 2K 屏：半径同步放大，漂移假点不会逃出黑名单
+  assert.equal(blacklistRadiusFor(1440), 105);
+  // 4K 封顶 160px，不让半径吞掉半条边
+  assert.equal(blacklistRadiusFor(3840), 160);
+  // 读不到屏宽退回旧值
+  assert.equal(blacklistRadiusFor(0), 90);
+});
+
+test("判「广告结束」时前台在浏览器 → 不谎报 closed，重启交 skipped（12-30 中断根因回归）", async () => {
+  /**
+   * ══ 多用户反馈（12-30 审计）══
+   * 上一刀点偏跳进浏览器（Activity 既不是广告名单也不是宿主），
+   * adShowingFrom 判「不在广告」→ 旧代码直接 return closed，
+   * 上层回结算页读按钮 ×3 全空 →「页面意外关闭」中断。
+   * 新契约：宣布 closed 前必须确认前台在宿主应用；仍在外部
+   * 应用 = 误跳出，force-stop 重启返回 skipped 交上层重走流程。
+   */
+  const h = harness(1_000, HOST_XML, 500, blankPng(120, 260), {
+    window: HOST_DESC,
+    foregroundPkg: "com.heytap.browser",
+  });
+  try {
+    const outcome = await h.handler.handle();
+    assert.equal(outcome, "skipped", "前台还在浏览器时必须 skipped 重启，不得 closed 交还");
+    assert.equal(h.restarts(), 1, "必须真的 force-stop 重启，把手机带回应用");
+    assert.ok(
+      h.warns.some((i) => i.message.includes("前台不在应用里")),
+      "必须记下「判广告结束时前台不在应用里」的决策",
+    );
+  } finally {
+    h.restore();
+  }
+});
+
+test("判「广告结束」且前台确在宿主 → 正常 closed 交还（对照组）", async () => {
+  const h = harness(1_000, HOST_XML, 500, blankPng(120, 260), {
+    window: HOST_DESC,
+  });
+  try {
+    const outcome = await h.handler.handle();
+    assert.equal(outcome, "closed");
+    assert.equal(h.restarts(), 0, "真回到宿主应用的正常结束不得多重启一次");
+  } finally {
+    h.restore();
+  }
+});
+
+test("塔2：画面在动但 » 已可见 —— 不等静止双帧，立即转入关闭流程点箭头", async () => {
+  /**
+   * ══ 真机实测（2026-12-29 塔2.log 5111→5122 行，用户录屏取证）══
+   * Bigo 多段视频广告从第 1 秒起右上角就挂着 »，可旧代码只在
+   * frozen（静止双帧）成立时才检查可见入口；视频画面永远在动，
+   * 12 轮全部走「不采信 → continue」，一次箭头没点，烧满预算。
+   * 新契约：stillVisible 与 frozen 解耦——当帧认得出可点入口
+   * （叉/箭头）就立刻进 advanceClose，画面动不动都一样。
+   */
+  const h = harness(1_000, HOST_XML, 500, movingArrowShots(), {
+    adEnteredByVision: true,
+    window: HOST_DESC,
+  });
+  try {
+    await h.handler.handle();
+    assert.ok(
+      h.infos.some((i) => i.message.includes("画面在动但已出现可见的关闭/换段入口")),
+      "画面在动时也必须记下「转入关闭流程」的决策（旧代码只会记「不采信」）",
+    );
+    assert.ok(
+      h.taps.some((t) => t.x > 1236 * 0.7 && t.y < 2664 * 0.35),
+      `必须真的点向右上角的 »，实际点击 ${JSON.stringify(h.taps.slice(0, 6))}`,
+    );
+  } finally {
+    h.restore();
+  }
+});
+
+test("塔3：返回键后屏幕仍亮着 » —— 不许谎报「奏效 closed」，必须重启", async () => {
+  /**
+   * ══ 真机实测（2026-12-29 塔2/塔3.log，用户日志+录屏取证）══
+   * Bigo 系广告 Activity 名不在名单、控件树文字太多不像网页广告，
+   * adShowingFrom 全盲；返回键没关掉广告页却被判「广告已结束」
+   * closed 交还上层 → 上层重进轮盘时把残留广告页上的蓝色下载
+   * 箭头误认成轮盘图标，连点 5 次全跳进浏览器，任务中断。
+   * 新契约：宣布返回键奏效前必须再看一眼当帧——还亮着可点的
+   * 关闭叉/换段箭头 = 广告页没关，按原路重启返回 skipped。
+   */
+  const h = harness(1_000, AD_XML_DEAD_CLOSE, 500, splitArrowShot(), {
+    afterBack: { desc: HOST_DESC, xml: HOST_XML },
+  });
+  try {
+    const outcome = await h.handler.handle();
+    assert.equal(outcome, "skipped", "屏幕上还有 » 时必须按没关掉处理，重启交 skipped");
+    assert.equal(h.restarts(), 1, "必须走 force-stop 重启");
+    assert.equal(
+      h.infos.some((i) => i.message.includes("返回键奏效")),
+      false,
+      "还亮着换段箭头时绝不允许记「返回键奏效」",
+    );
+    assert.ok(
+      h.warns.some((i) => i.message.includes("仍亮着关闭叉/换段箭头")),
+      "必须记下「返回键后画面不像广告但仍有可见入口」的拦截决策",
+    );
+  } finally {
+    h.restore();
+  }
+});
+
+test("塔1/塔2：返回键后落在 Play 商店，包名拉回但窗口还停在商店 —— 不许谎报奏效，必须重启", async () => {
+  /**
+   * ══ 真机实测（2026-12-29塔.log 370~387 行，塔用户三次中断同源）══
+   * 广告超时 → 进度条写「重启应用重试」→ 返回键后前台落在
+   * com.android.vending → bringAppToFront 把包名拉回宿主，可
+   * mCurrentFocus 窗口描述还停在 Play 的 Activity 上（拉回假成功/滞后）。
+   * 旧判定只看「不在广告页 + 屏幕上没叉/箭头」（Play 页面上当然没有），
+   * 谎报「返回键奏效」closed——用户看到的却是：app 没重启、屏幕卡在
+   * Play 商店，上层等结算 40 秒读不到按钮 → 报「轮盘页面意外关闭，
+   * 且无法重新打开」中断，除非手动按掉商店否则永远卡死。
+   * 新契约：宣布奏效必须确认前台页面就是宿主（窗口描述或控件树里
+   * 出现宿主包名），否则走真正的 force-stop 重启、返回 skipped。
+   */
+  const h = harness(1_000, AD_XML_DEAD_CLOSE, 500, blankPng(120, 260), {
+    afterBack: {
+      desc: "com.android.vending/.BillingActivity",
+      xml: "<hierarchy rotation=\"0\"><node text=\"Play Store\" /></hierarchy>",
+      pkg: "com.android.vending",
+      keepDesc: true,
+    },
+  });
+  try {
+    const outcome = await h.handler.handle();
+    assert.equal(outcome, "skipped", "窗口还停在 Play 商店时必须按没回到应用处理，重启交 skipped");
+    assert.equal(h.brings(), 1, "先拉回一次是对的");
+    assert.equal(h.restarts(), 1, "拉回后窗口仍不在宿主，必须 force-stop 重启");
+    assert.equal(
+      h.infos.some((i) => i.message.includes("返回键奏效")),
+      false,
+      "窗口描述不在宿主页面时绝不允许记「返回键奏效」",
+    );
+    assert.ok(
+      h.warns.some((i) => i.message.includes("未确认回到宿主应用页面")),
+      "必须记下「返回键后未确认回到宿主应用页面，按原路重启」的拦截决策",
+    );
+  } finally {
+    h.restore();
+  }
+});
+
+test("多段圆形 »：模板层 arrow4 命中贴角箭头时，优先点它，不被形状层左上假叉带偏", async () => {
+  /**
+   * ══ 真机实测（2026-12-30 游戏券广告，用户三张截图取证）══
+   * 进度条走完 → 右上角出现圆形 » 按钮 → 点它进拼图页 → 再点右上 ×。
+   * 该帧形状层把左上角韩文字形打成 close@212,231:0.83（假叉），
+   * 真 » 只有 arrow@1137,227:0.62；模板层 arrow4.png 以 0.69 精确
+   * 命中 (1140,227)。旧顺序形状层先点假叉——点空拉黑一轮，下一轮
+   * 又被像素倒计时/唤醒 Play 截走，» 始终轮不到，烧穿预算。
+   * 新契约：模板层明确报「贴角箭头」时优先点箭头换段。
+   * fixture 是用户截图放大到真机分辨率（1236×2637）的原样帧。
+   */
+  const { readFileSync } = require("node:fs") as typeof import("node:fs");
+  const { join } = require("node:path") as typeof import("node:path");
+  const shot = readFileSync(join(process.cwd(), "test", "fixtures", "multi-seg-arrow.png"));
+  const h = harness(1_000, AD_XML_NO_CLOSE, 500, shot as Buffer);
+  try {
+    await h.handler.handle().catch(() => "timeout");
+    const arrowTap = h.taps.find((t) => Math.abs(t.x - 1140) < 90 && Math.abs(t.y - 227) < 90);
+    assert.ok(
+      arrowTap,
+      `必须点模板层命中的贴角 » 箭头 (1140,227)，实际落点 ${JSON.stringify(h.taps.slice(0, 6))}`,
+    );
+    const fakeCloseTap = h.taps.find((t) => Math.abs(t.x - 212) < 60 && Math.abs(t.y - 231) < 60);
+    assert.ok(
+      !fakeCloseTap || h.taps.indexOf(arrowTap!) < h.taps.indexOf(fakeCloseTap!),
+      "左上假叉 close@212,231 不得先于 » 箭头被点",
+    );
+    assert.ok(
+      h.infos.some((i) => i.message.includes("点右上角跳转箭头")),
+      "必须记下「点右上角跳转箭头，进入下一段广告」决策",
     );
   } finally {
     h.restore();

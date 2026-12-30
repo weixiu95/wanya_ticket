@@ -23,7 +23,7 @@ export interface GameOption {
 
 const OPTIONS: GameOption[] = [
   { value: "match-cards", label: "寻找相同卡片", hint: "翻卡配对，7 关一轮" },
-  { value: "sit-down", label: "大家快坐好", hint: "占位抢座，还在接入" },
+  { value: "sit-down", label: "大家快坐好", hint: "抢座反应，过 4 关领心" },
 ];
 
 interface GameSelectProps {

@@ -479,7 +479,67 @@ export class GameTicketSkill {
       }
     }
 
-    return false;
+    /**
+     * ══ 真机实测（2026-12-29 塔1/塔2 同款链路）══
+     * 广告卡死被谎报关闭后屏幕还压着外部页面，返回键退不掉、
+     * 按比例点图标全是点空；旧代码两轮失败直接 return false，
+     * 上层报「重启应用后没有回到小游戏页面」中断。补上真正的
+     * 冷启动兜底：recoverHome（强杀 + 重启 + 等首页干净）再点一次。
+     */
+    if (!this.deps.screenshot) {
+      return false;
+    }
+    logger.warn("ticket", "常规方式进不了小游戏页，冷启动应用后重试");
+    const recovered = await recoverHome(
+      {
+        foregroundPackage: () =>
+          this.deps.driver.getForegroundPackage(this.deps.serial).catch(() => null),
+        bringToFront: () => this.deps.driver.bringAppToFront(this.deps.serial, HOST_PACKAGE),
+        forceStopForeign: (foreign) => this.deps.driver.forceStopApp(this.deps.serial, foreign),
+        restartApp: async () => {
+          await this.deps.driver.forceStopApp(this.deps.serial, HOST_PACKAGE);
+          await new Promise((r) => setTimeout(r, 1_200));
+          await this.deps.driver.launchApp(this.deps.serial, HOST_PACKAGE);
+        },
+        screenshot: this.deps.screenshot,
+        humanTap: this.deps.humanTap,
+        humanPause,
+        isStopped,
+        logger,
+      },
+      { onStatus: (message) => this.emit("prepare", 0, 0, message) },
+    );
+    if (recovered === "aborted") {
+      return "aborted";
+    }
+    if (recovered !== "ok") {
+      logger.error("ticket", "冷启动后首页仍未恢复，放弃进入小游戏页面");
+      return false;
+    }
+    const size = await this.screenSize();
+    const nodes = await this.getNodes();
+    const textIcon = nodes.find((node) => {
+      const text = node.text.trim();
+      return (text === "小游戏" || text === "小遊戲") && node.y > 0;
+    });
+    const point = textIcon
+      ? nodeCenter(this.clickableContainer(nodes, textIcon) ?? textIcon)
+      : {
+          x: Math.round(size.width * GAME_ICON_X_RATIO),
+          y: Math.round(size.height * GAME_ICON_Y_RATIO),
+        };
+    logger.info("ticket", "冷启动后点击小游戏图标", { ...point });
+    if (!(await this.deps.humanTap(point.x, point.y, "open-earn-entry"))) {
+      return "aborted";
+    }
+    if (!(await humanPause(2_500))) {
+      return "aborted";
+    }
+    if (await this.isOnGameShop()) {
+      logger.info("ticket", "冷启动后重新进入小游戏页面成功");
+      return true;
+    }
+    return isTicketPage(await this.getNodes());
   }
 
   /** 前台是不是小游戏商店 Activity */

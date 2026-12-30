@@ -539,10 +539,73 @@ export class RouletteSkill {
 
     // 截图定位轮盘图标
     this.deps.logger.info("roulette", "截图定位轮盘图标");
-    const shot = await this.deps.screenshot();
-    const scan = scanTaskIcons(shot);
+    let shot = await this.deps.screenshot();
+    let scan = scanTaskIcons(shot);
     // 传入真实屏幕宽度，让「是否居中」的判断适配不同分辨率
     let target = pickRouletteBlob(scan.blobs, scan.width || 1236);
+
+    /**
+     * ══ 真机实测（2026-12-29 塔2/塔3 轮盘，用户日志+录屏取证）══
+     * 首页的今日任务一行有出勤/輪盤/小游戏三个图标；只扫出 0~1 个
+     * 簇，说明压屏的根本不是首页——最常见的是上一支广告超时后残留
+     * 的全屏广告页（Bigo 系 Activity 名不在广告名单里，
+     * clearLeftoverAdIfPresent 拦不住；广告页上的蓝色下载箭头还会
+     * 被当成「居中的轮盘图标」，点下去直接拉起浏览器）。塔3 那次
+     * (540,1686) 单簇连点 5 次，5 次全跳进 com.heytap.browser，
+     * 最后报「点击轮盘图标后未出现轮盘页面」中断。
+     * 修闸：簇数不足先按返回键退掉压屏页再重扫（最多退 2 次），
+     * 返回键对绝大多数广告 SDK 就是关页动作；退完仍不像首页才放弃。
+     */
+    for (let retreat = 0; retreat < 2 && scan.blobs.length < 2; retreat += 1) {
+      this.deps.logger.warn("roulette", "屏幕不像首页（任务图标不足 2 个），按返回键退出压屏页再重扫", {
+        blobCount: scan.blobs.length,
+        retreat: retreat + 1,
+      });
+      try {
+        await this.deps.driver.back(this.deps.serial);
+      } catch {
+        // 返回键失败下面重扫兜底
+      }
+      await this.deps.humanPause(1_800);
+      const fg = await this.deps.driver
+        .getForegroundPackage(this.deps.serial)
+        .catch(() => null);
+      if (fg && fg !== IDOLCHAMP_PACKAGE) {
+        try {
+          await this.deps.driver.launchApp(this.deps.serial, IDOLCHAMP_PACKAGE);
+        } catch {
+          // 拉回失败下面重扫兜底
+        }
+        await this.deps.humanPause(1_500);
+      }
+      shot = await this.deps.screenshot();
+      scan = scanTaskIcons(shot);
+      target = pickRouletteBlob(scan.blobs, scan.width || 1236);
+    }
+
+    if (!target) {
+      /**
+       * ══ 真机实测（2026-12-29 塔1/塔2，用户日志取证）══
+       * 广告卡死后「返回键奏效」被谎报 closed（实际还停在 Play 商店），
+       * 上层重进轮盘时屏幕根本不是首页（blobCount:0），旧代码一次
+       * 扫描失败就报「轮盘页面意外关闭，且无法重新打开」中断——
+       * 进度条写着重启应用，实际从头到尾没重启过。
+       * 修闸：返回键退两级仍不像首页，就走 recoverHome 冷启动
+       * （强杀 + 重启 + 等首页干净），这是「重启 app 重走任务」
+       * 本来的样子；冷启动恢复后仍找不到图标才认输。
+       */
+      this.deps.logger.warn("roulette", "返回键退不掉压屏页，冷启动应用后重新定位轮盘图标");
+      const recovered = await this.recoverAfterRestart(0, MAX_SPINS_PER_RUN);
+      if (recovered === "aborted") {
+        return false;
+      }
+      if (recovered === "ok") {
+        await this.dismissStartupPopup().catch(() => {});
+        shot = await this.deps.screenshot();
+        scan = scanTaskIcons(shot);
+        target = pickRouletteBlob(scan.blobs, scan.width || 1236);
+      }
+    }
 
     if (!target) {
       this.deps.logger.error("roulette", "未能定位轮盘图标", {

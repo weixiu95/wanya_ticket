@@ -344,6 +344,20 @@ export const AD_TIMEOUT_NOTICE = "广告超时卡住，重启应用重试";
 export const HOST_PACKAGE = "com.nwz.ichampclient";
 
 /**
+ * 假点黑名单「同一位置」判定半径（px），随屏宽等比缩放。
+ *
+ * 基准：1236 宽屏上旧版写死的 90px（占 7.3%）。换 2K/1080p/720p
+ * 屏幕按比例伸缩，并夹在 [48, 160]：小屏再小会让相邻两角误合成
+ * 同一点，大屏再大会让黑名单吞掉半条边。单测直接对函数值断言。
+ */
+export function blacklistRadiusFor(width: number): number {
+  if (width <= 0) {
+    return 90;
+  }
+  return Math.max(48, Math.min(160, Math.round(width * 0.073)));
+}
+
+/**
  * 前台是不是已经离开 IdolChamp。
  *
  * 读不到包名时不当成离开，避免一次 dumpsys 失败就把广告判结束。
@@ -1112,9 +1126,27 @@ export class AdHandler {
    */
   private failedArrowPoints: Array<{ x: number; y: number; misses: number }> = [];
 
+  /**
+   * 假点黑名单的「同一位置」判定半径——**必须随屏宽缩放**。
+   *
+   * ══ 换机兼容审计（2026-12-30）══
+   * 旧版所有黑名单比较都写死 90px：在 1236 宽的测试机上占屏宽
+   * 7.3%，可换 1440 宽 2K 屏只占 6.3%（模型两次报同一假叉稍有
+   * 漂移就逃出黑名单，保护失效），换 720p 低端机又占 12.5%
+   * （右上角真叉和左上角假叉可能被误判成同一点，真叉被冤枉拉黑）。
+   * 改为按当前帧宽取 7.3%（= 90/1236 等比），并夹在 [48, 160]
+   * 之间：再小的屏按钮本身就只有几十像素，48px 是「相邻两角」
+   * 的最小可分距离；再大的屏 160px 封顶，不让半径吞掉半条边。
+   * this.screen 每轮 grabImage 都会用真实截图尺寸刷新。
+   */
+  private get blacklistRadius(): number {
+    return blacklistRadiusFor(this.screen?.width ?? 1236);
+  }
+
   private arrowAlreadyFailed(x: number, y: number): boolean {
+    const r = this.blacklistRadius;
     return this.failedArrowPoints.some(
-      (p) => Math.abs(p.x - x) < 90 && Math.abs(p.y - y) < 90 && p.misses >= 3,
+      (p) => Math.abs(p.x - x) < r && Math.abs(p.y - y) < r && p.misses >= 3,
     );
   }
 
@@ -1536,6 +1568,30 @@ export class AdHandler {
         this.notAdRounds = 0;
         this.lastNotAdFrame = null;
       } else if (!this.enteredByVision) {
+        /**
+         * ══ 换机/跳出兼容审计（2026-12-30，用户反馈「进度条跳下一节点直接中断」）══
+         * adShowingFrom 判「不在广告页」有两种真相：① 广告真的看完回到
+         * 结算页；② 上一刀点偏跳进了浏览器/应用商店（Activity 名既不是
+         * 广告名单、也不是宿主）。两者对 adShowingFrom 都是 false，旧代码
+         * 一律 return closed 交还上层——可真相②里手机压根不在 IdolChamp，
+         * 上层回结算页读按钮 ×3 全空 → 误报「页面意外关闭」任务中断。
+         * 修闸：宣布 closed 前必须确认前台已回到宿主应用。仍在外部应用 =
+         * 点偏跳出，走拉回/重启恢复，绝不谎报「广告看完」。
+         */
+        const curPkg = await this.deps.driver
+          .getForegroundPackage(this.deps.serial)
+          .catch(() => null);
+        if (leftHostApp(curPkg)) {
+          logger.warn("ad", "判「广告结束」时前台不在应用里，按跳出处理，拉回/重启而非交还", {
+            round,
+            pkg: curPkg,
+          });
+          this.deps.onStatus?.("误跳出应用，正在回到应用并重启");
+          if (!(await this.restartHostApp()) && this.deps.isStopped()) {
+            return "aborted";
+          }
+          return "skipped";
+        }
         this.stats.elapsedMs = this.adElapsedMs(Date.now());
         logger.info("ad", "广告已结束", {
           round,
@@ -1578,24 +1634,21 @@ export class AdHandler {
          * 修闸：宣布结束前必须看一眼这一帧——画面上部若还能辨认出
          * 关闭叉或换段箭头，说明广告根本没完，转入正常的关闭流程
          * （advanceClose 内部按 控件树→模板→形状→模型 逐层处理）。
+         *
+         * ══ 真机实测（2026-12-29 塔2 轮盘第 1 支，用户录屏取证）══
+         * 旧代码只在 `frozen` 成立时才去看这一帧有没有 » / 叉。可
+         * Bigo 多段视频广告**画面一直在动**（frameMoving:true），
+         * frozen 永远不成立 → 每轮只记一句「不采信」就 continue，
+         * 右上角明明挂着可点的换段箭头 »，整整 12 轮一次没点，
+         * 95 秒预算空烧到超时，最后靠返回键碰运气脱困。
+         * 修闸：`stillVisible`（当帧能否辨认出关闭叉/换段箭头）
+         * 与 `frozen` 解耦——只要画面里还亮着可点的入口，无论动静
+         * 都立刻转入 advanceClose 去点它，不再干等静止双帧。
+         * 「宣布已结束」仍必须 frozen && 无可点入口，这条不放松。
          */
         let stillVisible = false;
-        if (frozen && shot) {
-          const glyphs = this.glyphsOf(shot);
-          stillVisible =
-            glyphs.some(
-              (g) =>
-                g.kind === "close" &&
-                g.y < shot.height * 0.5 &&
-                g.score >= 0.7 &&
-                closeHitNearEdge(g.x, g.y, shot.width, shot.height),
-            ) ||
-            glyphs.some(
-              (g) =>
-                g.kind === "arrow" &&
-                g.y < shot.height * 0.3 &&
-                g.score >= 0.5,
-            );
+        if (shot && this.notAdRounds >= 2) {
+          stillVisible = this.closeOrArrowVisible(shot);
         }
         if (frozen && !stillVisible) {
           this.stats.elapsedMs = this.adElapsedMs(Date.now());
@@ -1610,8 +1663,10 @@ export class AdHandler {
           });
           return "closed";
         }
-        if (frozen) {
-          logger.info("ad", "画面静止但仍有可见的关闭/换段入口，按广告未结束处理", {
+        if (stillVisible) {
+          logger.info("ad", frozen
+            ? "画面静止但仍有可见的关闭/换段入口，按广告未结束处理"
+            : "画面在动但已出现可见的关闭/换段入口，不等静止直接转入关闭流程", {
             round,
             hits: this.glyphsOf(shot!).map((g) => `${g.kind}@${g.x},${g.y}:${g.score}`).join(" "),
           });
@@ -1771,7 +1826,7 @@ export class AdHandler {
       if (!(await this.deps.humanPause(1_500))) {
         return "aborted";
       }
-      const desc = await this.deps.driver
+      let desc = await this.deps.driver
         .getForegroundWindowDescription(this.deps.serial)
         .catch(() => "");
       /**
@@ -1816,6 +1871,14 @@ export class AdHandler {
           }
           return "skipped";
         }
+        /**
+         * 拉回成功：窗口描述是返回键后立刻读的，多半还停在外部应用
+         * （包名先切、窗口动画滞后）。下面的「必须回到宿主页面」
+         * 判定要用最新描述，先重读一次，别拿旧值冤枉合法奏效。
+         */
+        desc = await this.deps.driver
+          .getForegroundWindowDescription(this.deps.serial)
+          .catch(() => desc);
       }
       let xml = "";
       try {
@@ -1824,7 +1887,52 @@ export class AdHandler {
         xml = "";
       }
       const nodes = xml ? parseUiNodes(xml) : [];
+      /**
+       * ══ 真机实测（2026-12-29 塔2/塔3 轮盘，用户日志+录屏取证）══
+       * Bigo 系部分广告（zeta / ReelEarn / Roblox endcard）的
+       * Activity 名不在广告名单里、控件树文字又多到不像网页广告，
+       * adShowingFrom 对它们全盲。返回键其实没关掉广告页（手机还
+       * 停在挂着 » 的海报页上），却被判「广告已结束」closed 交还
+       * 上层——上层去等结算读不到按钮，重进时又把广告页上的蓝色
+       * 下载箭头误认成轮盘图标连点 5 次，每次都跳进浏览器，中断。
+       * 修闸：宣布奏效前再看一眼这一帧——上部还亮着可点的关闭叉
+       * 或换段箭头 = 广告页没关掉，不许谎报 closed，按原路重启。
+       */
+      let stillOnAdFrame = false;
       if (!this.adShowingFrom(desc, xml, nodes, false)) {
+        const afterShot = await this.grabImage();
+        stillOnAdFrame = afterShot !== null && this.closeOrArrowVisible(afterShot);
+        if (stillOnAdFrame) {
+          this.deps.logger.warn("ad", "返回键后画面特征不像广告，但屏幕上仍亮着关闭叉/换段箭头，不判奏效", {
+            round,
+            hits: this.glyphsOf(afterShot!)
+              .map((g) => `${g.kind}@${g.x},${g.y}:${g.score}`)
+              .join(" "),
+          });
+        }
+      }
+      /**
+       * 宿主 App 自己的窗口描述必须能读出来。
+       *
+       * ══ 真机实测（2026-12-29 塔1/塔2，用户日志取证）══
+       * 返回键后前台落在 com.android.vending，拉回后 getForegroundPackage
+       * 报回 IdolChamp，可窗口描述还停在 Play 商店的 Activity 上——
+       * adShowingFrom 判「不在广告」、帧检又看不见叉/箭头（Play 页面上
+       * 当然没有），谎报「返回键奏效」closed。上层拿 closed 去等结算，
+       * 白烧 40 秒后重进轮盘时屏幕根本不是首页（blobCount:0），
+       * 直接报「轮盘页面意外关闭，且无法重新打开」中断——
+       * 进度条上那句「重启应用重试」从头到尾没兑现过。
+       * 修闸：宣布奏效必须同时满足
+       *   1. 前台窗口描述就是宿主 App（desc 以 HOST_PACKAGE/ 开头）；
+       *   2. 前台包名在宿主 App（拉回复查后的 pkg）；
+       *   3. 不在广告页面；
+       *   4. 屏幕上不再亮着可点的叉/箭头。
+       * 任何一条不满足都走真正的 force-stop + 重启，与进度条文案一致。
+       */
+      const backOnHost =
+        !leftHostApp(pkg) &&
+        (desc.includes(HOST_PACKAGE) || xml.includes(HOST_PACKAGE));
+      if (backOnHost && !this.adShowingFrom(desc, xml, nodes, false) && !stillOnAdFrame) {
         this.stats.elapsedMs = this.adElapsedMs(Date.now());
         this.deps.logger.info("ad", "返回键奏效，已回到应用且广告页已关闭，无需重启应用", {
           round,
@@ -1832,6 +1940,12 @@ export class AdHandler {
         });
         return "closed";
       }
+      this.deps.logger.warn("ad", "返回键后未确认回到宿主应用页面，按原路重启应用", {
+        round,
+        desc: desc.slice(-80),
+        pkg: pkg ?? "",
+        backOnHost,
+      });
     }
     if (!(await this.restartHostApp()) && this.deps.isStopped()) {
       return "aborted";
@@ -1918,8 +2032,8 @@ export class AdHandler {
       this.doomPlayTap(this.lastPlayTap.x, this.lastPlayTap.y);
       if (
         this.learnedPlayPoint &&
-        Math.abs(this.learnedPlayPoint.x - this.lastPlayTap.x) < 90 &&
-        Math.abs(this.learnedPlayPoint.y - this.lastPlayTap.y) < 90
+        Math.abs(this.learnedPlayPoint.x - this.lastPlayTap.x) < this.blacklistRadius &&
+        Math.abs(this.learnedPlayPoint.y - this.lastPlayTap.y) < this.blacklistRadius
       ) {
         this.learnedPlayPoint = null;
       }
@@ -2538,7 +2652,16 @@ export class AdHandler {
     const retentionHold = Date.now() < this.retentionHoldUntil;
     const holdBlocksTop = retentionHold && !!glyphClose && glyphClose.y < image.height * 0.28;
 
-    if (glyphClose && !holdBlocksTop && (!seenPlay || topClose)) {
+    /**
+     * ══ 真机实测（2026-12-30 游戏券多段广告，用户截图+run5 日志取证）══
+     * 圆形 » 换段按钮：形状层常把它（或左上角韩文字形）打成 close，
+     * 模板层 arrow4.png 却以 0.69 精确命中 (1140,227)。旧顺序先点
+     * 形状 close，若那是一颗左上角假叉就白烧一轮再拉黑。
+     * 模板层明确报「贴角箭头」时优先点箭头——换段动作本身无风险，
+     * 点错最坏也是进素材页，比拿假叉试错快。
+     */
+    const templateSaysArrow = Boolean(hit && hit !== "none" && hit.kind === "arrow");
+    if (glyphClose && !holdBlocksTop && (!seenPlay || topClose) && !templateSaysArrow) {
       const tapped = await this.tapChecked(glyphClose.x, glyphClose.y, false, "形状关闭", "close");
       /**
        * 点「叉」后页面变了却仍在广告里 = 那不是叉，是换段入口
@@ -2624,7 +2747,7 @@ export class AdHandler {
          * 视频播完前点了也没反应，一次无反应不能定罪）。
          */
         const near = this.failedArrowPoints.find(
-          (p) => Math.abs(p.x - arrow.x) < 90 && Math.abs(p.y - arrow.y) < 90,
+          (p) => Math.abs(p.x - arrow.x) < this.blacklistRadius && Math.abs(p.y - arrow.y) < this.blacklistRadius,
         );
         if (near) {
           near.misses += 1;
@@ -2802,7 +2925,40 @@ export class AdHandler {
         });
       }
     }
-    if (countdownVisible && elapsedMs < this.countdownWaitLimit()) {
+    /**
+     * ══ 真机实测（2026-12-30 游戏券多段广告，用户三张截图+run5 日志取证）══
+     * 进度条走完 → 右上角出现圆形 » → 点它进拼图页 → 右上角 × 关闭。
+     * 像素层把左下角「广告」角标读成固定数字「7」，倒计时闸每轮
+     * return "countdown"，贴角的叉/箭头一次都轮不上；等这轮数字
+     * 读不出了，这一帧又被「唤醒 Play」截走，95 秒预算空烧到超时
+     * （run5 日志 11:44:47 等倒计时 → 11:45:05 唤醒 Play 实况）。
+     * 修闸：像素数字本来就是猜的（TikTok 假「1」、海报笔画假命中
+     * 屡见），而贴角高分叉 / 贴角箭头是 SDK 给出的「本段结束」
+     * 硬标志——见到就直接点，不等像素倒计时。
+     * DOM 控件树里的权威倒计时闸（advanceClose 开头）不受影响，
+     * 树读得到数字时仍然先等奖励解锁。
+     */
+    const edgeCloseNow =
+      matches.close &&
+      closeHitNearEdge(matches.close.x, matches.close.y, image.width, image.height) &&
+      !this.closeAlreadyFailed(matches.close.x, matches.close.y)
+        ? matches.close
+        : null;
+    const cornerArrowNow =
+      matches.arrow &&
+      matches.arrow.y < image.height * 0.3 &&
+      matches.arrow.x > image.width * 0.6 &&
+      !this.arrowAlreadyFailed(matches.arrow.x, matches.arrow.y)
+        ? matches.arrow
+        : null;
+    if (countdownVisible && (edgeCloseNow || cornerArrowNow)) {
+      this.sawCountdown = true;
+      this.deps.logger.info("ad", "像素倒计时数字可疑，但贴角关闭叉/换段箭头已出现，直接点入口不等倒计时", {
+        digits: digits ?? "",
+        close: edgeCloseNow ? `${edgeCloseNow.name} ${edgeCloseNow.score} @${edgeCloseNow.x},${edgeCloseNow.y}` : "",
+        arrow: cornerArrowNow ? `${cornerArrowNow.name} ${cornerArrowNow.score} @${cornerArrowNow.x},${cornerArrowNow.y}` : "",
+      });
+    } else if (countdownVisible && elapsedMs < this.countdownWaitLimit()) {
       this.sawCountdown = true;
       this.countdownClear = 0;
       this.deps.logger.info("ad", "左下或角落倒计时还在，等它结束再点", { digits: digits ?? "" });
@@ -2820,6 +2976,33 @@ export class AdHandler {
      */
     if (matches.close && closeHitNearEdge(matches.close.x, matches.close.y, image.width, image.height)) {
       return matches.close;
+    }
+    /**
+     * ══ 真机实测（2026-12-29 塔1 轮盘第 1 支，用户录屏取证）══
+     * Bigo 多段海报广告：右上角 » 被模板层 arrow1.png 0.71 稳定命中
+     * @(992,326)，可左下角「广告」角标被像素读成一个固定数字「7」。
+     * 前两轮走「等倒计时」，第三轮复读闸虽识破「7」是固定图案，
+     * 这一帧却被紧随其后的「唤醒 Google Play」分支截走——箭头
+     * 一次没点，95 秒预算空烧到超时。
+     * 修闸（与 2026-12-23「贴边关闭叉优先于唤醒」同一先例）：
+     * 像素数字本来就是猜的（TikTok 假「1」、海报笔画假命中屡见），
+     * 右上角清晰、贴角的换段箭头模板命中是真凭实据，且点箭头只是
+     * 换段、不会触发挽留弹窗——在「唤醒 Play」之前先把它点掉。
+     * DOM 控件树里的权威倒计时闸（advanceClose 开头）不受影响，
+     * 仍在像素层之前拦住「奖励未解锁就乱点」。
+     */
+    if (
+      this.sawCountdown &&
+      matches.arrow &&
+      matches.arrow.y < image.height * 0.3 &&
+      matches.arrow.x > image.width * 0.6 &&
+      !this.arrowAlreadyFailed(matches.arrow.x, matches.arrow.y)
+    ) {
+      this.deps.logger.info("ad", "右上角换段箭头清晰命中，优先点它换段，不走唤醒 Play", {
+        digits: digits ?? "",
+        arrow: `${matches.arrow.name} ${matches.arrow.score} @${matches.arrow.x},${matches.arrow.y}`,
+      });
+      return matches.arrow;
     }
     if (this.sawCountdown && this.countdownClear < 1 && elapsedMs < this.countdownWaitLimit()) {
       this.countdownClear += 1;
@@ -2852,7 +3035,10 @@ export class AdHandler {
 
   /** 这个关闭坐标已经点过，而且页面没有因此关掉 */
   private closeAlreadyFailed(x: number, y: number): boolean {
-    return this.failedClosePoints.some((point) => Math.abs(point.x - x) < 90 && Math.abs(point.y - y) < 90);
+    return this.failedClosePoints.some(
+      (point) =>
+        Math.abs(point.x - x) < this.blacklistRadius && Math.abs(point.y - y) < this.blacklistRadius,
+    );
   }
 
   /**
@@ -2873,6 +3059,26 @@ export class AdHandler {
         g.score >= 0.7 &&
         closeHitNearEdge(g.x, g.y, image.width, image.height) &&
         !this.closeAlreadyFailed(g.x, g.y),
+    );
+  }
+
+  /**
+   * 这一帧上部还挂着**可点的关闭叉 / 换段箭头**吗（主循环双保险闸专用）。
+   *
+   * 走本实例的 glyphsOf 帧缓存，不重复跑二值化。**不过拉黑名单**：
+   * 入口还亮着 = 广告页还压屏，哪怕点空过也要拦着「判闭」——
+   * 塔1 的教训就是手机停在挂着 » 的海报页却被谎报 closed，上层
+   * 空等结算直接中断。点空位置的去重由 advanceClose 内部各层
+   * 自己的黑名单负责；入口被彻底证伪后画面静止无入口，闸自然放行。
+   */
+  private closeOrArrowVisible(image: RgbaImage): boolean {
+    return this.glyphsOf(image).some(
+      (g) =>
+        (g.kind === "close" &&
+          g.y < image.height * 0.5 &&
+          g.score >= 0.7 &&
+          closeHitNearEdge(g.x, g.y, image.width, image.height)) ||
+        (g.kind === "arrow" && g.y < image.height * 0.3 && g.score >= 0.5),
     );
   }
 
@@ -2945,14 +3151,14 @@ export class AdHandler {
     return null;
   }
 
-  /** 本支广告里像素识别器报过的 Play 位置簇（90px 内算同一簇） */
+  /** 本支广告里像素识别器报过的 Play 位置簇（blacklistRadius 内算同一簇） */
   private playPointSeen: Array<{ x: number; y: number }> = [];
   private playPointClusters = 0;
 
   /** 记一次识别到的 Play 位置；出现新簇就累加，≥3 簇触发漂移保险丝 */
   private notePlayPoint(x: number, y: number): void {
     const known = this.playPointSeen.find(
-      (p) => Math.abs(p.x - x) < 90 && Math.abs(p.y - y) < 90,
+      (p) => Math.abs(p.x - x) < this.blacklistRadius && Math.abs(p.y - y) < this.blacklistRadius,
     );
     if (known) {
       return;
@@ -3025,7 +3231,10 @@ export class AdHandler {
    */
   private playTapDoomed(x: number, y: number): boolean {
     return this.playTapCounts.some(
-      (p) => p.count >= 3 && Math.abs(p.x - x) < 90 && Math.abs(p.y - y) < 90,
+      (p) =>
+        p.count >= 3 &&
+        Math.abs(p.x - x) < this.blacklistRadius &&
+        Math.abs(p.y - y) < this.blacklistRadius,
     );
   }
 
@@ -3035,7 +3244,7 @@ export class AdHandler {
     // 真找到 Play 并点了 → 唤醒路恢复优先（清掉「连续找不到」计数）
     this.playSearchFails = 0;
     const hit = this.playTapCounts.find(
-      (p) => Math.abs(p.x - x) < 90 && Math.abs(p.y - y) < 90,
+      (p) => Math.abs(p.x - x) < this.blacklistRadius && Math.abs(p.y - y) < this.blacklistRadius,
     );
     if (hit) {
       hit.count += 1;
@@ -3060,7 +3269,7 @@ export class AdHandler {
   /** 把一个点直接判为假 Play 入口（拉黑，本支广告不再点它） */
   private doomPlayTap(x: number, y: number): void {
     const hit = this.playTapCounts.find(
-      (p) => Math.abs(p.x - x) < 90 && Math.abs(p.y - y) < 90,
+      (p) => Math.abs(p.x - x) < this.blacklistRadius && Math.abs(p.y - y) < this.blacklistRadius,
     );
     if (hit) {
       hit.count = Math.max(hit.count, 3);
@@ -3334,7 +3543,7 @@ export class AdHandler {
         if (tapped === "same") {
           // 点了没换段 = 假箭头，与形状层同一口径记入黑名单（3 次拉黑）
           const near = this.failedArrowPoints.find(
-            (p) => Math.abs(p.x - hit.x) < 90 && Math.abs(p.y - hit.y) < 90,
+            (p) => Math.abs(p.x - hit.x) < this.blacklistRadius && Math.abs(p.y - hit.y) < this.blacklistRadius,
           );
           if (near) {
             near.misses += 1;
@@ -3589,8 +3798,8 @@ export class AdHandler {
         this.doomPlayTap(x, y);
         if (
           this.learnedPlayPoint &&
-          Math.abs(this.learnedPlayPoint.x - x) < 90 &&
-          Math.abs(this.learnedPlayPoint.y - y) < 90
+          Math.abs(this.learnedPlayPoint.x - x) < this.blacklistRadius &&
+          Math.abs(this.learnedPlayPoint.y - y) < this.blacklistRadius
         ) {
           this.learnedPlayPoint = null;
         }

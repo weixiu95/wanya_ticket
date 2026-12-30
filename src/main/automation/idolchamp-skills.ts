@@ -673,6 +673,41 @@ export class MiniGameSkill {
           logger.warn("skill", result.errorMessage, { round });
           break;
         }
+        /**
+         * 与星星/游戏券同款：重启后必须等首页恢复、清掉启动弹层
+         * 再回轮次顶部。旧代码直接 continue，3.5 秒后就对着启动页
+         * 读「看广告」按钮——读不到就按「次数已用完」静默 break，
+         * 后面的轮次全部白丢。
+         */
+        if (this.deps.screenshot) {
+          const recovered = await recoverHome(
+            {
+              foregroundPackage: () => this.deps.driver.getForegroundPackage(this.deps.serial).catch(() => null),
+              bringToFront: () => this.deps.driver.bringAppToFront(this.deps.serial, HOST_PACKAGE),
+              forceStopForeign: (foreign) => this.deps.driver.forceStopApp(this.deps.serial, foreign),
+              restartApp: async () => {
+                await this.deps.driver.forceStopApp(this.deps.serial, HOST_PACKAGE);
+                await new Promise((r) => setTimeout(r, 1_200));
+                await this.deps.driver.launchApp(this.deps.serial, HOST_PACKAGE);
+              },
+              screenshot: this.deps.screenshot,
+              humanTap: this.deps.humanTap,
+              humanPause,
+              isStopped,
+              logger,
+            },
+            { onStatus: (message) => this.deps.onProgress?.("prepare", round, maxRounds, message) },
+          );
+          if (recovered === "aborted") {
+            result.aborted = true;
+            break;
+          }
+          if (recovered !== "ok") {
+            result.errorMessage = "重启应用后首页没有恢复，请检查手机后重试";
+            logger.error("skill", result.errorMessage, { round });
+            break;
+          }
+        }
         round -= 1;
         continue;
       }
@@ -1417,8 +1452,113 @@ export class StarAdSkill {
       }
     }
 
+    /**
+     * ══ 真机实测（2026-12-29 塔1/塔2 同款链路，星星/游戏券同理）══
+     * 广告卡死后「返回键奏效」被谎报，屏幕还压着 Play 商店/浏览器等
+     * 外部页面：ensureHostApp 只看包名不管页面、返回键退不掉外部
+     * Activity、按首页比例点的全是空——两轮点击失败后旧代码直接
+     * return false，上层 findStarRow 判 lost →「没有停在商店页面」
+     * 中断任务。这里补上真正的「重启 app 重走任务」：recoverHome
+     * 冷启动（强杀 + 重启 + 等首页干净）后，再进一次商店。
+     */
+    logger.warn("skill", "常规方式进不了商店，冷启动应用后重试");
+    if (!this.deps.screenshot) {
+      logger.error("skill", "点击后没有进入商店");
+      return false;
+    }
+    const recovered = await recoverHome(
+      {
+        foregroundPackage: () => this.deps.driver.getForegroundPackage(this.deps.serial).catch(() => null),
+        bringToFront: () => this.deps.driver.bringAppToFront(this.deps.serial, HOST_PACKAGE),
+        forceStopForeign: (foreign) => this.deps.driver.forceStopApp(this.deps.serial, foreign),
+        restartApp: async () => {
+          await this.deps.driver.forceStopApp(this.deps.serial, HOST_PACKAGE);
+          await new Promise((r) => setTimeout(r, 1_200));
+          await this.deps.driver.launchApp(this.deps.serial, HOST_PACKAGE);
+        },
+        screenshot: this.deps.screenshot,
+        humanTap: this.deps.humanTap,
+        humanPause,
+        isStopped,
+        logger,
+      },
+      { onStatus: (message) => this.deps.onProgress?.("prepare", 0, 0, message) },
+    );
+    if (recovered === "aborted") {
+      return "aborted";
+    }
+    if (recovered !== "ok") {
+      logger.error("skill", "冷启动后首页仍未恢复，放弃进入商店");
+      return false;
+    }
+    const openedAfterRestart = await this.tryOpenShopFromHome();
+    if (openedAfterRestart === "aborted") {
+      return "aborted";
+    }
+    if (openedAfterRestart === true) {
+      logger.info("skill", "冷启动后重新进入商店成功");
+      return true;
+    }
+
     logger.error("skill", "点击后没有进入商店");
     return false;
+  }
+
+  /**
+   * 首页干净的前提下点一次商店图标、等商店出现。
+   * openShop 冷启动兜底专用（不复用整个 openShop，避免二次清场死循环）。
+   */
+  private async tryOpenShopFromHome(): Promise<boolean | "aborted"> {
+    const { logger, humanPause, isStopped } = this.deps;
+    if (isStopped()) {
+      return "aborted";
+    }
+    const nodes = await getNodes(this.deps);
+    if (isShopPage(nodes) || (await this.isOnShopActivity())) {
+      return true;
+    }
+    const popupClose = nodes.find(
+      (node) =>
+        node.resourceId.endsWith("iv_popup_close") ||
+        node.resourceId.endsWith("tv_popup_today_not_show"),
+    );
+    if (popupClose) {
+      const pc = nodeCenter(popupClose);
+      try {
+        await this.deps.driver.tapNative(this.deps.serial, pc.x, pc.y, "dismiss-popup");
+      } catch {
+        // 补点失败继续
+      }
+      if (!(await humanPause(1_200))) {
+        return "aborted";
+      }
+    }
+    const icon = findShopIcon(nodes);
+    if (icon) {
+      const tapped = await tapNode(this.deps, icon, "open-earn-entry", "商店图标");
+      if (!tapped) {
+        return isStopped() ? "aborted" : false;
+      }
+    } else {
+      const size = await this.readScreenSize(nodes);
+      const point = shopIconPoint(size.width, size.height);
+      if (pointHitsVote(nodes, point.x, point.y)) {
+        return false;
+      }
+      logger.info("skill", "冷启动后按首页比例点击商店图标", point);
+      if (!(await this.deps.humanTap(point.x, point.y, "open-earn-entry"))) {
+        return "aborted";
+      }
+    }
+    for (let attempt = 0; attempt < 7; attempt += 1) {
+      if (!(await humanPause(attempt < 2 ? 900 : 800))) {
+        return "aborted";
+      }
+      if (await this.isOnShopActivity()) {
+        return true;
+      }
+    }
+    return isShopPage(await getNodes(this.deps));
   }
 
   /**

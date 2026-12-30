@@ -109,11 +109,11 @@ const SKILL_FLOWS: Record<string, FlowStep[]> = {
 
   /* ---- 小游戏（合并节点：寻找相同卡片 / 大家快坐好，下拉选择）---- */
   "idolchamp.mini-games": [
-    { stage: "prepare", label: "进入小游戏商店", hint: "从商店页找到「寻找相同卡片」入口", loop: false },
+    { stage: "prepare", label: "进入小游戏商店", hint: "从商店页找到所选游戏的入口", loop: false },
     { stage: "open", label: "消耗游戏券开局", hint: "点「前往游戏」，券不足会提示结束", loop: false },
-    { stage: "spin", label: "逐关配对闯关", hint: "记住卡面，在倒计时内凑完所有对（1/7…7/7）", loop: true },
+    { stage: "spin", label: "逐关闯关", hint: "找卡片=倒计时内配对；快坐好=点角色冲目标分（1/7…7/7）", loop: true },
     { stage: "ad", label: "处理结算与弹窗", hint: "失败/退出确认/券不足弹窗自动点「继续/返回大厅」", loop: true },
-    { stage: "reward", label: "关卡结算与领奖", hint: "7 关全通领 8 个 CHAMSIM，回大厅开下一轮", loop: true },
+    { stage: "reward", label: "关卡结算与领奖", hint: "找卡片全通领 8 心；快坐好过 4 关自动发 10 心", loop: true },
     { stage: "done", label: "返回大厅并回首页", hint: "把手机交还给你", loop: false },
   ],
 

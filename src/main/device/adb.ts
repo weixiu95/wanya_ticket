@@ -701,6 +701,27 @@ export class AdbDriver {
     );
   }
 
+  /**
+   * 批量原生点击：同一条 shell 里连发多个 `input tap`。
+   * 小游戏反应环一帧内要点掉多个角色，逐击起 adb 进程每击 ~0.19s，
+   * 合并后 3 击实测 ~0.27s。坐标必须是整数（内部再过滤一次防注入）。
+   */
+  async tapBatch(
+    serial: string,
+    points: Array<{ x: number; y: number }>,
+    purpose: TapPurpose,
+  ): Promise<void> {
+    assertTapPurpose(purpose);
+    const safe = points
+      .map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) }))
+      .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y) && p.x >= 0 && p.y >= 0);
+    if (safe.length === 0) {
+      return;
+    }
+    const cmd = safe.map((p) => `input tap ${p.x} ${p.y}`).join("; ");
+    await this.exec(["-s", serial, "shell", cmd], { timeout: ADB_DEFAULT_TIMEOUT_MS });
+  }
+
   /** 执行滑动，用于滚动列表 */
   async swipe(
     serial: string,
