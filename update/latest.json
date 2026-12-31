@@ -1,14 +1,14 @@
 {
-  "version": "1.0.19",
-  "url": "https://cnb.cool/wanyaauto.cloud/wanyaAuto/-/releases/download/v1.0.19/wanyaAuto.exe",
-  "sha256": "9865b199eb2a4d5565cccd35d2dde61c7c35ecf7a0cec76fc221cc1b719bb399",
-  "size": 124455585,
-  "publishedAt": "2026-12-30T10:46:16.853Z",
-  "notes": "v1.0.19：新增小游戏「大家快坐好」自动化；圆形换段箭头识别修复；广告中断兜底加强；换机兼容",
+  "version": "1.0.20",
+  "url": "https://cnb.cool/wanyaauto.cloud/wanyaAuto/-/releases/download/v1.0.20/wanyaAuto.exe",
+  "sha256": "ad0477a89df36264ce48a3af3944fb2c02c261c8dcf039dfc2c81766b67e3e94",
+  "size": 124457716,
+  "publishedAt": "2026-12-31T11:42:27.352Z",
+  "notes": "v1.0.20：MuMu 模拟器适配全链路；轮盘延迟到账弹窗；捐赠误判修复",
   "force": true,
   "fallbackUrl": "https://github.com/weixiu95/wanya_ticket/releases",
   "mirrors": [
-    "https://github.com/weixiu95/wanya_ticket/releases/download/v1.0.19/wanyaAuto.exe",
+    "https://github.com/weixiu95/wanya_ticket/releases/download/v1.0.20/wanyaAuto.exe",
     "https://cnb.cool/wanyaauto.cloud/wanyaAuto/-/releases/download/latest/wanyaAuto.exe"
   ]
 }
