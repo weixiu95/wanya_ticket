@@ -222,6 +222,67 @@ const REWARD_DONE_PATTERN =
 /** 弹窗确认按钮的短文字 */
 const REWARD_CONFIRM_PATTERN = /^(?:确认|確認|确定|確定|领取|領取|收下|ok|confirm|claim)$/i;
 
+/**
+ * 找「确认」类按钮。
+ * 短文字命中后回退到包含它的最小可点容器——Compose 的按钮文字自己不可点，
+ * 点击挂在外层 View 上（奖励弹窗与延迟到账弹窗共用这套规则）。
+ */
+function findConfirmButton(nodes: UiNode[], pattern: RegExp): UiNode | null {
+  const label = nodes.find((node) => hanTest(pattern, node.text.trim()));
+  if (!label) {
+    return null;
+  }
+  const cx = label.x + label.width / 2;
+  const cy = label.y + label.height / 2;
+  const containers = nodes
+    .filter(
+      (node) =>
+        node.clickable &&
+        node.enabled &&
+        cx >= node.x &&
+        cx <= node.x + node.width &&
+        cy >= node.y &&
+        cy <= node.y + node.height,
+    )
+    .sort((a, b) => a.width * a.height - b.width * b.height);
+  return containers[0] ?? label;
+}
+
+/* -------------------------------------------------------------------------- */
+/*                  轮盘 CHAMSIM「延迟到账」提示弹窗                            */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * ══ 模拟器实测（2026-12-31 MuMu 轮盘联调，用户截图取证）══
+ * 轮盘广告看完后不一定弹「獲得獎勵」（id/tvReward + id/btnOk），
+ * 有时弹的是通用对话框：
+ *   「CHAMSIM 到账可能会延迟最多 30 分钟。请稍后在"My CHAMSIM"中查看。」+「确认」
+ * 这个弹窗没有奖励 id，旧代码 waitForReward 认不出它，6 轮 12 秒空转后
+ * 按「未读到奖励」结束，弹窗一直压在轮盘上，下一轮预检被迫兜底。
+ * 用户确认口径：**出现这个提示同样算完整看完一轮**，点掉「确认」即可。
+ *
+ * 特征词只认「到账 + 延迟」组合，避免命中广告素材里的普通推销文案。
+ */
+const DELAY_CREDIT_PATTERN = /到[帐賬帳][^。]{0,14}延[迟遲]|延[迟遲]最多\s*\d+\s*分/;
+
+/** 延迟到账弹窗的确认按钮文字（比奖励弹窗多收几种口语写法） */
+const DELAY_CONFIRM_PATTERN =
+  /^(?:确认|確認|确定|確定|知道了|知道瞭|好的|好|ok|got it|understood)$/i;
+
+/**
+ * 识别「延迟到账」提示弹窗。
+ * @returns 可点的确认按钮节点；不是这个弹窗返回 null
+ */
+export function findDelayedCreditDialog(nodes: UiNode[]): UiNode | null {
+  const notice = nodes.find((node) =>
+    hanTest(DELAY_CREDIT_PATTERN, `${node.text} ${node.desc}`),
+  );
+  if (!notice) {
+    return null;
+  }
+  return findConfirmButton(nodes, DELAY_CONFIRM_PATTERN);
+}
+
 /** 奖励弹窗识别结果 */
 export interface RewardPopup {
   /** 弹窗说明文字，用于日志 */
@@ -255,24 +316,7 @@ export function findRewardPopup(nodes: UiNode[]): RewardPopup | null {
    * 确认按钮：优先找短文字命中，再退到「包含该文字的最小可点容器」。
    * Compose 的按钮文字自己不可点，点击挂在外层 View 上。
    */
-  const confirmLabel = nodes.find((node) => hanTest(REWARD_CONFIRM_PATTERN, node.text.trim()));
-  let confirm: UiNode | null = null;
-  if (confirmLabel) {
-    const cx = confirmLabel.x + confirmLabel.width / 2;
-    const cy = confirmLabel.y + confirmLabel.height / 2;
-    const containers = nodes
-      .filter(
-        (node) =>
-          node.clickable &&
-          node.enabled &&
-          cx >= node.x &&
-          cx <= node.x + node.width &&
-          cy >= node.y &&
-          cy <= node.y + node.height,
-      )
-      .sort((a, b) => a.width * a.height - b.width * b.height);
-    confirm = containers[0] ?? confirmLabel;
-  }
+  const confirm = findConfirmButton(nodes, REWARD_CONFIRM_PATTERN);
 
   return {
     message: doneNode.text.trim().slice(0, 40),

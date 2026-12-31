@@ -810,20 +810,28 @@ export class GameTicketSkill {
     /**
      * ══ 真机实测（2026-12-29 17:45 第 10 轮）══
      * 到账延迟 toast 出现过、或按钮已显示 (10/10)：券大概率还在路上
-     * （游戏服务端异步入账），12 秒轮询窗口太短。给最多 5 分钟、
-     * 每 15 秒核对一次张数/进度；期间张数增加或 done 增加都算到账。
+     * （游戏服务端异步入账），12 秒轮询窗口太短。
      * 绝不回退重打——(10/10) 时按钮已灰，重打只会掉进「广告不足」
      * 梯度空耗（本次事故根因）。
+     *
+     * ══ 模拟器实测（2026-12-31，7 轮全记录）══
+     * 正常发放：广告结束后 14~18 秒必到账（即时轮询就能抓到）。
+     * 触发延迟提示且额度未满的 6 次里，5 分钟窗口内命中 0 次——
+     * 这支广告实际是发放整体异常，只有重看下一支才拿得到券。
+     * 因此额度未满时窗口缩到 90 秒（6 tick），快速转入回退重打；
+     * quotaFull 时维持 5 分钟——按钮已灰无处可重打，只能等。
      */
     const quotaFull = after.done !== null && after.limit !== null && after.done >= after.limit;
     if (sawDelayNotice || quotaFull) {
+      const maxTicks = quotaFull ? 20 : 6;
       this.deps.logger.info("ticket", "券未即时入账但有延迟到账证据，转入延时核对", {
         round,
         sawDelayNotice,
         quotaFull,
+        waitSeconds: maxTicks * 15,
         ...after,
       });
-      for (let tick = 0; tick < 20; tick += 1) {
+      for (let tick = 0; tick < maxTicks; tick += 1) {
         if (this.deps.isStopped()) {
           return "aborted";
         }
@@ -849,7 +857,7 @@ export class GameTicketSkill {
         }
         // 按钮回到 (N/N) 之外且张数没变 = 真没发券，再等下一 tick
       }
-      this.deps.logger.warn("ticket", "等了 5 分钟券仍未入账", { round });
+      this.deps.logger.warn("ticket", `等了 ${maxTicks * 15} 秒券仍未入账`, { round, quotaFull });
     }
     return 0;
   }

@@ -11,6 +11,7 @@ import type { VendorGuide, VendorKey } from "../../shared/types";
 
 /** 厂商展示名，用于下拉选择 */
 const VENDOR_OPTIONS: Array<{ value: VendorKey; label: string }> = [
+  { value: "emulator", label: "MuMu 模拟器（电脑运行）" },
   { value: "xiaomi", label: "小米 / 红米 / POCO" },
   { value: "huawei", label: "华为" },
   { value: "honor", label: "荣耀" },

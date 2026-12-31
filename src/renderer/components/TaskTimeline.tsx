@@ -67,16 +67,6 @@ const SKILL_FLOWS: Record<string, FlowStep[]> = {
     { stage: "done", label: "收尾归还界面", hint: "关闭轮盘弹窗，把手机交还给你", loop: false },
   ],
 
-  /* ---- 小游戏 ---- */
-  "idolchamp.minigame": [
-    { stage: "prepare", label: "返回首页", hint: "确保停在 IdolChamp 首页", loop: false },
-    { stage: "open", label: "进入小游戏", hint: "点击首页的「玩遊戲」入口", loop: false },
-    { stage: "spin", label: "开始一局游戏", hint: "点击开始按钮，看广告换一次机会", loop: true },
-    { stage: "ad", label: "处理游戏前广告", hint: "识别广告类型并关闭", loop: true },
-    { stage: "reward", label: "尝试通关", hint: "在游戏安全区内点击推进（打地鼠 / 拍照）", loop: true },
-    { stage: "done", label: "退出小游戏", hint: "把界面交还给你", loop: false },
-  ],
-
   /* ---- 星星广告 ---- */
   "idolchamp.star-ad": [
     { stage: "prepare", label: "打开商店", hint: "点击首页右上角的商店图标", loop: false },
@@ -85,16 +75,6 @@ const SKILL_FLOWS: Record<string, FlowStep[]> = {
     { stage: "ad", label: "观看并关闭广告", hint: "单条 95 秒预算，找不到关闭控件就重启重试", loop: true },
     { stage: "reward", label: "确认得星", hint: "核对星星余额真的增加，关掉广告不等于得星", loop: true },
     { stage: "done", label: "收尾归还界面", hint: "退出该页面", loop: false },
-  ],
-
-  /* ---- 5 星兑换 ---- */
-  "idolchamp.star-exchange": [
-    { stage: "prepare", label: "定位兑换入口", hint: "在星星页面找「兌換」按钮", loop: false },
-    { stage: "open", label: "点击兑换", hint: "发起 5 星换 1 心", loop: false },
-    { stage: "spin", label: "处理确认弹窗", hint: "若出现二次确认则点确定", loop: true },
-    { stage: "ad", label: "等待结算", hint: "等待兑换结果返回", loop: true },
-    { stage: "reward", label: "核对爱心数量", hint: "确认爱心增加", loop: true },
-    { stage: "done", label: "收尾", hint: "回到上一页", loop: false },
   ],
 
   /* ---- 获取游戏券（真机实测：首页「小游戲」→ 观看广告获取游戏券）---- */

@@ -32,9 +32,7 @@ import { SitDownSkill } from "./idolchamp-sit-down";
 import { IDOLCHAMP_PACKAGE, RouletteSkill, ROULETTE_SKILL_META } from "./idolchamp-roulette";
 import {
   IDOLCHAMP_SKILL_METAS,
-  MiniGameSkill,
   StarAdSkill,
-  StarExchangeSkill,
   type SkillDeps,
   type SkillResult,
 } from "./idolchamp-skills";
@@ -80,8 +78,6 @@ const CLEAN_HOME_SKILLS = new Set([
   "idolchamp.star-ad",
   "idolchamp.donation",
   "idolchamp.game-ticket",
-  "idolchamp.minigame",
-  "idolchamp.star-exchange",
   "idolchamp.mini-games",
 ]);
 
@@ -551,6 +547,20 @@ export class TaskRunner {
                   taps: cleaned.taps,
                 });
               }
+              /**
+               * 顶部蒙层是盲点击（2026-12-31 模拟器实测）：没有蒙层时点到
+               * 首页顶部横幅会跳进投票页，后续任务全在错误页面上白跑。
+               * 清理结束后校验前台，若被点离首页则按返回键拉回来。
+               */
+              const afterDesc = await driver
+                .getForegroundWindowDescription(params.serial)
+                .catch(() => "");
+              if (afterDesc && !/MainActivity/i.test(afterDesc)) {
+                logger.warn("runner", "清理弹层时点离了首页，按返回键回到首页", {
+                  window: afterDesc.slice(-60),
+                });
+                await this.returnHomeTop(params.serial, driver, logger, () => this.stopRequested);
+              }
             }
           } catch (error) {
             logger.warn("runner", "清理首页弹层异常，继续执行任务", {
@@ -781,14 +791,8 @@ export class TaskRunner {
 
     let outcome: SkillResult;
     switch (skillId) {
-      case "idolchamp.minigame":
-        outcome = await new MiniGameSkill(deps).run(maxSpins ?? 10);
-        break;
       case "idolchamp.star-ad":
         outcome = await new StarAdSkill(deps).run(maxSpins ?? 5);
-        break;
-      case "idolchamp.star-exchange":
-        outcome = await new StarExchangeSkill(deps).run(maxSpins ?? 10);
         break;
       case "idolchamp.donation":
         outcome = await new DonationSkill({

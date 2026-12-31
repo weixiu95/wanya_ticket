@@ -25,7 +25,8 @@ export type AdbDeviceState =
   | "recovery"
   | "unknown";
 
-/** 手机厂商，用于匹配对应的驱动/系统设置引导文案 */
+/** 手机厂商，用于匹配对应的驱动/系统设置引导文案。
+ * emulator 不是真实厂商，是模拟器识别成功后使用的伪厂商键（引导走 MuMu 文案）。 */
 export type VendorKey =
   | "xiaomi"
   | "huawei"
@@ -36,6 +37,7 @@ export type VendorKey =
   | "oneplus"
   | "realme"
   | "meizu"
+  | "emulator"
   | "other";
 
 /** 设备基础信息，均由 adb 从手机读取 */
@@ -61,8 +63,21 @@ export interface DeviceSpec {
    * 手机没提供时为空字符串，界面不要拿机型代号冒充。
    */
   marketName: string;
-  /** 归一到预设厂商枚举，便于匹配引导文案 */
+  /** 归一到预设厂商枚举，便于匹配引导文案（模拟器会被改写为 "emulator"） */
   vendor: VendorKey;
+  /**
+   * 是否为安卓模拟器（MuMu / 雷电 / 官方模拟器等）。
+   * 模拟器不需要 USB 调试引导，界面与诊断按此项走简化文案。
+   */
+  isEmulator?: boolean;
+  /** 模拟器展示名（如「MuMu 模拟器」），非模拟器时为空 */
+  emulatorName?: string;
+  /**
+   * 设备身份标识（settings secure android_id）。
+   * 同一台模拟器会同时以 emulator-5554 与 127.0.0.1:16384 两条通道出现，
+   * 诊断层用它去重，避免界面显示两台设备。
+   */
+  androidId?: string;
 }
 
 /** 一台已连接设备的完整视图 */

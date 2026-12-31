@@ -168,6 +168,97 @@ export interface DiagnosticEngineOptions {
   forceRefreshConflicts?: boolean;
 }
 
+/* -------------------------------------------------------------------------- */
+/*                        模拟器 TCP 自动连接（MuMu 等）                        */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 常见国产模拟器的 adb 端口候选。
+ *
+ * 来源（2026-12-31 实测 + 公开资料）：
+ * - 16384：MuMu 12 第一台实例（每多开一台 +32：16416、16448…）
+ * - 7555 ：MuMu 模拟器 X / 夜神的固定桥接口
+ * - 5555 ：标准 Android 模拟器 / 雷电首实例（adb 通常已自动发现，兜底）
+ *
+ * 只在「一台设备都没看到」时逐个尝试，且带节流缓存——
+ * adb connect 对未监听端口会立刻失败，但也别 1.5 秒一轮地扫。
+ */
+const EMULATOR_CONNECT_PORTS = [16384, 16416, 16448, 7555, 5555];
+
+/** 上次模拟器扫描时间戳（节流） */
+let lastEmulatorScanAt = 0;
+
+/** 模拟器扫描的最小间隔：与冲突检测缓存同级，8 秒 */
+const EMULATOR_SCAN_TTL_MS = 8_000;
+
+/** 是否已有一次扫描在飞，防止轮询并发重复发起 */
+let emulatorScanInFlight = false;
+
+/**
+ * 尝试连接常见模拟器端口。
+ *
+ * @returns 是否至少新连上了一台（调用方据此决定是否重列设备）
+ */
+export async function tryConnectEmulators(driver: AdbDriver): Promise<boolean> {
+  let connected = false;
+  for (const port of EMULATOR_CONNECT_PORTS) {
+    const target = `127.0.0.1:${port}`;
+    const reply = await driver.connectTcp(target);
+    // adb 对已连接目标回 "already connected"，同样视为在线
+    if (/connected to/i.test(reply)) {
+      connected = true;
+      // 命中一个端口就够：同机多端口指向同一实例，多余连接交给去重层
+      break;
+    }
+  }
+  return connected;
+}
+
+/**
+ * 同一台设备的多通道去重。
+ *
+ * ══ 实测（2026-12-31，MuMu 12）══
+ * adb 会通过 5554 控制台端口自动发现模拟器（serial=emulator-5554），
+ * 显式 `adb connect 127.0.0.1:16384` 后同一实例又会以 TCP serial 再出现一次。
+ * 两者 android_id 完全相同。不去重的后果：界面显示两台设备，
+ * 「取第一台可用」可能选到控制台通道，而服务重启后 TCP 通道由我们负责恢复。
+ *
+ * 策略：按 android_id 分组，保留优先级高的一条：
+ * emulator-* 控制台通道优先（adb 服务重启后仍会自动出现，不依赖
+ * 本程序补 connect），TCP 通道作后备；读不到 android_id 的设备不参与去重。
+ */
+export function dedupeDevices(devices: DeviceInfo[]): DeviceInfo[] {
+  const groups = new Map<string, number[]>();
+  devices.forEach((device, index) => {
+    const id = device.spec?.androidId;
+    if (!id) {
+      return;
+    }
+    const list = groups.get(id);
+    if (list) {
+      list.push(index);
+    } else {
+      groups.set(id, [index]);
+    }
+  });
+
+  const drop = new Set<number>();
+  for (const indexes of groups.values()) {
+    if (indexes.length < 2) {
+      continue;
+    }
+    // 组内选保留者：emulator- 前缀优先
+    const isConsole = (index: number): number =>
+      devices[index]?.serial.startsWith("emulator-") ? 0 : 1;
+    indexes.sort((a, b) => isConsole(a) - isConsole(b) || a - b);
+    for (const index of indexes.slice(1)) {
+      drop.add(index);
+    }
+  }
+
+  return drop.size === 0 ? devices : devices.filter((_, index) => !drop.has(index));
+}
+
 /**
  * 生成完整的诊断报告。
  * 这个方法会被定时轮询调用，因此所有内部异常都要吞掉并转成 hint，
@@ -247,9 +338,31 @@ export async function diagnose(options: DiagnosticEngineOptions): Promise<Diagno
     // 列表失败通常意味着服务刚启动还在初始化，本次先返回空，下轮轮询会恢复
   }
 
-  // 对已授权设备补齐详细信息，未授权设备拿不到属性，spec 留 null
-  const devices: DeviceInfo[] = await Promise.all(
-    rawDevices.map(async (raw): Promise<DeviceInfo> => {
+  /**
+   * 一台设备都没有时尝试补连模拟器（MuMu/雷电等走 TCP，不会像 USB
+   * 那样被 adb 自动枚举；adb 服务被我们重启过一次后 TCP 连接也会丢）。
+   * 带 8 秒节流与在飞去重，不会拖慢轮询。
+   */
+  if (rawDevices.length === 0) {
+    const now = Date.now();
+    if (now - lastEmulatorScanAt >= EMULATOR_SCAN_TTL_MS && !emulatorScanInFlight) {
+      emulatorScanInFlight = true;
+      lastEmulatorScanAt = now;
+      try {
+        const connected = await tryConnectEmulators(driver);
+        if (connected) {
+          rawDevices = await driver.listDevices().catch(() => rawDevices);
+        }
+      } finally {
+        emulatorScanInFlight = false;
+      }
+    }
+  }
+
+  // 同一台模拟器的多条传输通道（emulator-5554 与 127.0.0.1:16384）合并为一条
+  const devices: DeviceInfo[] = dedupeDevices(
+    await Promise.all(
+      rawDevices.map(async (raw): Promise<DeviceInfo> => {
       if (raw.state !== "device") {
         return {
           serial: raw.serial,
@@ -261,9 +374,12 @@ export async function diagnose(options: DiagnosticEngineOptions): Promise<Diagno
         };
       }
 
-      // 规格与前台包名并行读取；任一失败都不应让整条设备记录失败
+      // 规格与前台包名并行读取；任一失败都不应让整条设备记录失败。
+      // 规格走 getSpec 内置缓存（TTL 10 分钟）：MuMu 通道单条 shell 慢，
+      // 全量重读一次要 6~20 秒，每轮 1.5 秒轮询都重读会把诊断拖垮。
+      // 用户手动「重新检测」（forceRefreshConflicts）时强制绕过缓存。
       const [spec, foreground] = await Promise.all([
-        driver.getSpec(raw.serial).catch(() => null),
+        driver.getSpec(raw.serial, forceRefreshConflicts).catch(() => null),
         driver.getForegroundPackage(raw.serial).catch(() => null),
       ]);
 
@@ -275,7 +391,8 @@ export async function diagnose(options: DiagnosticEngineOptions): Promise<Diagno
         firstSeenAt: now,
         lastSeenAt: now,
       };
-    }),
+      }),
+    ),
   );
 
   const usableCount = devices.filter((d) => d.state === "device").length;
@@ -326,12 +443,14 @@ export async function diagnose(options: DiagnosticEngineOptions): Promise<Diagno
       code: "NO_DEVICE",
       level: "info",
       title: "还没有检测到手机",
-      detail: "请用数据线把手机连到电脑，并在手机上完成授权。",
+      detail:
+        "请用数据线把手机连到电脑并在手机上完成授权；没有备用手机也可以直接打开 MuMu 等安卓模拟器，程序会自动连接。",
       steps: [
         "确认数据线能传输数据（有些线只能充电）",
         "插线后把手机的 USB 模式从「仅充电」改为「传输文件 / MTP」",
         "确认手机已开启「开发者选项」与「USB 调试」",
         "看到「允许 USB 调试吗」弹窗时，勾选「一律允许」并点「允许」",
+        "使用模拟器：先启动 MuMu 模拟器并在其中装好投票 App，本程序会自动连接",
       ],
     });
   }

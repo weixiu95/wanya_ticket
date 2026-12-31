@@ -37,7 +37,7 @@ import {
 } from "./ad-entry";
 import { cleanHome, pickRouletteBlob, recoverHome, scanTaskIcons } from "./home-cleaner";
 import { AD_ACTIVITY_PATTERN } from "./ad-layers";
-import { adFlowFinished } from "./ad-reward";
+import { adFlowFinished, findDelayedCreditDialog } from "./ad-reward";
 import { VoteGuard, type TapPurpose } from "../safety/vote-guard";
 
 /* -------------------------------------------------------------------------- */
@@ -650,7 +650,9 @@ export class RouletteSkill {
     const popupClose =
       RouletteSkill.findById(beforeNodes, IDS.popupClose) ??
       RouletteSkill.findById(beforeNodes, IDS.popupMuteToday) ??
-      RouletteSkill.findById(beforeNodes, IDS.rewardConfirm);
+      RouletteSkill.findById(beforeNodes, IDS.rewardConfirm) ??
+      // 上一轮遗留的「延迟到账」提示（无奖励 id，按文案识别）
+      findDelayedCreditDialog(beforeNodes);
     if (popupClose) {
       const pc = nodeCenter(popupClose);
       this.deps.logger.info("roulette", "首页压着签到弹层，先点关闭", { x: pc.x, y: pc.y });
@@ -677,7 +679,8 @@ export class RouletteSkill {
         popupGone =
           !RouletteSkill.findById(checkNodes, IDS.popupClose) &&
           !RouletteSkill.findById(checkNodes, IDS.popupMuteToday) &&
-          !RouletteSkill.findById(checkNodes, IDS.rewardConfirm);
+          !RouletteSkill.findById(checkNodes, IDS.rewardConfirm) &&
+          !findDelayedCreditDialog(checkNodes);
         if (!popupGone && i === 0) {
           this.deps.logger.warn("roulette", "swipe 点击没关掉签到弹层，改用原生 tap 补一次", {
             x: pc.x,
@@ -1271,6 +1274,24 @@ export class RouletteSkill {
 
       if (rewardNode || confirmBtn) {
         return this.claimReward();
+      }
+
+      /**
+       * ══ 模拟器实测（2026-12-31 MuMu）══
+       * 广告看完后弹的是「CHAMSIM 到账可能会延迟最多 30 分钟」提示，
+       * 没有 tvReward/btnOk。用户口径：这同样算完整看完一轮。
+       * 点掉「确认」直接返回 0（本轮仍计入 completed），
+       * 不能让弹窗压屏拖到下一轮。
+       */
+      const delayConfirm = findDelayedCreditDialog(nodes);
+      if (delayConfirm) {
+        const c = nodeCenter(delayConfirm);
+        this.deps.logger.info("roulette", "奖励延迟到账提示，视为本轮完成，点确认关闭", {
+          x: c.x,
+          y: c.y,
+        });
+        await this.deps.humanTap(c.x, c.y, "claim-reward");
+        return 0;
       }
 
       await this.deps.humanPause(2_000);

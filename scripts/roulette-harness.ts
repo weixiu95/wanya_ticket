@@ -17,7 +17,7 @@ import { HumanPacer } from "../src/main/device/human";
 import { initLogger } from "../src/main/core/logger";
 import { RouletteSkill } from "../src/main/automation/idolchamp-roulette";
 
-const SERIAL = "ABJR026830000542";
+const SERIAL = process.env.WANYA_SERIAL ?? "ABJR026830000542";
 const ADB_PATH = "resources/platform-tools/adb.exe";
 const ADB_PORT = 1317;
 const EVIDENCE_DIR = "docs/evidence/roulette";

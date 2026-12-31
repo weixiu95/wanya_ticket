@@ -69,8 +69,6 @@ export const IPC = {
 export const IPC_EVENT = {
   /** 设备列表发生变化（插拔、授权状态变更） */
   DEVICE_CHANGED: "event:device-changed",
-  /** 诊断提示更新 */
-  DIAGNOSTIC_CHANGED: "event:diagnostic-changed",
   /** 全局日志流，供界面「运行日志」面板展示 */
   LOG_APPENDED: "event:log-appended",
   /** 任务运行进度 */

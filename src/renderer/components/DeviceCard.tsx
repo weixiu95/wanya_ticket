@@ -18,6 +18,7 @@ const VENDOR_LABEL: Record<VendorKey, string> = {
   oneplus: "一加",
   realme: "realme",
   meizu: "魅族",
+  emulator: "MuMu 模拟器",
   other: "",
 };
 
@@ -44,6 +45,13 @@ function formatScreen(device: DeviceInfo): string {
  * 优先用系统里的销售名称；没有时用厂商中文名，不拿机型代号充数。
  */
 function phoneTitle(device: DeviceInfo): string | null {
+  // 模拟器：主名用模拟器品牌（MuMu 指纹命中时就是「MuMu 模拟器」），
+  // 后面附上当前设置里选的伪装机型，方便对照 MuMu「手机型号」设置排查问题。
+  if (device.spec?.isEmulator) {
+    const name = device.spec.emulatorName || "MuMu 模拟器";
+    const model = device.spec.model?.trim() ?? "";
+    return model ? `${name}（${model}）` : name;
+  }
   const marketName = device.spec?.marketName?.trim() ?? "";
   if (marketName) {
     return marketName;
@@ -87,7 +95,16 @@ export function DeviceCard({ device, busy, onRestartAdb }: DeviceCardProps): Rea
         <SpecTile label="手机型号" value={title || "—"} />
         <SpecTile label="系统版本" value={`Android ${device.spec.androidVersion}`} />
         <SpecTile label="屏幕分辨率" value={formatScreen(device)} />
-        <SpecTile label="厂商" value={device.spec.manufacturer || "—"} />
+        <SpecTile
+          label="厂商"
+          value={
+            device.spec.isEmulator
+              ? device.spec.manufacturer
+                ? `模拟器（伪装${device.spec.manufacturer}）`
+                : "模拟器"
+              : device.spec.manufacturer || "—"
+          }
+        />
       </div>
       {needsFix && (
         <button

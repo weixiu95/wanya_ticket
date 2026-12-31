@@ -424,7 +424,8 @@ export async function recoverHome(
   const pkg = deps.packageName ?? "com.nwz.ichampclient";
   const maxWaitMs = deps.maxWaitMs ?? 40_000;
   const now = deps.now ?? Date.now;
-  const startedAt = now();
+  // 冷启动重启后会重新计时（见下方 restartApp 分支），所以不能是 const。
+  let startedAt = now();
   /** 首次看到三个图标的时间；要稳定一段时间才确认，冷启动后活动弹层可能稍晚弹出 */
   let stableSince: number | null = null;
   const { logger } = deps;
@@ -540,6 +541,17 @@ export async function recoverHome(
               reason: error instanceof Error ? error.message.slice(0, 80) : String(error),
             });
           }
+          /**
+           * ══ 模拟器实测（2026-12-31 MuMu 星星广告联调）══
+           * 旧版 40 秒窗口从进函数一次性计时，冷启动重启后只剩零头：
+           * MuMu 冷启动（IntroActivity 开屏 + 海外网络 + mitm 代理）
+           * 单次就要 15~25 秒，两次重启把窗口烧完，最后一次重启后
+           * 根本没剩余时间等首页加载 → 误报「首页没有恢复」中断队列。
+           * 真机冷启动快，此前从未暴露。每次重启后重新计时，
+           * coldStartTries < 2 封顶，总时长最坏 40s×3 可接受。
+           */
+          startedAt = now();
+          taps = 0;
           sawApp = false;
           stableSince = null;
           lastTapAt = -10_000;

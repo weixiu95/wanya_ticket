@@ -229,6 +229,8 @@ export class AdbDriver {
     // 服务已被杀掉，进行中的启动动作也失去意义，一并作废
     this.serverStarted = false;
     this.startingPromise = null;
+    // adb 服务重启后设备通道状态不可信，规格缓存全部作废
+    this.specCache.clear();
     await this.startServer();
   }
 
@@ -241,6 +243,7 @@ export class AdbDriver {
     }
     this.serverStarted = false;
     this.startingPromise = null;
+    this.specCache.clear();
   }
 
   /**
@@ -284,13 +287,85 @@ export class AdbDriver {
   }
 
   /**
-   * 读取设备完整规格。
+   * getSpec 结果缓存（serial → spec + 时间戳）。
+   *
+   * 规格（机型/分辨率/密度/android_id）几乎不会变，但 MuMu 的 adb 通道
+   * 单条 shell 延迟高，一次 getSpec 要串行并发读 14 条命令，实测 6~20 秒。
+   * 诊断每 1.5 秒轮询一次，不缓存的话每一轮都被 getSpec 拖成「耗时偏长」，
+   * 还会和自动化任务自身的 adb 调用抢通道。
+   * TTL 10 分钟：用户改模拟器分辨率后最多 10 分钟自动跟上；
+   * restartServer / killServer 会整体作废（adb 服务重启后设备状态不可信）。
+   */
+  private readonly specCache = new Map<string, { spec: DeviceSpec; at: number }>();
+
+  /** 进行中的规格读取：并发调用共享同一个 Promise，避免重复发起 14 条命令 */
+  private readonly specInFlight = new Map<string, Promise<DeviceSpec>>();
+
+  private static readonly SPEC_TTL_MS = 10 * 60_000;
+
+  /**
+   * 读取设备完整规格（带缓存）。
+   * @param force 传 true 跳过缓存强制重读（如用户手动点「重新检测」）
+   */
+  async getSpec(serial: string, force = false): Promise<DeviceSpec> {
+    if (!force) {
+      const cached = this.specCache.get(serial);
+      if (cached && Date.now() - cached.at < AdbDriver.SPEC_TTL_MS) {
+        return cached.spec;
+      }
+      const flying = this.specInFlight.get(serial);
+      if (flying) {
+        return flying;
+      }
+    }
+
+    const reading = this.readSpec(serial).then((spec) => {
+      // 全空规格（断线瞬间 14 条命令全失败）不缓存，下一轮轮询自然重试
+      if (spec.width > 0 && spec.height > 0) {
+        this.specCache.set(serial, { spec, at: Date.now() });
+      }
+      return spec;
+    });
+    this.specInFlight.set(serial, reading);
+    try {
+      return await reading;
+    } finally {
+      this.specInFlight.delete(serial);
+    }
+  }
+
+  /** 作废规格缓存（不传 serial 则全部作废） */
+  invalidateSpecCache(serial?: string): void {
+    if (serial) {
+      this.specCache.delete(serial);
+    } else {
+      this.specCache.clear();
+    }
+  }
+
+  /**
+   * 真正读取设备完整规格。
    * 并行发起多个 getprop 与 wm 命令，缩短首次连接等待时间。
    */
-  async getSpec(serial: string): Promise<DeviceSpec> {
-    // 并行读取：厂商、品牌、机型代号、销售名称、系统版本、SDK、屏幕尺寸、密度
-    const [manufacturer, brand, model, marketA, marketB, marketC, androidVersion, sdk, wmSize, wmDensity] =
-      await Promise.all([
+  private async readSpec(serial: string): Promise<DeviceSpec> {
+    // 并行读取：厂商、品牌、机型代号、销售名称、系统版本、SDK、屏幕尺寸、密度、
+    // 模拟器指纹、设备身份（android_id，用于多通道去重）
+    const [
+      manufacturer,
+      brand,
+      model,
+      marketA,
+      marketB,
+      marketC,
+      androidVersion,
+      sdk,
+      wmSize,
+      wmDensity,
+      qemu,
+      hardware,
+      nemuSvc,
+      androidId,
+    ] = await Promise.all([
       this.getProp(serial, "ro.product.manufacturer").catch(() => ""),
       this.getProp(serial, "ro.product.brand").catch(() => ""),
       this.getProp(serial, "ro.product.model").catch(() => ""),
@@ -305,6 +380,14 @@ export class AdbDriver {
       this.exec(["-s", serial, "shell", "wm", "density"], { timeout: ADB_DEFAULT_TIMEOUT_MS })
         .then((r) => r.stdout)
         .catch(() => ""),
+      this.getProp(serial, "ro.kernel.qemu").catch(() => ""),
+      this.getProp(serial, "ro.hardware").catch(() => ""),
+      this.getProp(serial, "init.svc.nemu_sys_opt").catch(() => ""),
+      this.exec(["-s", serial, "shell", "settings", "get", "secure", "android_id"], {
+        timeout: ADB_DEFAULT_TIMEOUT_MS,
+      })
+        .then((r) => r.stdout)
+        .catch(() => ""),
     ]);
 
     const { width, height } = parseWmSize(wmSize);
@@ -314,6 +397,15 @@ export class AdbDriver {
       [marketA, marketB, marketC]
         .map((item) => item.trim())
         .find((item) => item !== "" && item.toLowerCase() !== modelCode.toLowerCase()) ?? "";
+
+    // 模拟器识别。注意 MuMu 会把 ro.product.* 伪装成真实小米机型、
+    // ro.kernel.qemu 留空（2026-12-31 实测），单看 qemu 会漏判；
+    // MuMu 独有的 nemu 系服务属性与 goldfish/vbox 硬件名是可靠补充指纹。
+    const emulatorName = detectEmulatorName(serial, {
+      qemu,
+      hardware,
+      nemuSvc,
+    });
 
     return {
       width,
@@ -325,8 +417,47 @@ export class AdbDriver {
       brand,
       model,
       marketName,
-      vendor: normalizeVendor(manufacturer, brand),
+      vendor: emulatorName ? "emulator" : normalizeVendor(manufacturer, brand),
+      isEmulator: emulatorName !== null,
+      emulatorName: emulatorName ?? "",
+      androidId: normalizeAndroidId(androidId),
     };
+  }
+
+  /**
+   * 读取设备 android_id（identity 去重用）。
+   * 单独封装方便诊断层复用，失败返回空串。
+   */
+  async getAndroidId(serial: string): Promise<string> {
+    const out = await this
+      .exec(["-s", serial, "shell", "settings", "get", "secure", "android_id"], {
+        timeout: ADB_DEFAULT_TIMEOUT_MS,
+      })
+      .then((r) => r.stdout)
+      .catch(() => "");
+    return normalizeAndroidId(out);
+  }
+
+  /**
+   * 通过 TCP 连接设备（`adb connect host:port`）。
+   * 模拟器（MuMu/雷电等）走 TCP 而非 USB，连接与断开都由此方法管理。
+   *
+   * @returns adb 的原始回应文字（形如 "connected to 127.0.0.1:16384" /
+   *          "failed to connect..."），失败不抛错，由调用方按文字判断
+   */
+  async connectTcp(hostPort: string): Promise<string> {
+    if (!/^[A-Za-z0-9._-]+:\d{1,5}$/.test(hostPort)) {
+      return "invalid target";
+    }
+    try {
+      const result = await this.exec(["connect", hostPort], {
+        timeout: ADB_DEFAULT_TIMEOUT_MS,
+      });
+      return `${result.stdout}\n${result.stderr}`.trim();
+    } catch (error) {
+      const err = error as { stderr?: string; message?: string };
+      return (err.stderr || err.message || "connect failed").trim();
+    }
   }
 
   /** 读取当前前台应用包名，用于确认用户是否已打开目标 App */
@@ -532,11 +663,53 @@ export class AdbDriver {
    * 现在对动画页快速失败：识别到 could not get idle state 直接抛错，
    * 不再重试，由上层立即改走截图 / 像素定位；其它偶发失败仍保留压缩重试。
    */
+  /**
+   * 模拟器通道的 dump 需要放宽超时。
+   *
+   * ══ 实测（2026-12-31，MuMu 12）══
+   * 模拟器里 uiautomator dump 单次要 4~9 秒（虚拟机 CPU 调度慢），
+   * 而技能层为真机动画页设的 6 秒快速失败窗口在模拟器上必然误杀：
+   * dump 明明能成功，只是没来得及。真机行为保持不变，
+   * 只有 serial 呈模拟器特征（emulator- 前缀 / 典型 TCP 端口）时
+   * 把窗口放宽到至少 12 秒。
+   */
+  private static isSlowDumpSerial(serial: string): boolean {
+    return (
+      serial.startsWith("emulator-") ||
+      /^127\.0\.0\.1:(555[4-9]|7555|62025|9080|163\d\d|164\d\d|165\d\d)$/.test(serial)
+    );
+  }
+
   async dumpUiXml(serial: string, timeoutMs: number = ADB_DUMP_TIMEOUT_MS): Promise<string> {
+    if (AdbDriver.isSlowDumpSerial(serial)) {
+      timeoutMs = Math.max(timeoutMs, 12_000);
+    }
     // 每次用不同文件名，避免和另一次抓取写到同一个路径
     const remotePath = `/sdcard/wanya_ui_${Date.now()}_${dumpSerial}.xml`;
     dumpSerial += 1;
     let lastHead = "";
+
+    /**
+     * 失败复查：读取目标文件。
+     *
+     * ══ MuMu 模拟器实测（2026-12-31）══
+     * uiautomator 进程在 dump 写盘完成后、退出阶段 SIGSEGV
+     * （adb shell 退出码 139），stdout 无任何错误文字。旧逻辑把
+     * 非零退出统一判失败、重试后抛错——而 XML 其实每次都完整写出来了，
+     * 轮盘弹窗的 tvJoin 就在文件里。真机上 dump 失败时文件不存在，
+     * cat 返回空，本复查不产生副作用（idle-state 快速失败路径跳过它）。
+     *
+     * @returns 读到合法 XML 返回内容，否则空串
+     */
+    const salvageFile = async (): Promise<string> => {
+      try {
+        const xml = await this.execText(["-s", serial, "exec-out", "cat", remotePath], timeoutMs);
+        const head = xml.trimStart().slice(0, 80);
+        return head.startsWith("<?xml") || head.includes("<hierarchy") ? xml : "";
+      } catch {
+        return "";
+      }
+    };
 
     try {
       for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -558,6 +731,14 @@ export class AdbDriver {
              */
             lastHead = "ERROR: dump timed out";
             break;
+          }
+          /**
+           * 进程崩溃（MuMu 的 SIGSEGV）或报 ERROR 但可能已写盘：
+           * 先抢救文件内容，拿到合法 XML 就当成功返回。
+           */
+          const salvaged = await salvageFile();
+          if (salvaged) {
+            return salvaged;
           }
           if (attempt < 2) {
             await waitMs(400);
@@ -886,6 +1067,55 @@ export class AdbDriver {
 function extractSerial(args: string[]): string | null {
   const index = args.indexOf("-s");
   return index >= 0 ? (args[index + 1] ?? null) : null;
+}
+
+/** android_id 返回值清洗：去掉空白与 shell 报错噪音，只保留合法十六进制串 */
+export function normalizeAndroidId(raw: string): string {
+  const text = raw.trim();
+  return /^[0-9a-fA-F]{8,32}$/.test(text) ? text.toLowerCase() : "";
+}
+
+/**
+ * 模拟器识别（含品牌归一）。
+ *
+ * 判定依据按可靠性排序（2026-12-31 MuMu Nx 实测）：
+ * 1. serial 以 "emulator-" 开头 —— adb 官方模拟器命名，绝对可靠；
+ * 2. init.svc.nemu_sys_opt=running —— MuMu（网易 mumu/NemuVM）独有服务；
+ * 3. ro.kernel.qemu 非空 —— 经典 qemu/雷电系指纹。MuMu 12 新镜像
+ *    把它清空了，因此**不能只靠它**，否则 MuMu 会被当成小米真机；
+ * 4. hardware 含 goldfish/vbox/ranchu/cutin/virtio —— AOSP/Genymotion 等。
+ *
+ * 模拟器会伪装 ro.product.*（MuMu 默认伪装成小米 2211133C），
+ * 所以识别成功后厂商字段不可信，界面展示与引导一律按模拟器处理。
+ *
+ * @returns 模拟器展示名；非模拟器返回 null
+ */
+export function detectEmulatorName(
+  serial: string,
+  props: { qemu: string; hardware: string; nemuSvc: string },
+): string | null {
+  // nemu 指纹优先于 emulator- 前缀：MuMu 的控制台通道也叫 emulator-5554，
+  // 先判指纹才能给出「MuMu 模拟器」这种具体名字，而不是笼统的安卓模拟器。
+  if (props.nemuSvc.trim().toLowerCase() === "running") {
+    return "MuMu 模拟器";
+  }
+  if (serial.startsWith("emulator-")) {
+    return "安卓模拟器";
+  }
+  if (props.qemu.trim() !== "") {
+    return "安卓模拟器";
+  }
+  if (/goldfish|ranchu|vbox|cutin|virtio|nox|vbox86/i.test(props.hardware)) {
+    return "安卓模拟器";
+  }
+  // 127.0.0.1:xxxx 形式的 TCP 设备且端口是典型模拟器端口，兜底判模拟器。
+  // MuMu12 从 16384 起每实例 +32；雷电 555x/9xxx；MuMuX/夜神 7555/62025。
+  // 真机走 adb tcpip 也可能是该形式，但那种场景没有 USB 引导需求，
+  // 判为模拟器只是隐藏数据线教程，不会造成错误操作。
+  if (/^127\.0\.0\.1:(555[4-9]|7555|62025|9080|163\d\d|164\d\d|165\d\d)$/.test(serial)) {
+    return "安卓模拟器";
+  }
+  return null;
 }
 
 /**

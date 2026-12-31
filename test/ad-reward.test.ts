@@ -11,6 +11,7 @@
 import { createSuite } from "./helpers/assert";
 import {
   adFlowFinished,
+  findDelayedCreditDialog,
   findRewardPopup,
   findTicketWatchRow,
   hasTicketDelayNotice,
@@ -303,6 +304,53 @@ test("额度用满判定：(10/10) 为真；冷却页/未用满为假", () => {
       })),
     ),
     true,
+  );
+});
+
+/* ---------------------- 轮盘 CHAMSIM 延迟到账弹窗 ---------------------- */
+
+/** 模拟器实测（2026-12-31 MuMu）：无奖励 id 的通用对话框 */
+function delayedCreditDialog(lang: "s" | "t" = "s"): UiNode[] {
+  const title =
+    lang === "s"
+      ? "CHAMSIM 到账可能会延迟最多 30 分钟。请稍后在\"My CHAMSIM\"中查看。"
+      : "CHAMSIM 到帳可能會延遲最多 30 分鐘。請稍後在\"My CHAMSIM\"中查看。";
+  return [
+    node({ text: title, x: 120, y: 980, width: 840, height: 160 }),
+    // Compose：文字不可点，点击挂外层
+    node({ text: lang === "s" ? "确认" : "確認", x: 300, y: 1180, width: 480, height: 96 }),
+    node({ clickable: true, x: 260, y: 1150, width: 560, height: 150 }),
+    node({ resourceId: `${PKG}:id/ivClose`, clickable: true, x: 940, y: 900, width: 60, height: 60 }),
+  ];
+}
+
+test("延迟到账弹窗：认出「确认」并落在可点外层容器", () => {
+  const confirm = findDelayedCreditDialog(delayedCreditDialog());
+  assert.ok(confirm !== null, "应识别出简体延迟到账弹窗");
+  assert.equal(confirm?.clickable, true);
+  assert.equal(confirm?.y, 1150);
+});
+
+test("延迟到账弹窗：繁体同样识别（hanTest 折叠）", () => {
+  const confirm = findDelayedCreditDialog(delayedCreditDialog("t"));
+  assert.ok(confirm !== null, "应识别出繁体延迟到账弹窗");
+});
+
+test("普通广告文案不误判为延迟到账弹窗", () => {
+  // 广告素材里出现「到账」但无「延迟」语义
+  assert.equal(
+    findDelayedCreditDialog([
+      node({ text: "立即领取奖励，秒到账！", x: 100, y: 500, width: 600, height: 80 }),
+      node({ text: "确认", clickable: true, x: 300, y: 700, width: 200, height: 80 }),
+    ]),
+    null,
+  );
+  // 有「延迟到账」语义但没有确认按钮 → 也返回 null（不能盲点）
+  assert.equal(
+    findDelayedCreditDialog([
+      node({ text: "CHAMSIM 到账可能会延迟最多 30 分钟", x: 100, y: 500, width: 800, height: 80 }),
+    ]),
+    null,
   );
 });
 

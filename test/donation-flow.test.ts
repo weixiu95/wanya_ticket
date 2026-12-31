@@ -17,6 +17,7 @@ import {
   boxHeight,
   boxWidth,
   contentBandDifference,
+  hasDialogAnchor,
   matchUiNodes,
   normalizeText,
   parseJsonLoose,
@@ -231,5 +232,17 @@ function paint(
     }
   }
 }
+
+test("弹窗锚点校验：模糊高分但缺锚点原文不算命中", () => {
+  // 「我的 CHAMSIM」对弹窗锚点的 LCS 滑窗分 0.889，但并不是弹窗文本
+  assert.equal(textMatchScore("我的 CHAMSIM", "參與後不可回收您的CHAMSIM") > 0.8, true);
+  assert.equal(hasDialogAnchor("我的 CHAMSIM", "參與後不可回收您的CHAMSIM"), false);
+});
+
+test("弹窗锚点校验：真正的弹窗文本（含简繁/空格差异）算命中", () => {
+  assert.equal(hasDialogAnchor("參與後不可回收您的CHAMSIM。您想參與集資嗎?", "參與後不可回收您的CHAMSIM"), true);
+  // normalizeText 会把繁体折成简体、去掉标点空格，简体版同样命中
+  assert.equal(hasDialogAnchor("参与后不可回收您的 CHAMSIM", "參與後不可回收您的CHAMSIM"), true);
+});
 
 void suite.run();

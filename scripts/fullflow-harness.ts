@@ -29,7 +29,8 @@ import { TaskRunner } from "../src/main/automation/task-runner";
  */
 app.setName(APP_INTERNAL_NAME);
 
-const SERIAL = "ABJR026830000542";
+// 真机 serial 或模拟器通道（WANYA_SERIAL=emulator-5554 / 127.0.0.1:16384）
+const SERIAL = process.env.WANYA_SERIAL ?? "ABJR026830000542";
 const maxSpins = Number(process.argv[2] ?? 10);
 /** 起跑节点（第 3 个参数），队列会从该节点开始依次跑完后续所有任务 */
 const startSkill = process.argv[3] ?? "idolchamp.roulette";

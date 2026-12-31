@@ -540,6 +540,19 @@ function buildVerifyPrompt(target: string): string {
 
 const DIALOG_TEXT = "參與後不可回收您的CHAMSIM";
 const BLOCK_TEXTS = ["今天沒有更多廣告可以觀看了", "免費獎勵影片無法連續觀看"];
+/** 捐赠活动结束标记：详情页出现「已結束」说明该专区已截止，贡献按钮点了没反应 */
+const ENDED_TEXT = "已結束";
+
+/**
+ * 弹窗锚点校验：模糊匹配（LCS 滑窗）会把「我的 CHAMSIM」对
+ * 「參與後不可回收您的CHAMSIM」打到 0.889 分（2026-12-31 模拟器实测误判），
+ * 因此命中文字必须真的包含锚点原文才算弹窗出现。
+ */
+export function hasDialogAnchor(label: string, anchor: string): boolean {
+  const text = normalizeText(label);
+  const needle = normalizeText(anchor);
+  return needle !== "" && text.includes(needle);
+}
 /** 投票关键词：本模块任何点击目标的文字命中这些词都拒绝 */
 const VOTE_GUARD_PATTERN = /投票|投給|应援投票|應援投票|vote/i;
 
@@ -551,6 +564,17 @@ class DonationStoppedError extends Error {
   constructor() {
     super("已请求停止");
     this.name = "DonationStoppedError";
+  }
+}
+
+/**
+ * 捐赠专区活动已结束（详情页带「已結束」标记）。
+ * 这不是故障：run() 捕获后按正常结束处理（写 notice），避免整条队列被误中断。
+ */
+class DonationEndedError extends Error {
+  constructor() {
+    super("捐赠活动已结束");
+    this.name = "DonationEndedError";
   }
 }
 
@@ -744,6 +768,14 @@ export class DonationSkill {
     } catch (error) {
       if (error instanceof DonationStoppedError || this.deps.isStopped()) {
         result.aborted = true;
+        return result;
+      }
+      // 活动已截止：本轮捐赠跳过即可，不算错误，不能连累后续任务节点
+      if (error instanceof DonationEndedError) {
+        result.notice = "当前捐赠专区活动已结束，本阶段跳过";
+        this.deps.logger.info("skill", result.notice);
+        this.deps.onProgress?.("done", 0, 1, result.notice);
+        await this.returnHomeTopQuietly();
         return result;
       }
       result.errorMessage = error instanceof Error ? error.message : String(error);
@@ -1356,11 +1388,21 @@ export class DonationSkill {
         throw new DonationStoppedError();
       }
       const shot = await this.screenshot();
-      const hits = await this.findTargetText(shot.png, DIALOG_TEXT, { exact: false, minScore: 0.8 });
+      const hits = (
+        await this.findTargetText(shot.png, DIALOG_TEXT, { exact: false, minScore: 0.8 })
+      ).filter((hit) => hasDialogAnchor(hit.text, DIALOG_TEXT));
       if (hits.length > 0) {
         this.deps.logger.info("skill", "不可回收确认弹窗已出现", { text: hits[0]?.text.slice(0, 40) });
         dialogShot = shot;
         break;
+      }
+      // 捐赠专区已截止：贡献按钮点了不会弹窗，别在死页面上耗完 5 轮重试。
+      // 「已結束」通常嵌在「2026.12.31 23:59:59(KST) 已結束」整行里，按包含判断。
+      const ended = (
+        await this.findTargetText(shot.png, ENDED_TEXT, { exact: false, minScore: 0.8 })
+      ).filter((hit) => normalizeText(hit.text).includes(normalizeText(ENDED_TEXT)));
+      if (ended.length > 0) {
+        throw new DonationEndedError();
       }
       // 弹窗没出现，检查是否出现了无关的广告额度提示（不属于本流程）
       for (const blockText of BLOCK_TEXTS) {

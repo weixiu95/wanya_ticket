@@ -116,6 +116,7 @@ function assertVendor(value: unknown): VendorKey {
     "oneplus",
     "realme",
     "meizu",
+    "emulator",
     "other",
   ];
   return allowed.includes(value as VendorKey) ? (value as VendorKey) : "other";
