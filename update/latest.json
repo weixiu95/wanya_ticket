@@ -1,14 +1,14 @@
 {
-  "version": "1.0.21",
-  "url": "https://cnb.cool/wanyaauto.cloud/wanyaAuto/-/releases/download/v1.0.21/wanyaAuto.exe",
-  "sha256": "16549324fd640cc906f49103bbf37d219d07a1d90d4c2c0a08ca502266c8edb8",
-  "size": 124450039,
-  "publishedAt": "2027-01-01T09:44:01.153Z",
-  "notes": "v1.0.21：Meta 广告攻坚（预算放宽+学习跳过位）；残留广告页压屏强关重启；广告卡死不再中断任务队列；捐赠落点修复；模拟器提速",
-  "force": true,
-  "fallbackUrl": "https://github.com/weixiu95/wanya_ticket/releases",
+  "version": "1.0.22",
+  "url": "https://cnb.cool/wanyaauto.cloud/wanyaAuto/-/releases/download/v1.0.22/wanyaAuto.exe",
   "mirrors": [
-    "https://github.com/weixiu95/wanya_ticket/releases/download/v1.0.21/wanyaAuto.exe",
+    "https://github.com/weixiu95/wanya_ticket/releases/download/v1.0.22/wanyaAuto.exe",
     "https://cnb.cool/wanyaauto.cloud/wanyaAuto/-/releases/download/latest/wanyaAuto.exe"
-  ]
+  ],
+  "sha256": "a5637340ae62060ecb71bbce8338cfa434037b67aa86a4edd23c531f88e0f41d",
+  "size": 124454400,
+  "publishedAt": "2027-01-01T23:14:11.535Z",
+  "notes": "v1.0.22：捐赠贡献按钮点错根因修复（点真按钮、按钮形态判截止）；节点波动服务器错误弹窗识别放行队列；捐赠板块投票tab归位",
+  "force": true,
+  "fallbackUrl": "https://github.com/weixiu95/wanya_ticket/releases"
 }
