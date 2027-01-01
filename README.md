@@ -9,7 +9,7 @@
 插上手机，打开程序，日常看广告攒心交给它。
 
 <p>
-  <img alt="version" src="https://img.shields.io/badge/version-1.0.21-ff6b9d" />
+  <img alt="version" src="https://img.shields.io/badge/version-1.0.22-ff6b9d" />
   <img alt="platform" src="https://img.shields.io/badge/platform-Windows-0078D6" />
   <img alt="electron" src="https://img.shields.io/badge/Electron-45-47848F" />
   <img alt="react" src="https://img.shields.io/badge/React-19-61DAFB" />
