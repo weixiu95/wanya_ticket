@@ -279,6 +279,17 @@ export class RouletteSkill {
 
     // ---- 阶段 3：循环抽奖 ----
     let consecutiveFailures = 0;
+    /**
+     * 本轮连败里是否「全是广告卡死（skip）」。
+     * ══ 模拟器实测（2027-01-01 MuMu 第六轮第 4 次）══
+     * 穿山甲连续 3 支网页广告全程点不到关闭，每支烧 ~190 秒后
+     * 处理器都成功重启应用回首页——设备是健康的，只是广告源
+     * 填充异常。旧代码把这种情况报 errorMessage，直接把
+     * 星星广告/捐赠/游戏券/小游戏整条队列打断，属于误伤。
+     * 全是 skip → notice（与「没有更多广告」同级，队列继续）；
+     * 掺了说不清原因的失败 → 维持 errorMessage 硬中断。
+     */
+    let streakAllSkips = true;
 
     /**
      * 轮次推进规则（用户规则 2026-12-22）：
@@ -311,6 +322,7 @@ export class RouletteSkill {
       if (ok === true) {
         // 完整一轮：轮次自然由 result.completed 推进，失败计数清零
         consecutiveFailures = 0;
+        streakAllSkips = true;
         this.result.errorMessage = undefined;
         // 两支广告之间随机停顿，避免机械节奏
         if (this.result.completed < maxSpins && !(await humanPause())) {
@@ -326,6 +338,9 @@ export class RouletteSkill {
        * 避免在坏节点/坏网络上无限打转。
        */
       consecutiveFailures += 1;
+      if (ok !== "skip") {
+        streakAllSkips = false;
+      }
       logger.warn("roulette", "本轮未完成，不计入轮次，重试同一轮", {
         spin,
         outcome: ok === "skip" ? "广告卡死重启" : "本轮失败",
@@ -340,8 +355,13 @@ export class RouletteSkill {
       }
 
       if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-        this.result.errorMessage = `连续 ${consecutiveFailures} 次失败，已停止`;
-        logger.error("roulette", this.result.errorMessage);
+        if (streakAllSkips) {
+          this.result.notice = `连续 ${consecutiveFailures} 支广告卡死（已自动重启恢复），疑似广告源异常，本阶段跳过`;
+          logger.warn("roulette", this.result.notice, { completed: this.result.completed });
+        } else {
+          this.result.errorMessage = `连续 ${consecutiveFailures} 次失败，已停止`;
+          logger.error("roulette", this.result.errorMessage);
+        }
         break;
       }
     }
@@ -1035,7 +1055,11 @@ export class RouletteSkill {
         skipped: this.skippedAds,
       });
       if (this.skippedAds >= 5) {
-        this.result.errorMessage = "连续 5 支广告未能关闭，已停止";
+        /**
+         * 封顶全是「卡死但已自动重启回首页」——设备健康，是广告源填充异常。
+         * 报 notice 让队列继续走下一个任务，不做硬中断（2027-01-01 用户确认）。
+         */
+        this.result.notice = "连续 5 支广告卡死（已自动重启恢复），疑似广告源异常，本阶段跳过";
         return false;
       }
       // 广告处理器重启了应用：等首页渲染完成、清掉启动弹层后再重新进轮盘，
@@ -1117,6 +1141,7 @@ export class RouletteSkill {
     return recoverHome(
       {
         foregroundPackage: () => this.deps.driver.getForegroundPackage(this.deps.serial).catch(() => null),
+        foregroundWindow: () => this.deps.driver.getForegroundWindowDescription(this.deps.serial),
         bringToFront: () => this.deps.driver.bringAppToFront(this.deps.serial, "com.nwz.ichampclient"),
         forceStopForeign: (foreign) => this.deps.driver.forceStopApp(this.deps.serial, foreign),
         restartApp: async () => {

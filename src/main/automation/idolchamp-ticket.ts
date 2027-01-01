@@ -246,7 +246,8 @@ export class GameTicketSkill {
           stalledAds: this.stalledAds,
         });
         if (this.stalledAds >= MAX_STALLED_ADS) {
-          result.errorMessage = `连续 ${MAX_STALLED_ADS} 支广告未能关闭，已停止`;
+          // 同上：广告卡死都已自动重启恢复，属广告源异常，报 notice 不断队列
+          result.notice = `连续 ${MAX_STALLED_ADS} 支广告卡死（已自动重启恢复），疑似广告源异常，本阶段跳过`;
           break;
         }
         // 等首页恢复后重新进小游戏页
@@ -494,6 +495,7 @@ export class GameTicketSkill {
       {
         foregroundPackage: () =>
           this.deps.driver.getForegroundPackage(this.deps.serial).catch(() => null),
+        foregroundWindow: () => this.deps.driver.getForegroundWindowDescription(this.deps.serial),
         bringToFront: () => this.deps.driver.bringAppToFront(this.deps.serial, HOST_PACKAGE),
         forceStopForeign: (foreign) => this.deps.driver.forceStopApp(this.deps.serial, foreign),
         restartApp: async () => {
@@ -595,6 +597,7 @@ export class GameTicketSkill {
       {
         foregroundPackage: () =>
           this.deps.driver.getForegroundPackage(this.deps.serial).catch(() => null),
+        foregroundWindow: () => this.deps.driver.getForegroundWindowDescription(this.deps.serial),
         bringToFront: () => this.deps.driver.bringAppToFront(this.deps.serial, "com.nwz.ichampclient"),
         forceStopForeign: (foreign) => this.deps.driver.forceStopApp(this.deps.serial, foreign),
         restartApp: async () => {

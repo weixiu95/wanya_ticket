@@ -26,6 +26,8 @@
  *    这时按右上角的固定位置点，并且绝不点绿色的「安装」。
  */
 
+import { appendFileSync, existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { UiNode } from "../../shared/api";
 import type { AdbDriver } from "../device/adb";
 import type { Logger } from "../core/logger";
@@ -282,6 +284,19 @@ const TIMING = {
   segmentExtendMs: 45_000,
   /** 多段广告预算顺延次数上限 */
   maxSegmentExtensions: 2,
+  /**
+   * Meta（Facebook AudienceNetwork）多段广告专用顺延上限。
+   *
+   * ══ 模拟器留档取证（2027-01-02 第八轮 9 张卡死截图）══
+   * Meta 激励视频没有 X 关闭按钮，唯一出口是右上角 ▶| 跳过按钮；
+   * 且是「Ad 1 of 2 → Ad 2 of 2 → endcard」的长多段结构，换段
+   * 至少要 3 次点击。旧配额 2 次（硬顶 185 秒）每次都在 endcard
+   * 出现前烧穿，9 支全部白卡到超时重启。
+   * Meta 确认广告放宽为 3 次顺延、总硬顶 230 秒（= 95 + 45×3）。
+   */
+  metaMaxSegmentExtensions: 3,
+  /** Meta 多段广告总预算硬顶（95 + 45×3，三次顺延给满） */
+  metaBudgetCapMs: 230_000,
   /**
    * 「预算跟着 SDK 倒计时走」的收尾余量。
    *
@@ -1127,6 +1142,28 @@ export class AdHandler {
   private failedArrowPoints: Array<{ x: number; y: number; misses: number }> = [];
 
   /**
+   * 本支广告是否出现过 Meta（AudienceNetwork）Activity 窗口。
+   *
+   * Meta 激励视频没有 X 关闭按钮，唯一出口是右上角 ▶| 跳过钮，
+   * 且是「Ad 1 of 2 → Ad 2 of 2 → endcard」长多段结构（2027-01-02
+   * 留档 9 张全部卡在这）。命中后放宽预算顺延配额（见 TIMING）。
+   * 每支广告在 handle() 开头重置。
+   */
+  private metaAdSeen = false;
+
+  /** 控件树确认过的 Meta 右上角跳过/关闭钮位置（dump 失败轮次的学习兜底） */
+  private metaSkipPoint: { x: number; y: number } | null = null;
+
+  /** 上次点学习位置的时间戳（冷却闸，防止对无响应位置高频空点） */
+  private metaSkipTappedAt = 0;
+
+  /** 学习位置累计点击次数（单支广告上限 4） */
+  private metaSkipTaps = 0;
+
+  /** 学习位置点了页面不动的累计次数（3 次作废该位置） */
+  private metaSkipMisses = 0;
+
+  /**
    * 假点黑名单的「同一位置」判定半径——**必须随屏宽缩放**。
    *
    * ══ 换机兼容审计（2026-12-30）══
@@ -1223,7 +1260,13 @@ export class AdHandler {
    * 防止假目标无限续命。
    */
   private extendBudgetForSegment(label: string): void {
-    if (this.segmentExtensions >= TIMING.maxSegmentExtensions || this.deadlineAt === 0) {
+    /**
+     * Meta 多段广告（Ad 1/2 → Ad 2/2 → endcard）换段次数比一般
+     * 多段广告多一次，配额与硬顶同步放宽（2027-01-02 留档取证）。
+     */
+    const maxExt = this.metaAdSeen ? TIMING.metaMaxSegmentExtensions : TIMING.maxSegmentExtensions;
+    const capMs = this.metaAdSeen ? TIMING.metaBudgetCapMs : TIMING.countdownBudgetCapMs;
+    if (this.segmentExtensions >= maxExt || this.deadlineAt === 0) {
       return;
     }
     /**
@@ -1231,12 +1274,13 @@ export class AdHandler {
      * 用户 2026-12-28 改口径：原 180 会把第二次顺延截断成 40 秒，
      * 放宽后两次 45 秒都能给满）。截断逻辑保留——倒计时自适应
      * 路径可能把预算垫得更高，任何路径都撞不到硬顶以上。
+     * Meta 广告改走 metaBudgetCapMs（230 秒 = 95 + 45×3）。
      */
-    const hardCapAt = this.adStartedAt + TIMING.countdownBudgetCapMs - this.sheetPausedMs;
+    const hardCapAt = this.adStartedAt + capMs - this.sheetPausedMs;
     const newDeadline = Math.min(this.deadlineAt + TIMING.segmentExtendMs, hardCapAt);
     const granted = newDeadline - this.deadlineAt;
     if (granted <= 0) {
-      this.deps.logger.info("ad", `预算已到 ${Math.round(TIMING.countdownBudgetCapMs / 1000)} 秒硬顶，不再顺延`, { via: label });
+      this.deps.logger.info("ad", `预算已到 ${Math.round(capMs / 1000)} 秒硬顶，不再顺延`, { via: label });
       return;
     }
     this.segmentExtensions += 1;
@@ -1484,6 +1528,11 @@ export class AdHandler {
     // 每支广告重新计浮层暂停（正常每支广告新建实例，这里兜底防复用残留）
     this.sheetSince = 0;
     this.sheetPausedMs = 0;
+    this.metaAdSeen = false;
+    this.metaSkipPoint = null;
+    this.metaSkipTappedAt = 0;
+    this.metaSkipTaps = 0;
+    this.metaSkipMisses = 0;
     logger.info("ad", "广告开始计时", {
       budgetMs: TIMING.totalTimeoutMs,
       normalMaxMs: TIMING.normalMaxMs,
@@ -1556,6 +1605,17 @@ export class AdHandler {
         });
       }
       const nodes = xml ? parseUiNodes(xml) : [];
+
+      /**
+       * Meta 广告识别：前台窗口命中 AudienceNetwork Activity 就置位，
+       * 后续预算顺延走放宽配额（metaMaxSegmentExtensions / metaBudgetCapMs）。
+       */
+      if (/facebook\.ads|AudienceNetwork/i.test(desc)) {
+        if (!this.metaAdSeen) {
+          logger.info("ad", "识别为 Meta(AudienceNetwork) 广告，放宽多段预算配额");
+        }
+        this.metaAdSeen = true;
+      }
 
       /**
        * 安装浮层不吃广告预算（用户确认的优化）：
@@ -1791,6 +1851,67 @@ export class AdHandler {
   }
 
   /**
+   * 卡死广告留档：判卡死、重启清场之前，趁画面还停在广告上，
+   * 落盘一张截图 + 特征记录（目录内 manifest.jsonl 追加一条索引）。
+   *
+   * 用途：两批「unknown 且控件树全程抓不到」的广告点不掉叉，
+   * 光看日志无法复盘它们长什么样。留档后可离线分析广告形态，
+   * 决定是给模板库补图还是给识别层加规则。
+   *
+   * 失败静默——留档是辅助能力，绝不允许打断广告处理主流程。
+   */
+  private async archiveStalledAd(round: number, notice: string): Promise<void> {
+    try {
+      const dir = join(this.deps.logger.getLogDir(), "stalled-ads");
+      if (!existsSync(dir)) {
+        mkdirSync(dir, { recursive: true });
+      }
+      const shot = await this.deps.driver.screenshot(this.deps.serial).catch(() => null);
+      const desc = await this.deps.driver
+        .getForegroundWindowDescription(this.deps.serial)
+        .catch(() => "");
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+      const pngName = `${stamp}.png`;
+      const meta = {
+        stamp,
+        notice,
+        round,
+        kind: this.detectedKind,
+        stats: this.getStats(),
+        activity: desc.slice(0, 160),
+      };
+      if (shot) {
+        writeFileSync(join(dir, pngName), shot.buffer);
+      }
+      appendFileSync(
+        join(dir, "manifest.jsonl"),
+        JSON.stringify({ ...meta, png: shot ? pngName : null }) + "\n",
+      );
+      /** 目录只保留最近 40 张，防止长期运行无限膨胀 */
+      const pngs = readdirSync(dir).filter((name) => name.endsWith(".png"));
+      if (pngs.length > 40) {
+        const sorted = pngs
+          .map((name) => ({ name, mtime: statSync(join(dir, name)).mtimeMs }))
+          .sort((a, b) => a.mtime - b.mtime);
+        for (const stale of sorted.slice(0, pngs.length - 40)) {
+          try {
+            unlinkSync(join(dir, stale.name));
+          } catch {
+            // 已被其他进程删除，忽略
+          }
+        }
+      }
+      this.deps.logger.info("ad", "卡死广告现场已留档", {
+        file: shot ? join("stalled-ads", pngName) : stamp,
+        kind: this.detectedKind,
+      });
+    } catch (error) {
+      const reason = error instanceof Error ? error.message.slice(0, 80) : "";
+      this.deps.logger.debug("ad", "卡死广告留档失败（忽略）", { reason });
+    }
+  }
+
+  /**
    * 判定广告卡死后的统一收尾：标注原因 → 重启应用 → 返回 skipped。
    *
    * 上层看到 skipped 会重新走任务流程（回首页 → 重新进入口 → 再看一条），
@@ -1805,6 +1926,7 @@ export class AdHandler {
       ...this.getStats(),
     });
     this.deps.onStatus?.(notice);
+    await this.archiveStalledAd(round, notice);
     /**
      * 重启应用之前先按一次返回键（每支广告限 1 次）。
      *
@@ -2212,6 +2334,19 @@ export class AdHandler {
 
     const treeUsable = !webview || Boolean(closeNode);
     if (treeUsable && closeNode) {
+      /**
+       * Meta 广告：把控件树确认过的右上角关闭/跳过钮位置记下来。
+       * dump 失败的轮次（Meta 视频播放期受保护内容抓不到树）就用这个
+       * 学习位置直接点，不必三层识别全瞎干等（2027-01-02 留档取证）。
+       * 只记画面上部的按钮，底部弹窗按钮不算。
+       */
+      if (this.metaAdSeen) {
+        const c = nodeCenter(closeNode);
+        const h = this.screen?.height ?? 0;
+        if (h === 0 || c.y < h * 0.25) {
+          this.metaSkipPoint = { x: c.x, y: c.y };
+        }
+      }
       const tapped = await this.tapNode(closeNode, "控件树关闭");
       if (tapped === "acted") {
         /**
@@ -2353,6 +2488,50 @@ export class AdHandler {
    *   8. 交视觉大模型；
    *   9. 都没有 → 按未知广告处理。
    */
+  /**
+   * Meta 广告：点控件树确认过的右上角跳过钮学习位置。
+   *
+   * 触发时机是截图层入口——即本轮 dump 失败或控件树没给出可点节点时。
+   * 三道闸：单支广告最多 4 次、两次点击间隔 ≥4 秒、连续 3 次点了
+   * 页面不动就作废该位置（视频没播完时点了本来就没反应，不能一次
+   * 无反应就定罪，见 failedArrowPoints 的同款教训）。
+   */
+  private async tryMetaLearnedSkip(): Promise<
+    "closed" | "acted" | "wait" | "skipped" | "aborted" | null
+  > {
+    const p = this.metaSkipPoint;
+    if (!p) {
+      return null;
+    }
+    if (this.metaSkipTaps >= 4 || this.metaSkipMisses >= 3) {
+      if (this.metaSkipMisses >= 3) {
+        this.metaSkipPoint = null;
+        this.deps.logger.info("ad", "Meta 学习位置连点 3 次无反应，作废", { x: p.x, y: p.y });
+      }
+      return null;
+    }
+    if (Date.now() - this.metaSkipTappedAt < 4_000 || this.outOfBudget()) {
+      return null;
+    }
+    this.metaSkipTaps += 1;
+    this.metaSkipTappedAt = Date.now();
+    this.deps.logger.info("ad", "点 Meta 学习跳过位置（dump 失败轮次兜底）", {
+      x: p.x,
+      y: p.y,
+      taps: this.metaSkipTaps,
+    });
+    const tapped = await this.tapChecked(p.x, p.y, true, "Meta跳过", "close");
+    if (tapped === "same") {
+      this.metaSkipMisses += 1;
+      return "wait";
+    }
+    if (tapped === "acted") {
+      this.extendBudgetForSegment("Meta跳过");
+      // 页面变了 = 进入下一段/endcard，位置可能移动，保留但允许再观察
+    }
+    return tapped === "aborted" ? "aborted" : tapped;
+  }
+
   private async lookAtCorners(
     nodes: UiNode[],
     elapsedMs: number,
@@ -2363,6 +2542,19 @@ export class AdHandler {
     let image = await this.grabImage();
     if (!image) {
       return "wait";
+    }
+
+    /**
+     * Meta 广告的学习位置兜底（2027-01-02 留档取证）：
+     * Meta 激励视频播放期 uiautomator 抓不到控件树（受保护内容），
+     * 而它的跳过钮在树可读的轮次已被控件树确认过位置。
+     * dump 失败的轮次直接点这个学习位置，不再走三层识别干等。
+     */
+    if (this.metaAdSeen && this.metaSkipPoint) {
+      const learned = await this.tryMetaLearnedSkip();
+      if (learned) {
+        return learned;
+      }
     }
 
     /**
@@ -2407,7 +2599,10 @@ export class AdHandler {
      * 搜索失败不该吃掉点击配额。
      */
     const playReadyEarly = Date.now() - this.playTappedAt > 5_000;
-    const earlyPlayPoint = playReadyEarly ? this.locatePlay(image) : null;
+    /** Meta 广告里像素找 Play 会把它 endcard 的蓝色「查看详情」大按钮
+     * 误认成 INSTALL 条（点下去跳落地页），一律禁用（2027-01-02 留档） */
+    const earlyPlayPoint =
+      playReadyEarly && !this.metaAdSeen ? this.locatePlay(image) : null;
     let seenPlayEarly =
       earlyPlayPoint && !this.playTapDoomed(earlyPlayPoint.x, earlyPlayPoint.y)
         ? earlyPlayPoint
@@ -2496,7 +2691,13 @@ export class AdHandler {
       Date.now() - this.playTappedAt > 8_000 &&
       (hit === "none" || hit === "countdown")
     ) {
-      if (this.topCloseVisible(image)) {
+      if (this.metaAdSeen) {
+        /**
+         * Meta 广告不点中央唤醒（endcard 整屏跳转区，点了只会误跳落地页），
+         * 消费掉标记放行进形状层/学习位置路径。
+         */
+        this.wakeAfterCountdown = false;
+      } else if (this.topCloseVisible(image)) {
         this.deps.logger.info("ad", "这一帧上部有可见的关闭叉，不唤醒 Play，直接去点叉");
         skipToGlyphs = true;
         /**
@@ -2581,10 +2782,24 @@ export class AdHandler {
      * 镜像对判据拿不到右叉，形同虚设，左叉被当真叉点了个空。
      * 改为：镜像对判定在贴角闸**之前**做，整对先作废再筛贴角。
      */
+    /**
+     * ══ 第9轮 b 实测（2027-01-01 16:39 星星广告第 6 支，Meta Binance）══
+     * Meta 右上角 ▶| 跳过钮被形状层连续两轮打成 0.67 分（双三角
+     * 与 X 只有几分相似），差 0.03 卡在 0.7 及格线下被弃；模型每轮
+     * 指 (908,289) 又偏离真钮 ~120px，点了误判「换段」顺延预算，
+     * 230 秒硬顶烧光才重启清场。Meta 的唯一出口就是右上角那颗，
+     * 位置固定、误报源少：已识别为 Meta 时，右上角候选及格线放到
+     * 0.6，其余区域维持 0.7 / 底部 0.85 不变。
+     */
     const scoredCloses = glyphs.filter(
       (g) =>
         g.kind === "close" &&
-        g.score >= (g.y >= image.height * 0.78 ? 0.85 : 0.7) &&
+        g.score >=
+          (g.y >= image.height * 0.78
+            ? 0.85
+            : this.metaAdSeen && g.x >= image.width * 0.6 && g.y <= image.height * 0.25
+              ? 0.6
+              : 0.7) &&
         !this.closeAlreadyFailed(g.x, g.y),
     );
     /**
@@ -2638,7 +2853,7 @@ export class AdHandler {
 
     // 顶部已经能看到 Google Play / INSTALL 时，先走它。底部那个假叉不能挡住。
     const playReady = Date.now() - this.playTappedAt > 5_000;
-    const seenPlay = playReady ? this.locatePlay(image) : null;
+    const seenPlay = playReady && !this.metaAdSeen ? this.locatePlay(image) : null;
     const topClose =
       (hit && hit !== "none" && hit.kind === "close" && hit.y < image.height * 0.28) ||
       (glyphClose && glyphClose.y < image.height * 0.28);
@@ -2678,7 +2893,7 @@ export class AdHandler {
       return this.flashPlay(image, seenPlay);
     }
 
-    if (hit && hit !== "none" && hit.kind === "play") {
+    if (hit && hit !== "none" && hit.kind === "play" && !this.metaAdSeen) {
       return this.flashPlay(image, { x: hit.x, y: hit.y });
     }
 
@@ -2766,9 +2981,13 @@ export class AdHandler {
     /**
      * 进度条中途停住：规则文档明确要求「再次点击屏幕才继续」。
      * 判据是连续多帧画面几乎不变，且当下没有任何关闭入口。
+     *
+     * Meta 广告跳过此路（2027-01-02 留档）：它的 endcard 整屏都是
+     * 跳转区（蓝色「查看详情」大按钮），点屏幕中央唤不出任何东西，
+     * 只会误点广告链接跳出应用。
      */
     const stalled = this.frameStalled(image);
-    if (stalled && this.stalledTaps < 3 && elapsedMs > TIMING.warmupMs) {
+    if (stalled && this.stalledTaps < 3 && elapsedMs > TIMING.warmupMs && !this.metaAdSeen) {
       this.stalledTaps += 1;
       const screen = this.screen ?? { width: image.width, height: image.height };
       this.deps.logger.info("ad", "画面连续多帧没变，点一下屏幕推动进度条", {
@@ -2794,11 +3013,17 @@ export class AdHandler {
     // 广告 60 秒后停止唤醒，放行到收尾按「未知广告」判；
     // 见过倒计时的（sawCountdown）是明确在播的正常广告，
     // 唤醒照常，最终按「超时卡住」判（ad-budget 既有契约）。
+    /**
+     * Meta 广告不走「点屏幕中央唤 Google Play」（2027-01-02 留档）：
+     * Meta endcard 整屏都是跳转区（蓝色「查看详情」大按钮），中央点击
+     * 只会误跳广告落地页；且 Meta 广告里根本没有 Play 徽标可唤。
+     */
     if (
       elapsedMs >= TIMING.revealPlayAtMs &&
       this.revealCycles < 5 &&
       this.playSearchFails < 3 &&
       playReady &&
+      !this.metaAdSeen &&
       (this.sawCountdown || elapsedMs < TIMING.unknownAdGiveUpMs)
     ) {
       return this.flashPlay(image, null);

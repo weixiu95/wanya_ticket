@@ -291,4 +291,67 @@ test("轮盘挑选：两个簇时仍要求有居中的候选", () => {
   assert.equal(picked, null);
 });
 
+test("重启恢复：残留广告页压屏直接强启，不烧蒙层和错误弹窗配额", async () => {
+  let clock = 0;
+  let adOnScreen = true;
+  let restarts = 0;
+  let taps = 0;
+  const result = await recoverHome(
+    {
+      foregroundPackage: async () => "com.nwz.ichampclient",
+      foregroundWindow: async () =>
+        adOnScreen
+          ? "Window{u0 com.nwz.ichampclient/com.bytedance.sdk.openadsdk.activity.TTRewardWebActivity}"
+          : "Window{u0 com.nwz.ichampclient/com.nwz.ichampclient.ui.xml.main.MainActivity}",
+      restartApp: async () => {
+        restarts += 1;
+        adOnScreen = false;
+      },
+      screenshot: async () => homeShot(!adOnScreen),
+      humanTap: async () => {
+        taps += 1;
+        return true;
+      },
+      humanPause: async (ms?: number) => {
+        clock += ms ?? 800;
+        return true;
+      },
+      isStopped: () => false,
+      logger: silentLogger,
+      now: () => clock,
+      maxWaitMs: 30_000,
+    },
+  );
+  assert.equal(result, "ok");
+  assert.equal(restarts, 1, "应强启一次清掉广告页");
+  assert.equal(taps, 0, "广告页上不该浪费蒙层点击");
+});
+
+test("重启恢复：MainActivity 窗口不误触发广告重启", async () => {
+  let clock = 0;
+  let restarts = 0;
+  const result = await recoverHome(
+    {
+      foregroundPackage: async () => "com.nwz.ichampclient",
+      foregroundWindow: async () =>
+        "Window{u0 com.nwz.ichampclient/com.nwz.ichampclient.ui.xml.main.MainActivity}",
+      restartApp: async () => {
+        restarts += 1;
+      },
+      screenshot: async () => homeShot(true),
+      humanTap: async () => true,
+      humanPause: async (ms?: number) => {
+        clock += ms ?? 800;
+        return true;
+      },
+      isStopped: () => false,
+      logger: silentLogger,
+      now: () => clock,
+      maxWaitMs: 30_000,
+    },
+  );
+  assert.equal(result, "ok");
+  assert.equal(restarts, 0);
+});
+
 void suite.run();

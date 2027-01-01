@@ -1117,44 +1117,91 @@ export class DonationSkill {
   /** 点击「明星捐赠」下面的第一张专区卡片，进入详情页 */
   private async stageOpenFirstCard(): Promise<void> {
     this.deps.onProgress?.("open", 0, 1, "打开第一个捐赠专区");
-    const shot = await this.screenshot();
-    const res = await this.semanticCenter(
-      shot.png,
-      "「明星捐贈」标题下方第一张卡片是粉色的矩形封面卡片（封面图下方带标题和已募得星数）",
-    );
-    if (!res) {
-      throw new Error("未能在画面中定位到明星捐赠板块的第一个卡片");
-    }
 
-    // 有包围框时点封面图区域（框高 42% 处），避开卡片底部「已募得」文字行
-    let cx = res.cx;
-    let cy = res.cy;
-    if (res.box && res.box[3] - res.box[1] > 80) {
-      cx = (res.box[0] + res.box[2]) / 2;
-      cy = res.box[1] + (res.box[3] - res.box[1]) * 0.42;
-    }
-    const clickX = (cx / 1000) * this.screenWidth;
-    const clickY = (cy / 1000) * this.screenHeight;
-    this.deps.logger.info("skill", "卡片点击点", { x: Math.round(clickX), y: Math.round(clickY), title: res.title });
-    await this.tapPoint(clickX, clickY, "open-earn-entry", "第一个捐赠卡片");
-    await this.wait(1500);
-
-    // 校验已进入详情页：详情页独有的「贊助者排名 / 貢獻者」
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    /**
+     * 卡片封面缩略图本身是视频入口：点在封面上会进 YoutubeDetailActivity
+     * 播放视频而不是捐赠详情页（2027-01-01 模拟器实测，语义模型给的框
+     * 42%/82% 分别落在封面视频和卡片下方空白）。可靠落点是封面下方的
+     * 标题行：用每张卡片都有的「已募得」行做锚点，点它上方 30（归一化）
+     * 处即标题行，实测直达 StarnanumDetailActivity（捐赠详情页）。
+     * 锚点找不到时才退回语义定位点封面 42%；误入视频页则返回重试。
+     */
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
       if (this.deps.isStopped()) {
         throw new DonationStoppedError();
       }
-      const current = await this.screenshot();
-      const ranking = await this.findTargetText(current.png, "贊助者排名", { exact: true });
-      const contributors =
-        ranking.length > 0 ? ranking : await this.findTargetText(current.png, "貢獻者", { exact: true });
-      if (contributors.length > 0) {
-        this.deps.logger.info("skill", "已进入捐赠详情页");
-        return;
+      const shot = await this.screenshot();
+      let cx = 0;
+      let cy = 0;
+      let via = "";
+      const raised = (await this.findTargetText(shot.png, "已募得", { exact: false, useUi: "skip" }))[0];
+      if (raised) {
+        cx = (raised.box[0] + raised.box[2]) / 2;
+        cy = Math.max(0, raised.box[1] - 50);
+        via = "已募得锚点上方标题行";
+      } else {
+        const res = await this.semanticCenter(
+          shot.png,
+          "「明星捐贈」标题下方第一张卡片是粉色的矩形封面卡片（封面图下方带标题和已募得星数）",
+        );
+        if (!res) {
+          throw new Error("未能在画面中定位到明星捐赠板块的第一个卡片");
+        }
+        cx = res.cx;
+        cy = res.cy;
+        if (res.box && res.box[3] - res.box[1] > 80) {
+          cx = (res.box[0] + res.box[2]) / 2;
+          cy = res.box[1] + (res.box[3] - res.box[1]) * 0.42;
+        }
+        via = "语义定位封面";
       }
-      await this.wait(1000);
+      const clickX = (cx / 1000) * this.screenWidth;
+      const clickY = (cy / 1000) * this.screenHeight;
+      this.deps.logger.info("skill", "卡片点击点", {
+        x: Math.round(clickX),
+        y: Math.round(clickY),
+        via,
+        attempt,
+      });
+      await this.tapPoint(clickX, clickY, "open-earn-entry", "第一个捐赠卡片");
+      await this.wait(1500);
+
+      // 校验已进入详情页。先查前台窗口名（快）：详情页 Activity 直接算进入，
+      // 误入视频页立刻返回重试，不用白烧视觉校验
+      let enteredVideo = false;
+      for (let check = 0; check < 3; check += 1) {
+        if (this.deps.isStopped()) {
+          throw new DonationStoppedError();
+        }
+        const desc = await this.deps.driver
+          .getForegroundWindowDescription(this.deps.serial)
+          .catch(() => "");
+        if (/StarnanumDetailActivity/i.test(desc)) {
+          this.deps.logger.info("skill", "已进入捐赠详情页", { attempt });
+          return;
+        }
+        if (/YoutubeDetailActivity/i.test(desc)) {
+          enteredVideo = true;
+          break;
+        }
+        const current = await this.screenshot();
+        const ranking = await this.findTargetText(current.png, "贊助者排名", { exact: true });
+        const contributors =
+          ranking.length > 0 ? ranking : await this.findTargetText(current.png, "貢獻者", { exact: true });
+        if (contributors.length > 0) {
+          this.deps.logger.info("skill", "已进入捐赠详情页");
+          return;
+        }
+        await this.wait(1000);
+      }
+      if (enteredVideo && attempt < 3) {
+        this.deps.logger.warn("skill", "误点卡片封面视频，返回后重试", { attempt });
+        await this.act("返回键（退出视频页）", () => this.deps.driver.back(this.deps.serial));
+        await this.wait(1500);
+        continue;
+      }
+      throw new Error("点击卡片后未进入详情页");
     }
-    throw new Error("点击卡片后未进入详情页");
   }
 
   /* ------------------------------ 步骤 3 ------------------------------ */

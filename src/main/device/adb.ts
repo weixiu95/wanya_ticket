@@ -407,6 +407,10 @@ export class AdbDriver {
       nemuSvc,
     });
 
+    if (emulatorName) {
+      this.tuneEmulatorSpeed(serial);
+    }
+
     return {
       width,
       height,
@@ -422,6 +426,35 @@ export class AdbDriver {
       emulatorName: emulatorName ?? "",
       androidId: normalizeAndroidId(androidId),
     };
+  }
+
+  /** 已提速过的模拟器：进程内一次即可，settings 本身是设备级持久化 */
+  private readonly speedTuned = new Set<string>();
+
+  /**
+   * 模拟器提速：关闭三档系统动画。
+   *
+   * ══ 实测（2027-01-01，MuMu 12）══
+   * 首页轮播/转场动画让 uiautomator 拿不到 idle，dump 单次 ~12s；
+   * 动画归零后同一页面 ~2.4s，是真机流畅度的主要差距来源之一。
+   * 动画 settings 是设备级持久化，写一次长期有效；失败静默忽略
+   * （个别 ROM 禁写），不影响主流程。真机不走这里，保持原样。
+   */
+  private tuneEmulatorSpeed(serial: string): void {
+    if (this.speedTuned.has(serial)) {
+      return;
+    }
+    this.speedTuned.add(serial);
+    const keys = ["window_animation_scale", "transition_animation_scale", "animator_duration_scale"];
+    for (const key of keys) {
+      this.exec(
+        ["-s", serial, "shell", "settings", "put", "global", key, "0"],
+        { timeout: ADB_DEFAULT_TIMEOUT_MS },
+      ).catch(() => {
+        // 禁写或掉线：撤销标记，下轮 spec 刷新时再试一次
+        this.speedTuned.delete(serial);
+      });
+    }
   }
 
   /**

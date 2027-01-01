@@ -32,7 +32,7 @@ import { hanTest } from "../text/han";
  * `com.facebook.ads.*`，此前未收录。补 `facebook\.ads` / `AudienceNetwork`。
  */
 export const AD_ACTIVITY_PATTERN =
-  /AppLovin|FullscreenActivity|FullScreenWebViewDisplay|unity3d\.ads|Inneractive|Fyber|AdActivity|Interstitial|RewardedVideo|AdPlayer|bigo|CompanionAd|Pangle|TTFullScreen|MTG|IronSource|Vungle|Chartboost|AdColony|Tapjoy|Mintegral|mbridge|MBReward|facebook\.ads|AudienceNetwork/i;
+  /AppLovin|FullscreenActivity|FullScreenWebViewDisplay|unity3d\.ads|Inneractive|Fyber|AdActivity|Interstitial|RewardedVideo|AdPlayer|bigo|CompanionAd|Pangle|TTFullScreen|openadsdk|TTReward|MTG|IronSource|Vungle|Chartboost|AdColony|Tapjoy|Mintegral|mbridge|MBReward|facebook\.ads|AudienceNetwork/i;
 
 /** 倒计时还在时不能点跳过。只认角落里的短数字，例如 3、12、3s */
 const COUNTDOWN_TEXT = /^\d{1,3}\s*s?$/i;

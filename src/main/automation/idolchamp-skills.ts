@@ -713,8 +713,13 @@ export class StarAdSkill {
         stalledAds += 1;
         logger.warn("skill", "这支星星广告卡死，处理器已重启应用", { round, stalledAds });
         if (stalledAds >= MAX_STALLED_ADS) {
-          result.errorMessage = `连续 ${MAX_STALLED_ADS} 支广告未能关闭，已停止`;
-          logger.warn("skill", result.errorMessage, { round });
+          /**
+           * 封顶全是「卡死但处理器已自动重启回商店页」——设备健康，
+           * 是广告源填充异常。报 notice 让队列继续走下一个任务，
+           * 不做硬中断（2027-01-01 用户确认）。
+           */
+          result.notice = `连续 ${MAX_STALLED_ADS} 支广告卡死（已自动重启恢复），疑似广告源异常，本阶段跳过`;
+          logger.warn("skill", result.notice, { round });
           break;
         }
         /**
@@ -734,6 +739,7 @@ export class StarAdSkill {
         const recovered = await recoverHome(
           {
             foregroundPackage: () => this.deps.driver.getForegroundPackage(this.deps.serial).catch(() => null),
+            foregroundWindow: () => this.deps.driver.getForegroundWindowDescription(this.deps.serial),
             bringToFront: () => this.deps.driver.bringAppToFront(this.deps.serial, HOST_PACKAGE),
             forceStopForeign: (foreign) => this.deps.driver.forceStopApp(this.deps.serial, foreign),
             restartApp: async () => {
@@ -1165,6 +1171,7 @@ export class StarAdSkill {
     const recovered = await recoverHome(
       {
         foregroundPackage: () => this.deps.driver.getForegroundPackage(this.deps.serial).catch(() => null),
+        foregroundWindow: () => this.deps.driver.getForegroundWindowDescription(this.deps.serial),
         bringToFront: () => this.deps.driver.bringAppToFront(this.deps.serial, HOST_PACKAGE),
         forceStopForeign: (foreign) => this.deps.driver.forceStopApp(this.deps.serial, foreign),
         restartApp: async () => {

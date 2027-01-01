@@ -127,6 +127,11 @@ export class Logger {
   /** 是否输出到控制台（开发态开启）。管道断裂后自动关闭，避免 EPIPE 死循环 */
   private echoToConsole: boolean;
 
+  /** 日志目录绝对路径（供留档等子系统落盘用） */
+  getLogDir(): string {
+    return this.logDir;
+  }
+
   constructor(logDir: string, echoToConsole = false) {
     this.logDir = logDir;
     this.echoToConsole = echoToConsole;

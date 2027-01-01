@@ -1052,6 +1052,7 @@ export class MatchCardsSkill {
       await recoverHome(
         {
           foregroundPackage: () => driver.getForegroundPackage(serial).catch(() => null),
+          foregroundWindow: () => driver.getForegroundWindowDescription(serial),
           bringToFront: () => driver.bringAppToFront(serial, HOST_PACKAGE),
           forceStopForeign: (foreign) => driver.forceStopApp(serial, foreign),
           restartApp: async () => {

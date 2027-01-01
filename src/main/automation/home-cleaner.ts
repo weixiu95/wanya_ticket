@@ -15,6 +15,7 @@ import type { Logger } from "../core/logger";
 import type { TapPurpose } from "../safety/vote-guard";
 import { parseUiTree } from "../device/ui-parser";
 import { decodePngRgba } from "./play-badge";
+import { AD_ACTIVITY_PATTERN } from "./ad-layers";
 
 /**
  * 首页任务图标的像素定位参数。
@@ -376,6 +377,20 @@ export interface RecoverHomeDeps extends HomeCleanDeps {
   /** 当前前台包名，用于确认冷启动后应用是否已回到前台 */
   foregroundPackage: () => Promise<string | null>;
   /**
+   * 当前前台窗口完整描述（含 Activity 名），可选。
+   * ══ 模拟器实测（2027-01-01 MuMu 轮盘第 2 支）══
+   * 上一支广告退出时穿山甲 TTRewardWebActivity 残留压屏。它的宿主
+   * 包名就是 IdolChamp，foregroundPackage 判「应用已回前台」成立，
+   * 但首页根本没在显示：点 12 次蒙层图标始终 0 个。更糟的是
+   * blobs=0 触发了「挂死在错误弹窗」分支 —— restartApp 只
+   * force-stop IdolChamp 自己，杀完重启广告页原样还在，
+   * 两轮冷启动把窗口全烧光，任务带着 errorMessage 中断。
+   * 提供该回调后，检测到窗口命中 AD_ACTIVITY_PATTERN 就绕开
+   * 无效蒙层，直接强关重启（force-stop 能连带杀掉广告页），
+   * 且独立计数、不占用错误弹窗的 2 次配额。
+   */
+  foregroundWindow?: () => Promise<string>;
+  /**
    * 发现前台又离开了目标应用（如跳进应用市场）时重新把它拉回前台。
    * 可选；不提供时只等待不补救。
    */
@@ -452,6 +467,8 @@ export async function recoverHome(
    * 用户规则：这种页面直接强关 app 再重启。冷启动兜底最多 2 次。
    */
   let coldStartTries = 0;
+  /** 残留广告页压屏的强启计数（独立于错误弹窗配额，见 foregroundWindow 注释） */
+  let adRestartTries = 0;
 
   for (;;) {
     if (deps.isStopped()) {
@@ -469,6 +486,39 @@ export async function recoverHome(
       if (!sawApp) {
         sawApp = true;
         logger.info("home", "应用已回到前台，检查首页是否加载完成");
+      }
+      /**
+       * 残留广告页顶着宿主包名压屏（MuMu 2027-01-01 实测的坑）：
+       * 首页根本没在显示，蒙层白点、restartApp 配额白烧。
+       * 直接强关重启（force-stop 连广告页一起杀），独立计数。
+       */
+      if (deps.foregroundWindow && deps.restartApp && adRestartTries < 2) {
+        const desc = await deps.foregroundWindow().catch(() => "");
+        if (desc && AD_ACTIVITY_PATTERN.test(desc)) {
+          adRestartTries += 1;
+          logger.warn("home", "前台压着残留广告页（宿主包名相同），强制关闭应用再重启", {
+            try: adRestartTries,
+            window: desc.slice(-80),
+            elapsedMs: elapsed,
+          });
+          options.onStatus?.("检测到残留广告页，正在强制关闭应用再重启");
+          try {
+            await deps.restartApp();
+          } catch (error) {
+            logger.warn("home", "残留广告页重启失败", {
+              reason: error instanceof Error ? error.message.slice(0, 80) : String(error),
+            });
+          }
+          startedAt = now();
+          taps = 0;
+          sawApp = false;
+          stableSince = null;
+          lastTapAt = -10_000;
+          if (!(await deps.humanPause(3_500))) {
+            return "aborted";
+          }
+          continue;
+        }
       }
       let shot: Buffer | null = null;
       try {
