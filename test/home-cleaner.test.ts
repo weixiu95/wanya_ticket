@@ -354,4 +354,124 @@ test("重启恢复：MainActivity 窗口不误触发广告重启", async () => {
   assert.equal(restarts, 0);
 });
 
+/* ---------------- 「抱歉，发生了错误」弹窗（节点/网络异常） ---------------- */
+
+/** 拼一段含错误弹窗的 uiautomator XML（带再试一次按钮） */
+function errorDialogXml(withButton = true): string {
+  const button = withButton
+    ? '<node text="再试一次" clickable="true" bounds="[620,1030][920,1150]" />'
+    : "";
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node text="抱歉，发生了错误。请再试一次。" clickable="false" bounds="[180,800][900,980]" />
+  ${button}
+</hierarchy>`;
+}
+
+test("重启恢复：错误弹窗第一帧点「再试一次」，节点恢复后正常收尾", async () => {
+  let clock = 0;
+  let dialogOnScreen = true;
+  const taps: Array<{ x: number; y: number }> = [];
+  let restarts = 0;
+  const result = await recoverHome(
+    {
+      foregroundPackage: async () => "com.nwz.ichampclient",
+      foregroundWindow: async () =>
+        "Window{u0 com.nwz.ichampclient/com.nwz.ichampclient.ui.xml.main.MainActivity}",
+      restartApp: async () => {
+        restarts += 1;
+      },
+      dumpUiXml: async () => (dialogOnScreen ? errorDialogXml() : ""),
+      screenshot: async () => homeShot(!dialogOnScreen),
+      humanTap: async (x, y) => {
+        taps.push({ x, y });
+        dialogOnScreen = false; // 点「再试一次」后节点恢复，弹窗消失
+        return true;
+      },
+      humanPause: async (ms?: number) => {
+        clock += ms ?? 800;
+        return true;
+      },
+      isStopped: () => false,
+      logger: silentLogger,
+      now: () => clock,
+      maxWaitMs: 30_000,
+    },
+  );
+  assert.equal(result, "ok");
+  assert.equal(restarts, 0, "一次重试就恢复，不该动用冷启动");
+  assert.equal(taps.length, 1);
+  assert.deepEqual(taps[0], { x: 770, y: 1090 }, "点的是再试一次按钮中心");
+});
+
+test("重启恢复：错误弹窗连续两帧 → 立刻冷启动，不等 14 秒+4 次盲点启发式", async () => {
+  let clock = 0;
+  let restarts = 0;
+  let restartAt = -1;
+  let retryTaps = 0;
+  let blindTaps = 0;
+  /** 弹窗在第一次冷启动后消失 */
+  let dialogGone = false;
+  const result = await recoverHome(
+    {
+      foregroundPackage: async () => "com.nwz.ichampclient",
+      foregroundWindow: async () =>
+        "Window{u0 com.nwz.ichampclient/com.nwz.ichampclient.ui.xml.main.MainActivity}",
+      restartApp: async () => {
+        restarts += 1;
+        restartAt = clock;
+        dialogGone = true;
+      },
+      dumpUiXml: async () => (dialogGone ? "" : errorDialogXml()),
+      screenshot: async () => homeShot(dialogGone),
+      humanTap: async (x, y) => {
+        if (x === 770 && y === 1090) {
+          retryTaps += 1; // 点的是「再试一次」按钮
+        } else {
+          blindTaps += 1; // 顶部蒙层盲点
+        }
+        return true;
+      },
+      humanPause: async (ms?: number) => {
+        clock += ms ?? 800;
+        return true;
+      },
+      isStopped: () => false,
+      logger: silentLogger,
+      now: () => clock,
+      maxWaitMs: 60_000,
+    },
+  );
+  assert.equal(result, "ok");
+  assert.equal(retryTaps, 1, "第一帧只点一次再试一次");
+  assert.ok(restarts >= 1, "第二帧仍在时应立刻冷启动");
+  /** 旧启发式要 14 秒+4 次盲点才定罪；新逻辑 ~9 秒内冷启动，盲点≤2 */
+  assert.ok(blindTaps <= 2, `不该走满 4 次蒙层盲点，实际 ${blindTaps} 次`);
+  assert.ok(restartAt >= 0 && restartAt < 14_000, `冷启动不该等到 14 秒启发式，实际 ${restartAt}ms`);
+});
+
+test("任务起点：首页挂着错误弹窗时 cleanHome 点再试一次后恢复", async () => {
+  let dialogOnScreen = true;
+  const taps: Array<{ x: number; y: number }> = [];
+  const result = await cleanHome(
+    {
+      screenshot: async () => homeShot(!dialogOnScreen),
+      humanTap: async (x, y) => {
+        taps.push({ x, y });
+        dialogOnScreen = false;
+        return true;
+      },
+      humanPause: async () => true,
+      isStopped: () => false,
+      logger: silentLogger,
+      dumpUiXml: async () => (dialogOnScreen ? errorDialogXml() : ""),
+    },
+    // 蒙层盲点先禁用：直接考察 dumpUiXml 兜底段的错误弹窗识别
+    { maxTaps: 0 },
+  );
+  assert.equal(result.clean, true);
+  assert.equal(taps.length, 1, "只点再试一次按钮，不烧蒙层盲点");
+  assert.deepEqual(taps[0], { x: 770, y: 1090 });
+});
+
 void suite.run();

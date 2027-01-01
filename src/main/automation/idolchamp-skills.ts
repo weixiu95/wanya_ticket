@@ -43,6 +43,7 @@ import {
   isAdActivityDescription,
   NO_ADS_ERROR_MESSAGE,
   NO_ADS_RETRY_FAILED_MESSAGE,
+  APP_ERROR_RETRY_FAILED_MESSAGE,
   waitForAdStartWithRetry,
   type AdEntryScreen,
 } from "./ad-entry";
@@ -603,7 +604,13 @@ export class StarAdSkill {
         enteredAd = false;
       }
 
-      let adEntry: "ad" | "no-ads" | "timeout" | "exhausted" | "aborted" = enteredAd ? "ad" : "timeout";
+      let adEntry:
+        | "ad"
+        | "no-ads"
+        | "timeout"
+        | "exhausted"
+        | "server-error"
+        | "aborted" = enteredAd ? "ad" : "timeout";
       /** 入口靠视觉连续确认（Activity 名单没命中）时传给 AdHandler 复核 */
       let adViaVision = false;
       if (!enteredAd) {
@@ -656,6 +663,17 @@ export class StarAdSkill {
 
       if (adEntry === "aborted") {
         result.aborted = true;
+        break;
+      }
+      /**
+       * 节点/网络异常（TLS 失败、502）：设备与应用都健康，是出口链路问题。
+       * 与广告源异常同语义——报 notice 放行队列走下一个节点，
+       * 不做 errorMessage 硬中断（2027-01-02 用户确认：等几百秒没意义）。
+       */
+      if (adEntry === "server-error") {
+        logger.warn("skill", "应用报服务器错误，星星广告本阶段跳过", { round });
+        result.notice = APP_ERROR_RETRY_FAILED_MESSAGE;
+        this.deps.onProgress?.("spin", round, maxRounds, result.notice);
         break;
       }
       if (adEntry !== "ad") {
@@ -752,6 +770,7 @@ export class StarAdSkill {
             humanPause,
             isStopped,
             logger,
+            dumpUiXml: this.deps.dumpUiXml,
           },
           { onStatus: (message) => this.deps.onProgress?.("prepare", round, maxRounds, message) },
         );
@@ -1184,6 +1203,7 @@ export class StarAdSkill {
         humanPause,
         isStopped,
         logger,
+        dumpUiXml: this.deps.dumpUiXml,
       },
       { onStatus: (message) => this.deps.onProgress?.("prepare", 0, 0, message) },
     );

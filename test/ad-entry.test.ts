@@ -478,4 +478,96 @@ test("quotaExhausted 答 false：梯度照旧走完（钩子不改变既有行�
   assert.equal(retryCalls, AD_INSUFFICIENT_WAITS_MS.length);
 });
 
+/* ---------------- 服务器错误弹窗（TLS 握手失败 / 502） ---------------- */
+
+test("「抱歉，发生了错误。请再试一次」识别为 error 并带再试一次按钮", () => {
+  const hint = readAdEntryHint([
+    node("抱歉，发生了错误。请再试一次。"),
+    node("再试一次", 620, 1030, 300, 120),
+    node("取消", 260, 1030, 300, 120),
+  ]);
+  assert.ok(hint);
+  assert.equal(hint.state, "error");
+  assert.ok(hint.confirm);
+  assert.equal(hint.confirm.text, "再试一次");
+});
+
+test("繁体 + server error 后缀变体同样识别", () => {
+  const hint = readAdEntryHint([
+    node("抱歉，發生了錯誤，請再試一次。\n(server error. status code:502)"),
+    node("確認", 300, 1200, 500, 140),
+  ]);
+  assert.ok(hint);
+  assert.equal(hint.state, "error");
+});
+
+test("单独的「再试一次」按钮不误报错误弹窗（普通轮盘页不受影响）", () => {
+  assert.equal(
+    readAdEntryHint([node("觀看廣告並玩輪盤。"), node("再试一次", 500, 500)]),
+    null,
+  );
+});
+
+test("视觉连续报 error：第一次点再试一次，第二次立刻返回 server-error", async () => {
+  const taps: Array<{ x: number; y: number }> = [];
+  let classifyCalls = 0;
+  const result = await waitForAdStart(
+    baseDeps({
+      screenshot: async () => shot(1000, 2000),
+      aiClassify: async () => {
+        classifyCalls += 1;
+        return { state: "error", confirm: [700, 520] };
+      },
+      humanTap: async (x: number, y: number) => {
+        taps.push({ x, y });
+        return true;
+      },
+    }),
+  );
+  assert.equal(result.state, "server-error");
+  assert.equal(classifyCalls, 2, "第二次确认后必须立刻返回，不再空转");
+  assert.equal(taps.length, 1, "第一次只点一次再试一次");
+  assert.deepEqual(taps[0], { x: 700, y: 1040 }, "归一化坐标按截图尺寸换算");
+});
+
+test("无视觉模型时控件树连续两帧报 error：同样返回 server-error", async () => {
+  const nodes = [
+    node("抱歉，发生了错误。请再试一次。"),
+    node("再试一次", 620, 1030, 300, 120),
+  ];
+  const result = await waitForAdStart(
+    baseDeps({
+      dumpNodes: async () => nodes,
+      humanTap: async () => true,
+    }),
+  );
+  assert.equal(result.state, "server-error");
+});
+
+test("server-error 不进广告不足五档梯度：外壳直接放行", async () => {
+  let waitedMs = 0;
+  let retryCalls = 0;
+  const result = await waitForAdStartWithRetry(
+    baseDeps({
+      screenshot: async () => shot(200, 400),
+      aiClassify: async () => ({ state: "error", confirm: null }),
+      humanPause: async (ms?: number) => {
+        waitedMs += ms ?? 800;
+        return true;
+      },
+      now: () => waitedMs,
+    }),
+    async () => {
+      retryCalls += 1;
+      return true;
+    },
+  );
+  assert.equal(result.state, "server-error");
+  assert.equal(retryCalls, 0, "服务器错误不该走观看按钮梯度重试");
+  assert.ok(
+    waitedMs < AD_INSUFFICIENT_WAITS_MS[0],
+    `不该进入第一档 15 秒等待，实际累计 ${waitedMs}ms`,
+  );
+});
+
 void suite.run();

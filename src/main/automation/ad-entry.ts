@@ -22,10 +22,20 @@ import type { TapPurpose } from "../safety/vote-guard";
 import type { AiConfig } from "../ai/config-store";
 import { callVision, extractJsonObject } from "../ai/llm-client";
 import { hanTest } from "../text/han";
-import { AD_ACTIVITY_PATTERN } from "./ad-layers";
+import { AD_ACTIVITY_PATTERN, findAppErrorDialog } from "./ad-layers";
 
 /** 无广告时给用户看的红字提示，也作为任务失败原因 */
 export const NO_ADS_ERROR_MESSAGE = "无广告，建议更换节点再重试";
+
+/**
+ * 节点波动 / 服务端 TLS 握手失败时，IdolChamp 会在页面上挂
+ * 「抱歉，发生了错误。请再试一次。(server error. status code:502)」弹窗。
+ * 2027-01-02 MuMu 实测：这种弹窗下广告永远不会加载，旧代码盯着画面
+ * 空等 60 秒超时、再走 15/30/60/180/300 秒五档梯度，累计白等数百秒。
+ * 现在识别到就立刻上进度条，按广告源异常同样的 notice 语义放行队列。
+ */
+export const APP_ERROR_RETRY_FAILED_MESSAGE =
+  "节点/网络异常：应用报服务器错误，多次重试仍未恢复，建议更换节点再重试";
 
 /**
  * 「廣告不足」弹窗出现后的梯度等待（毫秒）。
@@ -53,8 +63,8 @@ const CONFIRM_PATTERN = /^(确认|確認|确定|確定|ok|confirm|知道了)$/i;
 
 /** 广告入口处画面文字识别结果 */
 export interface AdEntryHint {
-  /** searching 正在寻找广告；insufficient 广告不足弹窗 */
-  state: "searching" | "insufficient";
+  /** searching 正在寻找广告；insufficient 广告不足弹窗；error 服务器错误弹窗 */
+  state: "searching" | "insufficient" | "error";
   /** 广告不足弹窗上的确认按钮（控件树里找不到时为 null） */
   confirm: UiNode | null;
 }
@@ -64,10 +74,11 @@ export interface AdEntryScreen {
   /**
    * searching 正在找广告；insufficient 广告不足；
    * ad 全屏广告素材已在播放（Activity 名单没收录的 SDK 靠它兜底）；
+   * error 「抱歉，发生了错误」服务器错误弹窗（TLS 握手失败/502）；
    * other 其它（普通页面）。
    */
-  state: "searching" | "insufficient" | "ad" | "other";
-  /** 广告不足弹窗里确认按钮的中心坐标（0~1000 归一化），没找到为 null */
+  state: "searching" | "insufficient" | "ad" | "error" | "other";
+  /** 弹窗里主按钮的中心坐标（0~1000 归一化），没找到为 null */
   confirm: [number, number] | null;
 }
 
@@ -115,6 +126,8 @@ export type AdStartResult =
   | { state: "ad"; viaVision?: boolean }
   | { state: "no-ads" }
   | { state: "timeout" }
+  /** 应用报服务器错误（TLS 握手失败/502）且点重试无效：节点/网络异常 */
+  | { state: "server-error" }
   /** quotaExhausted 钩子判定今日额度已用满：本阶段正常结束，不是失败 */
   | { state: "exhausted" }
   | { state: "aborted" };
@@ -141,6 +154,15 @@ export async function waitForAdStartWithRetry(
     const result = await waitForAdStart(deps);
     // 进广告 / 用户中止直接返回
     if (result.state === "ad" || result.state === "aborted") {
+      return result;
+    }
+    /**
+     * 服务器错误（TLS 握手失败/502）同样直接返回，不走梯度。
+     * 2027-01-02 MuMu 实测：节点断了的时候梯度等待全是白等——
+     * 弹窗下广告根本不会加载，且 waitForAdStart 已给 app 点过
+     * 一次「再试一次」仍未恢复，继续耗 7 分钟毫无意义。
+     */
+    if (result.state === "server-error") {
       return result;
     }
 
@@ -232,6 +254,14 @@ export function readAdEntryHint(nodes: UiNode[]): AdEntryHint | null {
   if (hanTest(AD_INSUFFICIENT_PATTERN, blob)) {
     return { state: "insufficient", confirm: findConfirm(nodes) };
   }
+  /**
+   * 服务器错误弹窗优先于「正在寻找」：TLS 失败时页面可能同时残留
+   * 找广告提示，但真正卡住流程的是错误弹窗，必须走 error 分支。
+   */
+  const dialog = findAppErrorDialog(nodes);
+  if (dialog) {
+    return { state: "error", confirm: dialog.button };
+  }
   if (hanTest(AD_SEARCHING_PATTERN, blob)) {
     return { state: "searching", confirm: null };
   }
@@ -277,10 +307,11 @@ const AD_ENTRY_SYSTEM_PROMPT = "你是手机界面识别助手，只根据给出
 
 const AD_ENTRY_PROMPT = `这是一张手机屏幕截图（点击「观看广告」按钮之后的画面）。请按优先级判断：
 A. 弹窗文字「抱歉。廣告不足。請在幾分鐘後再試一次。」：表示没有广告可看 → state="insufficient"，同时找出弹窗里「確認」按钮的中心坐标。
-B. 提示文字「正在尋找最佳廣告，請再等一下!」（简体或繁体、略有出入都算）：表示还在找广告 → state="searching"。
-C. 画面主体已经是广告素材本身：全屏或近全屏的视频/图片创意（电影感画面、人物、产品海报），角落常有「Ad」「Sponsored」「Ads served by …」角标、跳过倒计时或播放按钮 → state="ad"。
-注意：如果画面是 App 自己的页面（游戏界面、轮盘抽奖界面、商店列表、带「觀看廣告」按钮的任务页），即使上面有广告横幅或按钮也不算 C，应填 state="other"。
-只输出 JSON：{"state": "insufficient" | "searching" | "ad" | "other", "confirm": [x, y] 或 null}
+B. 弹窗文字「抱歉，发生了错误。请再试一次」或带「(server error. status code:502)」字样：表示网络/服务器错误 → state="error"，同时找出弹窗里「再试一次」或「确认」按钮的中心坐标。
+C. 提示文字「正在尋找最佳廣告，請再等一下!」（简体或繁体、略有出入都算）：表示还在找广告 → state="searching"。
+D. 画面主体已经是广告素材本身：全屏或近全屏的视频/图片创意（电影感画面、人物、产品海报），角落常有「Ad」「Sponsored」「Ads served by …」角标、跳过倒计时或播放按钮 → state="ad"。
+注意：如果画面是 App 自己的页面（游戏界面、轮盘抽奖界面、商店列表、带「觀看廣告」按钮的任务页），即使上面有广告横幅或按钮也不算 D，应填 state="other"。
+只输出 JSON：{"state": "insufficient" | "error" | "searching" | "ad" | "other", "confirm": [x, y] 或 null}
 坐标按 0~1000 归一化（图片左上角 (0,0)，右下角 (1000,1000)）。`;
 
 /**
@@ -322,7 +353,9 @@ export async function classifyAdEntryWithAi(
         ? "insufficient"
         : rawState === "ad"
           ? "ad"
-          : "other";
+          : rawState === "error"
+            ? "error"
+            : "other";
   let confirm: [number, number] | null = null;
   const rawConfirm = obj.confirm;
   if (Array.isArray(rawConfirm) && rawConfirm.length === 2) {
@@ -360,10 +393,81 @@ export async function waitForAdStart(deps: AdStartDeps): Promise<AdStartResult> 
     await deps.humanPause(600);
   };
 
+  /**
+   * 服务器错误弹窗：点「再试一次」让 app 自己重发请求。
+   * 弹窗是静态原生对话框，控件树一般读得到按钮；视觉坐标兜底。
+   * 返回后由外层决定是否继续观察——节点恢复时这一枪往往就是救活的。
+   */
+  const tapErrorRetry = async (
+    confirm: UiNode | null,
+    visionPoint: [number, number] | null,
+    shot: Buffer | null,
+  ): Promise<void> => {
+    if (confirm) {
+      logger.info("ad", "服务器错误弹窗：点击再试一次", {
+        x: Math.round(confirm.x + confirm.width / 2),
+        y: Math.round(confirm.y + confirm.height / 2),
+        source: "ui",
+      });
+      await deps.humanTap(
+        Math.round(confirm.x + confirm.width / 2),
+        Math.round(confirm.y + confirm.height / 2),
+        "dismiss-popup",
+      );
+      await deps.humanPause(800);
+      return;
+    }
+    if (visionPoint && shot) {
+      const size = pngSize(shot);
+      if (size) {
+        const x = Math.round((visionPoint[0] / 1000) * size.width);
+        const y = Math.round((visionPoint[1] / 1000) * size.height);
+        logger.info("ad", "服务器错误弹窗：点击再试一次", { x, y, source: "vision" });
+        await deps.humanTap(x, y, "dismiss-popup");
+        await deps.humanPause(800);
+      }
+    }
+  };
+
+  /**
+   * 连续看到服务器错误弹窗的次数。
+   *
+   * 点一次「再试一次」后弹窗消失、回到正常页面 → 清零继续等广告；
+   * 连续 2 次（重试无效，节点还是断）→ 立刻返回 server-error 交外层，
+   * 绝不再走广告不足那种 15/30/60/180/300 秒的长梯度。
+   */
+  let errorSightings = 0;
+
+  /**
+   * 控件树路线的服务器错误检查（视觉/规则两条路线共用）。
+   * 返回 true 表示已达连续 2 帧阈值、调用方应立刻返回 server-error；
+   * 返回 false 表示没看到错误弹窗（或只看到第一次，已点过重试）。
+   */
+  const checkErrorViaDump = async (): Promise<boolean> => {
+    if (!deps.dumpNodes) {
+      return false;
+    }
+    const nodes = await deps.dumpNodes().catch(() => []);
+    const dialog = nodes.length > 0 ? findAppErrorDialog(nodes) : null;
+    if (!dialog) {
+      return false;
+    }
+    errorSightings += 1;
+    logger.info("ad", "控件树出现服务器错误弹窗", { sightings: errorSightings });
+    deps.onStatus?.("检测到应用报服务器错误（节点/网络异常），正在点击重试");
+    if (errorSightings >= 2) {
+      return true;
+    }
+    await tapErrorRetry(dialog.button, null, null);
+    return false;
+  };
+
   /** 最近一次视觉识别是否失败（中转超时/报错），失败时退回控件树判断 */
   let visionFailed = false;
   /** 上次控件树兜底判断的时间，避免每轮都抓（dump 在动画页很慢） */
   let lastDumpAt = -10_000;
+  /** 上次「服务器错误弹窗」控件树补查的时间（无视觉模型路线） */
+  let lastErrorCheckAt = -10_000;
   /**
    * 视觉连续判定「广告素材已在播放」的次数。
    *
@@ -430,9 +534,32 @@ export async function waitForAdStart(deps: AdStartDeps): Promise<AdStartResult> 
           }
           return { state: "no-ads" };
         }
+        /**
+         * 服务器错误弹窗（TLS 握手失败 / 502）：先点「再试一次」给
+         * app 一次自愈机会；连续 2 帧仍在报 → 立刻交外层按节点异常
+         * 收尾，进度条明说原因，不再空等。
+         */
+        if (screen?.state === "error") {
+          errorSightings += 1;
+          logger.info("ad", "画面出现服务器错误弹窗", { elapsedMs: elapsed, sightings: errorSightings });
+          deps.onStatus?.("检测到应用报服务器错误（节点/网络异常），正在点击重试");
+          if (errorSightings >= 2) {
+            return { state: "server-error" };
+          }
+          let button: UiNode | null = null;
+          if (deps.dumpNodes) {
+            const nodes = await deps.dumpNodes().catch(() => []);
+            button = findAppErrorDialog(nodes)?.button ?? null;
+          }
+          await tapErrorRetry(button, screen.confirm, shot);
+          // 不 continue：走循环底部的 humanPause，避免没点到按钮时空转
+        }
         if (screen?.state === "searching") {
           // 回到「还在找」说明上一轮的 ad 判定是幻觉，清零连续计数
           adSightings = 0;
+          if (errorSightings > 0) {
+            errorSightings = 0;
+          }
           if (!sawSearching) {
             sawSearching = true;
             logger.info("ad", "画面提示正在寻找最佳广告，继续等待，还没进入广告", { elapsedMs: elapsed });
@@ -507,11 +634,41 @@ export async function waitForAdStart(deps: AdStartDeps): Promise<AdStartResult> 
           }
           return { state: "no-ads" };
         }
-        if (hint?.state === "searching" && !sawSearching) {
-          sawSearching = true;
-          logger.info("ad", "控件树提示正在寻找广告，继续等待", { elapsedMs: elapsed });
-          deps.onStatus?.("正在寻找广告，请稍等…");
+        if (hint?.state === "error") {
+          errorSightings += 1;
+          logger.info("ad", "控件树出现服务器错误弹窗", {
+            elapsedMs: elapsed,
+            sightings: errorSightings,
+          });
+          deps.onStatus?.("检测到应用报服务器错误（节点/网络异常），正在点击重试");
+          if (errorSightings >= 2) {
+            return { state: "server-error" };
+          }
+          await tapErrorRetry(hint.confirm, null, null);
+          continue;
         }
+        if (hint?.state === "searching") {
+          if (errorSightings > 0) {
+            errorSightings = 0;
+          }
+          if (!sawSearching) {
+            sawSearching = true;
+            logger.info("ad", "控件树提示正在寻找广告，继续等待", { elapsedMs: elapsed });
+            deps.onStatus?.("正在寻找广告，请稍等…");
+          }
+        }
+      }
+    }
+
+    /**
+     * 视觉模型没配置、或视觉路线整轮没触发（截图失败等）时，
+     * 服务器错误检查不能只挂在 insufficient/searching 分支上——
+     * 错误弹窗页面 dump 大概率是读得到的，这里每 4 秒补查一次。
+     */
+    if (!deps.aiClassify && deps.dumpNodes && elapsed - lastErrorCheckAt >= 4_000) {
+      lastErrorCheckAt = elapsed;
+      if (await checkErrorViaDump()) {
+        return { state: "server-error" };
       }
     }
 

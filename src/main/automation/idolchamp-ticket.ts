@@ -34,6 +34,7 @@ import {
   isAdActivityDescription,
   NO_ADS_ERROR_MESSAGE,
   NO_ADS_RETRY_FAILED_MESSAGE,
+  APP_ERROR_RETRY_FAILED_MESSAGE,
   waitForAdStartWithRetry,
 } from "./ad-entry";
 import { recoverHome } from "./home-cleaner";
@@ -211,6 +212,16 @@ export class GameTicketSkill {
       }
       if (entered === "exhausted") {
         result.notice = NO_MORE_ADS_NOTICE;
+        break;
+      }
+      /**
+       * 节点/网络异常（TLS 失败、502）：与广告源异常同语义，
+       * 报 notice 放行队列，不硬中断（2027-01-02 用户确认）。
+       */
+      if (entered === "server-error") {
+        result.notice = APP_ERROR_RETRY_FAILED_MESSAGE;
+        this.emit("spin", round, maxRounds, result.notice);
+        logger.warn("ticket", "应用报服务器错误，游戏券本阶段跳过", { round });
         break;
       }
       if (entered !== "ad" && entered !== "ad-vision") {
@@ -508,6 +519,7 @@ export class GameTicketSkill {
         humanPause,
         isStopped,
         logger,
+        dumpUiXml: this.deps.dumpUiXml,
       },
       { onStatus: (message) => this.emit("prepare", 0, 0, message) },
     );
@@ -610,6 +622,7 @@ export class GameTicketSkill {
         humanPause: this.deps.humanPause,
         isStopped: this.deps.isStopped,
         logger: this.deps.logger,
+        dumpUiXml: this.deps.dumpUiXml,
       },
       { onStatus: (message) => this.emit("prepare", round, total, message) },
     );
@@ -631,7 +644,7 @@ export class GameTicketSkill {
   private async confirmAdEntry(
     round: number,
     total: number,
-  ): Promise<"ad" | "ad-vision" | "cooldown" | "exhausted" | "no-ad" | "aborted"> {
+  ): Promise<"ad" | "ad-vision" | "cooldown" | "exhausted" | "no-ad" | "server-error" | "aborted"> {
     try {
       const desc = await this.deps.driver.getForegroundWindowDescription(this.deps.serial);
       if (isAdActivityDescription(desc)) {
@@ -696,6 +709,9 @@ export class GameTicketSkill {
     }
     if (entry.state === "exhausted") {
       return "exhausted";
+    }
+    if (entry.state === "server-error") {
+      return "server-error";
     }
     if (entry.state !== "ad") {
       return "no-ad";

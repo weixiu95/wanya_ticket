@@ -553,6 +553,88 @@ export function hasDialogAnchor(label: string, anchor: string): boolean {
   const needle = normalizeText(anchor);
   return needle !== "" && text.includes(needle);
 }
+
+/**
+ * 弹窗判定的兜底短语。
+ *
+ * ══ 真机实测（2027-01-02 用户另一台电脑，捐赠没捐出去）══
+ * 点貢獻后控件树里弹窗文案 hits:1 明明存在，但整句锚点
+ * 「參與後不可回收您的CHAMSIM」被 TextView 截断/拆节点后
+ * 过不了「完整包含」校验 → 弹窗判「没出现」；同一帧背景里
+ * 截止日期行「…(KST) 已結束」命中结束判据 → 误报活动结束跳过，
+ * 黄星根本没捐。核心短语「不可回收」足够独特（背景/按钮/
+ * 标题都不会出现），截断也大概率保留前半句，用它兜底。
+ */
+const DIALOG_FALLBACK_FRAGMENT = "不可回收";
+
+/**
+ * 弹窗是否算出现：整句锚点命中，或任一原始命中含核心短语。
+ * 返回命中的原始文字（用于日志），没命中返回 null。
+ */
+export function pickDialogHit(
+  rawHits: { text: string }[],
+  anchor: string,
+): { text: string; via: "anchor" | "fragment" } | null {
+  for (const hit of rawHits) {
+    if (hasDialogAnchor(hit.text, anchor)) {
+      return { text: hit.text, via: "anchor" };
+    }
+  }
+  const fragment = normalizeText(DIALOG_FALLBACK_FRAGMENT);
+  for (const hit of rawHits) {
+    if (normalizeText(hit.text).includes(fragment)) {
+      return { text: hit.text, via: "fragment" };
+    }
+  }
+  return null;
+}
+/**
+ * 详情页里文字恰为「貢獻」的节点有两个，必须选对：
+ * - 板块标题「貢獻」：横贯整行（宽=屏宽），但很扁（高约 74px@2400）。
+ * - 真正的贡献按钮：宽约 0.84×屏宽，明显更高（高约 143px@2400）。
+ *
+ * ══ 真机取证（2027-01-02，MuMu 手动复现）══
+ * 旧代码按「最宽」选，命中板块标题（点在输入框上），弹窗永不出现，
+ * 再被背景日期行「…(KST) 已結束」误判活动结束 → 黄星没捐出去。
+ * 手动点真按钮（中心 y≈1535）弹窗立刻出现。判据改用「高度」：
+ * 真按钮高度约为标题的 2 倍，用 height ≥ 5% 屏高筛掉扁标题行。
+ * 找不到按钮形态时退回最宽候选（兼容只露出标题的极端滚动位置）。
+ */
+export function pickContributeButton(
+  nodes: UiNode[],
+  screenWidth: number,
+  screenHeight: number,
+): UiNode | null {
+  const candidates = nodes.filter(
+    (node) =>
+      normalizeText(node.text) === "贡献" &&
+      node.width >= screenWidth * 0.45 &&
+      node.height > 0,
+  );
+  if (candidates.length === 0) {
+    return null;
+  }
+  const buttonLike = candidates.filter((node) => node.height >= screenHeight * 0.05);
+  const pool = buttonLike.length > 0 ? buttonLike : candidates;
+  return pool.reduce((best, current) => (current.height > best.height ? current : best));
+}
+
+/**
+ * 活动已截止的铁证：贡献按钮位置（大块按钮形态）的文字变成「已結束」。
+ * 进行中活动里日期行「2027.01.31 23:59:59(KST) 已結束」虽含「已結束」，
+ * 但它是横贯整行的扁文字（高约 62px），不是按钮形态，不会命中此判据。
+ * 因此用它定罪「活动结束」比背景日期行可靠得多。
+ */
+export function findEndedContributeButton(nodes: UiNode[], screenWidth: number, screenHeight: number): UiNode | null {
+  const needle = normalizeText(ENDED_TEXT);
+  const candidates = nodes.filter(
+    (node) =>
+      normalizeText(node.text).includes(needle) &&
+      node.width >= screenWidth * 0.45 &&
+      node.height >= screenHeight * 0.05,
+  );
+  return candidates[0] ?? null;
+}
 /** 投票关键词：本模块任何点击目标的文字命中这些词都拒绝 */
 const VOTE_GUARD_PATTERN = /投票|投給|应援投票|應援投票|vote/i;
 
@@ -1090,24 +1172,43 @@ export class DonationSkill {
     this.deps.onProgress?.("prepare", 0, 1, "往下滑到明星捐赠");
     this.deps.logger.info("skill", "开始查找明星捐赠板块");
 
-    for (let index = 1; index <= 15; index += 1) {
-      if (this.deps.isStopped()) {
-        throw new DonationStoppedError();
+    for (let pass = 1; pass <= 2; pass += 1) {
+      for (let index = 1; index <= 15; index += 1) {
+        if (this.deps.isStopped()) {
+          throw new DonationStoppedError();
+        }
+        const shot = await this.screenshot();
+        // 首页有轮播动画，控件树必失败且很慢，直接走视觉
+        const hits = await this.findTargetText(shot.png, "明星捐贈", {
+          exact: true,
+          minScore: 0.8,
+          useUi: "skip",
+        });
+        const hit = hits[0];
+        if (hit) {
+          this.deps.logger.info("skill", "看到明星捐赠板块", { text: hit.text, score: hit.score });
+          return hit;
+        }
+        await this.swipeUp(`上滑${index}`);
+        await this.wait(400);
       }
-      const shot = await this.screenshot();
-      // 首页有轮播动画，控件树必失败且很慢，直接走视觉
-      const hits = await this.findTargetText(shot.png, "明星捐贈", {
-        exact: true,
-        minScore: 0.8,
-        useUi: "skip",
-      });
-      const hit = hits[0];
-      if (hit) {
-        this.deps.logger.info("skill", "看到明星捐赠板块", { text: hit.text, score: hit.score });
-        return hit;
+      /**
+       * 第一轮 15 次没找到，最常见的原因是 app 根本不在首页标签页
+       * （2027-01-02 第十二轮实测：停在「投票」tab 上滑 15 次全是空
+       * 结果，而板块一直在首页底部）。点底部导航最左侧「首頁」tab
+       * 强制回首页再找一轮；第二遍仍没有才报错。
+       */
+      if (pass === 1) {
+        this.deps.logger.warn("skill", "上滑一轮未见捐赠板块，点首页 tab 归位后重试");
+        this.deps.onProgress?.("prepare", 0, 1, "疑似不在首页，点击首页标签重试");
+        await this.tapPoint(
+          Math.round(this.screenWidth * 0.083),
+          Math.round(this.screenHeight * 0.965),
+          "dismiss-popup",
+          "底部首页 tab",
+        );
+        await this.wait(1500);
       }
-      await this.swipeUp(`上滑${index}`);
-      await this.wait(400);
     }
     throw new Error("上滑 15 次仍未找到「明星捐赠」板块，请确认手机停在 IdolChamp 首页");
   }
@@ -1130,7 +1231,7 @@ export class DonationSkill {
       if (this.deps.isStopped()) {
         throw new DonationStoppedError();
       }
-      const shot = await this.screenshot();
+      let shot = await this.screenshot();
       let cx = 0;
       let cy = 0;
       let via = "";
@@ -1140,6 +1241,23 @@ export class DonationSkill {
         cy = Math.max(0, raised.box[1] - 50);
         via = "已募得锚点上方标题行";
       } else {
+        /**
+         * 锚点找不到多半是卡片只露出上半截（「已募得」行在屏幕外，
+         * 第十一轮实测语义落点 y=2294 贴导航手势区点了没反应）。
+         * 先小幅上滑半屏把卡片完整露出来，再重找锚点。
+         */
+        await this.swipeUp("露出卡片半屏");
+        await this.wait(900);
+        const retryShot = await this.screenshot();
+        const raisedRetry = (
+          await this.findTargetText(retryShot.png, "已募得", { exact: false, useUi: "skip" })
+        )[0];
+        if (raisedRetry) {
+          shot = retryShot;
+          cx = (raisedRetry.box[0] + raisedRetry.box[2]) / 2;
+          cy = Math.max(0, raisedRetry.box[1] - 50);
+          via = "上滑露出卡片后锚点标题行";
+        } else {
         const res = await this.semanticCenter(
           shot.png,
           "「明星捐贈」标题下方第一张卡片是粉色的矩形封面卡片（封面图下方带标题和已募得星数）",
@@ -1153,7 +1271,17 @@ export class DonationSkill {
           cx = (res.box[0] + res.box[2]) / 2;
           cy = res.box[1] + (res.box[3] - res.box[1]) * 0.42;
         }
+        /**
+         * 语义框可能把「只露出上半截的卡片」也算进来，落点贴到屏幕底
+         * 部导航手势区，点了完全没反应（2027-01-02 第十一轮实测
+         * y=2294/2400）。封顶到 82%：宁可点在卡片标题行附近。
+         */
+        if (cy > 820) {
+          this.deps.logger.debug("skill", "语义落点过于靠底，上收", { from: Math.round(cy) });
+          cy = 820;
+        }
         via = "语义定位封面";
+        }
       }
       const clickX = (cx / 1000) * this.screenWidth;
       const clickY = (cy / 1000) * this.screenHeight;
@@ -1395,14 +1523,13 @@ export class DonationSkill {
   private async stageClickContribute(png: Buffer): Promise<void> {
     const nodes = await this.getUiNodes();
     if (nodes) {
-      const candidates = nodes.filter(
-        (node) =>
-          normalizeText(node.text) === "贡献" &&
-          node.width >= this.screenWidth * 0.45 &&
-          node.height > 0,
-      );
-      if (candidates.length > 0) {
-        const button = candidates.reduce((best, current) => (current.width > best.width ? current : best));
+      // 已结束活动的贡献按钮文字会变成「已結束」（按钮形态大块），
+      // 点了不会弹窗——先定罪再点，不浪费一次无效点击。
+      if (findEndedContributeButton(nodes, this.screenWidth, this.screenHeight)) {
+        throw new DonationEndedError();
+      }
+      const button = pickContributeButton(nodes, this.screenWidth, this.screenHeight);
+      if (button) {
         await this.tapPoint(
           button.x + button.width / 2,
           button.y + button.height / 2,
@@ -1417,7 +1544,8 @@ export class DonationSkill {
     // 控件树不可用或没有大按钮：视觉找「貢獻」，再用框宽 >= 250（千分比）筛掉小标题
     const hits = await this.locateByVision(png, "貢獻", { exact: true, minScore: 0.8 });
     const wide = hits.filter((hit) => normalizeText(hit.text) === "贡献" && boxWidth(hit) >= 250);
-    const button = wide.sort((left, right) => boxWidth(right) - boxWidth(left))[0];
+    // 同上：真实按钮比板块标题高（143 vs 74 px @2400 高），按高度优先
+    const button = wide.sort((left, right) => boxHeight(right) - boxHeight(left))[0];
     if (!button) {
       throw new Error("未找到「貢獻」按钮");
     }
@@ -1430,6 +1558,7 @@ export class DonationSkill {
   /** 等「參與後不可回收您的CHAMSIM。您想參與集資嗎?」弹窗，然后点「確認」（绝不点取消） */
   private async stageConfirmDialog(): Promise<void> {
     let dialogShot: Shot | null = null;
+    let endedStreak = 0;
     for (let attempt = 0; attempt < 5; attempt += 1) {
       if (this.deps.isStopped()) {
         throw new DonationStoppedError();
@@ -1438,18 +1567,70 @@ export class DonationSkill {
       const hits = (
         await this.findTargetText(shot.png, DIALOG_TEXT, { exact: false, minScore: 0.8 })
       ).filter((hit) => hasDialogAnchor(hit.text, DIALOG_TEXT));
-      if (hits.length > 0) {
-        this.deps.logger.info("skill", "不可回收确认弹窗已出现", { text: hits[0]?.text.slice(0, 40) });
+      /**
+       * 整句锚点没命中时，用核心短语「不可回收」兜底（截断/拆节点
+       * 场景，2027-01-02 真机误跳过取证）。短语独特，背景不会误中。
+       */
+      const fragmentHits =
+        hits.length > 0
+          ? []
+          : (
+              await this.findTargetText(shot.png, DIALOG_FALLBACK_FRAGMENT, {
+                exact: false,
+                minScore: 0.8,
+              })
+            ).filter((hit) =>
+              normalizeText(hit.text).includes(normalizeText(DIALOG_FALLBACK_FRAGMENT)),
+            );
+      const dialog = pickDialogHit(
+        [...hits, ...fragmentHits].map((h) => ({ text: h.text })),
+        DIALOG_TEXT,
+      );
+      if (dialog) {
+        this.deps.logger.info("skill", "不可回收确认弹窗已出现", {
+          text: dialog.text.slice(0, 40),
+          via: dialog.via,
+        });
         dialogShot = shot;
         break;
       }
+      /**
+       * 弹窗未坐实时把控件树全文记一次日志（仅第一帧，防刷屏）。
+       * ══ 第十~十三轮（2027-01-02 MuMu）取证 ══
+       * findTargetText 报整句锚点 hits:1 是「我的 CHAMSIM」的 LCS
+       * 滑窗误中（0.889，2026-12-31 已记录的老误中源），过滤后为空；
+       * 「不可回收」hits:0 说明弹窗文案里根本没这四个字。全文落日志
+       * 一眼可辨：有弹窗 → 必有確認/取消/弹窗正文；没弹窗 → 只有
+       * 详情页背景文字（活动真结束的场合）。
+       */
+      if (attempt === 0) {
+        const nodes = await this.getUiNodes();
+        const allTexts = (nodes ?? [])
+          .map((node) => (node.text || node.desc || "").trim())
+          .filter((t) => t !== "")
+          .slice(0, 24);
+        this.deps.logger.warn("skill", "贡献按钮已点但确认弹窗未坐实，记录页面全文", {
+          texts: allTexts,
+        });
+      }
       // 捐赠专区已截止：贡献按钮点了不会弹窗，别在死页面上耗完 5 轮重试。
-      // 「已結束」通常嵌在「2026.12.31 23:59:59(KST) 已結束」整行里，按包含判断。
-      const ended = (
-        await this.findTargetText(shot.png, ENDED_TEXT, { exact: false, minScore: 0.8 })
-      ).filter((hit) => normalizeText(hit.text).includes(normalizeText(ENDED_TEXT)));
-      if (ended.length > 0) {
-        throw new DonationEndedError();
+      //
+      // ══ 真机取证（2027-01-02）══
+      // 旧逻辑用 findTargetText 在截图上找「已結束」，可进行中活动详情页
+      // 背景里就有日期行「2027.01.31 23:59:59(KST) 已結束」——只要活动页面
+      // 展示过这个字段就必然命中，把明明在场的确认弹窗一票否决，误报结束。
+      // 真判据是「貢獻按钮位置的文字变成了已結束」（按钮形态大块，见
+      // findEndedContributeButton）：进行中活动里按钮始终是「貢獻」，只有
+      // 截止后按钮才改写。用它定罪，且需连续两帧稳定。
+      const uiNodes = await this.getUiNodes();
+      const endedButton = uiNodes ? findEndedContributeButton(uiNodes, this.screenWidth, this.screenHeight) : null;
+      if (endedButton) {
+        endedStreak += 1;
+        if (endedStreak >= 2) {
+          throw new DonationEndedError();
+        }
+      } else {
+        endedStreak = 0;
       }
       // 弹窗没出现，检查是否出现了无关的广告额度提示（不属于本流程）
       for (const blockText of BLOCK_TEXTS) {

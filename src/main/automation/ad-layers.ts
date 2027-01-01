@@ -134,6 +134,53 @@ export function looksLikeMiniGame(nodes: UiNode[]): boolean {
 }
 
 /**
+ * ══ 模拟器实测（2027-01-02 MuMu，用户截图+mitmdump 日志取证）══
+ * VPN 节点波动时上游 TLS 握手失败（mitmdump 刷 "Server TLS handshake
+ * failed"），IdolChamp 所有 api.idolchamp.com 请求 connection closed，
+ * 客户端在页面上挂原生弹窗「抱歉，发生了错误。请再试一次。」或
+ * 「抱歉，发生了错误，请再试一次。(server error. status code:502)」。
+ * 这种弹窗点蒙层无效、广告永远不会加载，旧代码只能靠
+ * 「14 秒 + 4 次盲点 + 图标 0 个」的启发式事后猜，进度条全程
+ * 显示「正在寻找广告」干等几百秒。识别规则放这里做全项目唯一来源。
+ *
+ * 判定必须同时出现「发生了错误」与「请再试一次」（或 server error 字样）：
+ * 单独的「再试一次」在别的按钮上也出现，会误伤。
+ * foldHan 让简体模式同时命中繁体界面（發生錯誤／請再試一次）。
+ */
+export const APP_ERROR_DIALOG_PATTERN =
+  /发生了错误.{0,16}(请再试一次|再试一次)|server\s*error\.?\s*status\s*code/i;
+
+/** 报错弹窗上的出口按钮：优先「再试一次」（让 app 自己重发请求），其次确认类 */
+export const APP_ERROR_BUTTON_PATTERN =
+  /^(再试一次|重試|重试|確認|确认|確定|确定|ok|知道了)$/i;
+
+/**
+ * 在控件树里找 IdolChamp 的「抱歉，发生了错误」弹窗。
+ * 返回弹窗文案节点与可点按钮（按钮可能不在树里，如 Toast 化渲染）。
+ * 不像报错弹窗返回 null。
+ */
+export function findAppErrorDialog(nodes: UiNode[]): {
+  message: UiNode;
+  button: UiNode | null;
+} | null {
+  const message = nodes.find(
+    (node) =>
+      hanTest(APP_ERROR_DIALOG_PATTERN, node.text) ||
+      hanTest(APP_ERROR_DIALOG_PATTERN, node.desc),
+  );
+  if (!message) {
+    return null;
+  }
+  const button =
+    nodes.find(
+      (node) =>
+        node.clickable &&
+        hanTest(APP_ERROR_BUTTON_PATTERN, node.text.trim() || node.desc.trim()),
+    ) ?? null;
+  return { message, button };
+}
+
+/**
  * 保底点击的四个角。每一轮只准用其中一个。
  * 比例靠近边缘，躲开画面中间的下载和游戏按钮。
  */

@@ -36,6 +36,7 @@ import { bottomLeftCountdown, decodePngRgba, findInstallPill, findPlayBadge, fin
 import { cropImage, downscaleImage, encodePngRgba, frameDistance, type RgbaImage } from "./image-util";
 import {
   AD_ACTIVITY_PATTERN,
+  findAppErrorDialog,
   findContinueNode,
   findCountdownTextNode,
   looksLikeMiniGame,
@@ -354,6 +355,9 @@ export const UNKNOWN_AD_RESTART_NOTICE = "未知广告，未找到关闭控件�
 
 /** 超时卡住的统一说明（同样要上进度条） */
 export const AD_TIMEOUT_NOTICE = "广告超时卡住，重启应用重试";
+
+/** 广告播放中应用报服务器错误（TLS 失败/502）的进度条说明 */
+export const APP_ERROR_AD_NOTICE = "节点/网络异常：应用报服务器错误，重启应用重试";
 
 /** IdolChamp 包名。广告还在这个包里；跳去浏览器后包名会变 */
 export const HOST_PACKAGE = "com.nwz.ichampclient";
@@ -1615,6 +1619,22 @@ export class AdHandler {
           logger.info("ad", "识别为 Meta(AudienceNetwork) 广告，放宽多段预算配额");
         }
         this.metaAdSeen = true;
+      }
+
+      /**
+       * ══ 模拟器实测（2027-01-02 MuMu，用户截图+mitmdump 日志取证）══
+       * 广告播放中途节点波动、上游 TLS 断开，IdolChamp 会在广告宿主
+       * 页面上挂「抱歉，发生了错误。请再试一次」原生弹窗。此时广告
+       * 永远不会结算，旧代码要烧完 75~230 秒预算才判超时重启。
+       * 控件树读得到弹窗文字，当帧直接改走重启流程（giveUpAndRestart
+       * 已含重启），进度条写明真因。
+       */
+      if (nodes.length > 0 && findAppErrorDialog(nodes)) {
+        logger.warn("ad", "广告处理中应用报服务器错误（节点/网络异常），提前结束本支", {
+          round,
+          elapsedMs,
+        });
+        return this.giveUpAndRestart(round, APP_ERROR_AD_NOTICE);
       }
 
       /**

@@ -15,7 +15,7 @@ import type { Logger } from "../core/logger";
 import type { TapPurpose } from "../safety/vote-guard";
 import { parseUiTree } from "../device/ui-parser";
 import { decodePngRgba } from "./play-badge";
-import { AD_ACTIVITY_PATTERN } from "./ad-layers";
+import { AD_ACTIVITY_PATTERN, findAppErrorDialog } from "./ad-layers";
 
 /**
  * 首页任务图标的像素定位参数。
@@ -339,6 +339,29 @@ export async function cleanHome(
     try {
       const xml = await deps.dumpUiXml();
       const tree = xml ? parseUiTree(xml) : null;
+      /**
+       * 任务开始前首页就挂着「抱歉，发生了错误」弹窗（节点波动）：
+       * 蒙层盲点无效，直接替用户点「再试一次」，比走完整轮启发式快得多。
+       */
+      const errorDialog = tree && tree.nodes.length > 0 ? findAppErrorDialog(tree.nodes) : null;
+      if (errorDialog?.button) {
+        const bx = Math.round(errorDialog.button.x + errorDialog.button.width / 2);
+        const by = Math.round(errorDialog.button.y + errorDialog.button.height / 2);
+        logger.warn("home", "首页挂着服务器错误弹窗（节点/网络异常），点击再试一次", { x: bx, y: by });
+        options.onStatus?.("应用报服务器错误（节点/网络异常），正在点击重试");
+        if (!(await deps.humanTap(bx, by, "dismiss-popup"))) {
+          return { clean: false, taps, aborted: true };
+        }
+        if (!(await deps.humanPause(1_500))) {
+          return { clean: false, taps, aborted: true };
+        }
+        taps += 1;
+        const afterError = await check();
+        if (afterError.clean) {
+          logger.info("home", "服务器错误弹窗重试后首页恢复干净");
+          return { clean: true, taps, aborted: false };
+        }
+      }
       const closeBtn = tree?.nodes.find(
         (n) =>
           n.resourceId.endsWith("tv_popup_today_not_show") ||
@@ -469,6 +492,10 @@ export async function recoverHome(
   let coldStartTries = 0;
   /** 残留广告页压屏的强启计数（独立于错误弹窗配额，见 foregroundWindow 注释） */
   let adRestartTries = 0;
+  /** 「发生了错误」弹窗检测次数（第 1 次点重试、第 2 次起冷启动，封顶 3） */
+  let errorDialogTries = 0;
+  /** 上次错误弹窗控件树检查的时间戳（节流，避免每轮 dump 拖慢主循环） */
+  let lastErrorCheckAt = -10_000;
 
   for (;;) {
     if (deps.isStopped()) {
@@ -518,6 +545,70 @@ export async function recoverHome(
             return "aborted";
           }
           continue;
+        }
+      }
+      /**
+       * ══ 模拟器实测（2027-01-02 MuMu，用户截图+mitmdump 日志取证）══
+       * 节点波动导致 TLS 握手失败时，重启后的 IdolChamp 挂在
+       * 「抱歉，发生了错误。请再试一次」弹窗上：前台包名正常、
+       * 首页图标永远 0 个。旧代码要烧满 14 秒 + 4 次盲点才走
+       * 「疑似挂死」启发式，且进度条一直显示无关文案。
+       * 现在每轮直接查控件树：第一帧看到先替用户点「再试一次」
+       * （节点多半已恢复，这一枪常能救活）；第二帧还在 → 立刻
+       * 冷启动重启，不再等启发式凑条件。独立计数，不挤占配额。
+       */
+      if (
+        deps.dumpUiXml &&
+        deps.restartApp &&
+        errorDialogTries < 3 &&
+        elapsed >= 4_000 &&
+        elapsed - lastErrorCheckAt >= 5_000
+      ) {
+        lastErrorCheckAt = elapsed;
+        try {
+          const xml = await deps.dumpUiXml();
+          const tree = xml ? parseUiTree(xml) : null;
+          const dialog = tree && tree.nodes.length > 0 ? findAppErrorDialog(tree.nodes) : null;
+          if (dialog) {
+            errorDialogTries += 1;
+            logger.warn("home", "检测到「发生了错误」弹窗（节点/网络异常）", {
+              try: errorDialogTries,
+              elapsedMs: elapsed,
+            });
+            if (errorDialogTries === 1 && dialog.button) {
+              options.onStatus?.("应用报服务器错误，正在点击再试一次");
+              const bx = Math.round(dialog.button.x + dialog.button.width / 2);
+              const by = Math.round(dialog.button.y + dialog.button.height / 2);
+              logger.info("home", "点击再试一次让应用重发请求", { x: bx, y: by });
+              if (!(await deps.humanTap(bx, by, "dismiss-popup"))) {
+                return "aborted";
+              }
+            } else {
+              /** 第二次仍在（或弹窗读不到按钮）：点重试无望，冷启动重启 */
+              options.onStatus?.("应用持续报服务器错误，正在强制关闭应用再重启");
+              try {
+                await deps.restartApp();
+              } catch (error) {
+                logger.warn("home", "错误弹窗重启失败", {
+                  reason: error instanceof Error ? error.message.slice(0, 80) : String(error),
+                });
+              }
+              startedAt = now();
+              taps = 0;
+              sawApp = false;
+              stableSince = null;
+              lastTapAt = -10_000;
+              lastErrorCheckAt = -10_000;
+              if (!(await deps.humanPause(3_500))) {
+                return "aborted";
+              }
+            }
+            continue;
+          }
+        } catch (error) {
+          logger.debug("home", "错误弹窗检查读屏失败（忽略）", {
+            reason: error instanceof Error ? error.message.slice(0, 60) : String(error),
+          });
         }
       }
       let shot: Buffer | null = null;

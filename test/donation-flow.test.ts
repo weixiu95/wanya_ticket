@@ -17,6 +17,7 @@ import {
   boxHeight,
   boxWidth,
   contentBandDifference,
+  findEndedContributeButton,
   hasDialogAnchor,
   matchUiNodes,
   normalizeText,
@@ -24,6 +25,8 @@ import {
   parseLocateHits,
   parseNumberReply,
   parseSemanticCenter,
+  pickContributeButton,
+  pickDialogHit,
   parseYesReply,
   textMatchScore,
   toDonationAmount,
@@ -243,6 +246,78 @@ test("弹窗锚点校验：真正的弹窗文本（含简繁/空格差异）算�
   assert.equal(hasDialogAnchor("參與後不可回收您的CHAMSIM。您想參與集資嗎?", "參與後不可回收您的CHAMSIM"), true);
   // normalizeText 会把繁体折成简体、去掉标点空格，简体版同样命中
   assert.equal(hasDialogAnchor("参与后不可回收您的 CHAMSIM", "參與後不可回收您的CHAMSIM"), true);
+});
+
+test("弹窗短语兜底：截断的弹窗文案靠「不可回收」认定（2027-01-02 误跳过取证）", () => {
+  // 真机场景：控件树里弹窗长文案被截断，整句锚点包含校验失败
+  const truncated = "参与后不可回收您的 CHA";
+  assert.equal(hasDialogAnchor(truncated, "參與後不可回收您的CHAMSIM"), false);
+  const picked = pickDialogHit([{ text: truncated }], "參與後不可回收您的CHAMSIM");
+  assert.ok(picked);
+  assert.equal(picked?.via, "fragment");
+});
+
+test("弹窗短语兜底：背景文字不含核心短语不会误认弹窗", () => {
+  // 截止日期行与余额行都不该被当成弹窗
+  const picked = pickDialogHit(
+    [
+      { text: "2026.12.31 23:59:59(KST) 已結束" },
+      { text: "我的 CHAMSIM" },
+    ],
+    "參與後不可回收您的CHAMSIM",
+  );
+  assert.equal(picked, null);
+});
+
+test("弹窗短语兜底：整句锚点命中优先于短语兜底", () => {
+  const picked = pickDialogHit(
+    [
+      { text: "不可回收说明（详情）" },
+      { text: "參與後不可回收您的CHAMSIM。您想參與集資嗎?" },
+    ],
+    "參與後不可回收您的CHAMSIM",
+  );
+  assert.equal(picked?.via, "anchor");
+});
+
+test("貢獻按钮选择：真机布局下选中高按钮而非扁标题行（2027-01-02 点错取证）", () => {
+  // 真机 1080×2400 实测：板块标题「貢獻」[0,910][1080,984] 宽1080高74，
+  // 真按钮「貢獻」[88,1464][992,1607] 宽904高143。旧代码按最宽选中标题，
+  // 点在输入框上，弹窗永不出现。新逻辑按高度选真按钮。
+  const nodes = [
+    node("貢獻", 0, 910, 1080, 74), // 扁标题行
+    node("貢獻", 88, 1464, 904, 143), // 真按钮
+  ];
+  const picked = pickContributeButton(nodes, 1080, 2400);
+  assert.ok(picked);
+  assert.equal(picked?.y, 1464, "应选高度更大的真按钮");
+});
+
+test("貢獻按钮选择：只有扁标题时退回最宽候选（极端滚动位置）", () => {
+  const nodes = [node("貢獻", 0, 910, 1080, 74)];
+  const picked = pickContributeButton(nodes, 1080, 2400);
+  assert.ok(picked);
+  assert.equal(picked?.width, 1080);
+});
+
+test("貢獻按钮选择：「貢獻者」不当成按钮", () => {
+  const nodes = [node("貢獻者", 214, 1098, 117, 62)];
+  assert.equal(pickContributeButton(nodes, 1080, 2400), null);
+});
+
+test("结束判据：按钮位置文字变「已結束」才算截止（大块按钮形态）", () => {
+  // 真机已结束活动：贡献按钮 [88,874][992,1017] 文字=已結束，宽904高143
+  const nodes = [node("已結束", 88, 874, 904, 143)];
+  assert.ok(findEndedContributeButton(nodes, 1080, 2400));
+});
+
+test("结束判据：进行中活动背景日期行不误判截止（扁文字非按钮形态）", () => {
+  // 进行中活动：日期行 [0,984][1080,1046] 含「已結束」但高仅 62px（<5%屏高）
+  const nodes = [
+    node("2027.01.31 23:59:59(KST) 已結束", 0, 984, 1080, 62),
+    node("貢獻", 88, 1464, 904, 143),
+  ];
+  assert.equal(findEndedContributeButton(nodes, 1080, 2400), null);
 });
 
 void suite.run();

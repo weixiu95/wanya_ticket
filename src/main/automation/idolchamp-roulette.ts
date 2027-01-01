@@ -32,6 +32,7 @@ import { dismissAdCooldown, dismissNoMoreAds, NO_MORE_ADS_NOTICE } from "./ad-co
 import {
   isAdActivityDescription,
   NO_ADS_RETRY_FAILED_MESSAGE,
+  APP_ERROR_RETRY_FAILED_MESSAGE,
   waitForAdStartWithRetry,
   type AdEntryScreen,
 } from "./ad-entry";
@@ -1016,6 +1017,15 @@ export class RouletteSkill {
       if (entry === "aborted") {
         return false;
       }
+      /**
+       * 节点/网络异常（TLS 失败、502）：与广告源异常同语义，
+       * 报 notice 放行队列，不硬中断（2027-01-02 用户确认）。
+       */
+      if (entry === "server-error") {
+        this.result.notice = APP_ERROR_RETRY_FAILED_MESSAGE;
+        this.emit("spin", spin, total, APP_ERROR_RETRY_FAILED_MESSAGE);
+        return false;
+      }
       if (entry === "no-ad") {
         this.result.errorMessage = NO_ADS_RETRY_FAILED_MESSAGE;
         this.emit("spin", spin, total, NO_ADS_RETRY_FAILED_MESSAGE);
@@ -1154,6 +1164,7 @@ export class RouletteSkill {
         humanPause: this.deps.humanPause,
         isStopped: this.deps.isStopped,
         logger: this.deps.logger,
+        dumpUiXml: this.deps.dumpUiXml,
       },
       { onStatus: (message) => this.emit("prepare", spin, total, message) },
     );
@@ -1169,7 +1180,7 @@ export class RouletteSkill {
   private async waitForAdEntry(
     spin: number,
     total: number,
-  ): Promise<"ad" | "ad-vision" | "no-ad" | "aborted"> {
+  ): Promise<"ad" | "ad-vision" | "no-ad" | "server-error" | "aborted"> {
     const { logger } = this.deps;
 
     /**
@@ -1226,6 +1237,9 @@ export class RouletteSkill {
     }
     if (result.state === "aborted") {
       return "aborted";
+    }
+    if (result.state === "server-error") {
+      return "server-error";
     }
     this.deps.logger.warn("roulette", "没有进入广告，轮盘在这里结束", {
       spin,
