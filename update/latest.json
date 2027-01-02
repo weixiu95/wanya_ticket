@@ -1,14 +1,14 @@
 {
-  "version": "1.0.22",
-  "url": "https://cnb.cool/wanyaauto.cloud/wanyaAuto/-/releases/download/v1.0.22/wanyaAuto.exe",
-  "mirrors": [
-    "https://github.com/weixiu95/wanya_ticket/releases/download/v1.0.22/wanyaAuto.exe",
-    "https://cnb.cool/wanyaauto.cloud/wanyaAuto/-/releases/download/latest/wanyaAuto.exe"
-  ],
-  "sha256": "a5637340ae62060ecb71bbce8338cfa434037b67aa86a4edd23c531f88e0f41d",
-  "size": 124454400,
-  "publishedAt": "2027-01-01T23:14:11.535Z",
-  "notes": "v1.0.22：捐赠贡献按钮点错根因修复（点真按钮、按钮形态判截止）；节点波动服务器错误弹窗识别放行队列；捐赠板块投票tab归位",
+  "version": "1.0.23",
+  "url": "https://cnb.cool/wanyaauto.cloud/wanyaAuto/-/releases/download/v1.0.23/wanyaAuto.exe",
+  "sha256": "8cd206f521a11bf33442a9f38c88f52b4228d0c0c0b32512503c078f9cc49458",
+  "size": 124467345,
+  "publishedAt": "2027-01-02T05:56:43.889Z",
+  "notes": "v1.0.23：广告弹出即接管（不再死等）；假叉3次定罪拉黑；Play弹窗抢焦点拉回封顶重启；小游戏顶部计数器改轮数",
   "force": true,
-  "fallbackUrl": "https://github.com/weixiu95/wanya_ticket/releases"
+  "fallbackUrl": "https://github.com/weixiu95/wanya_ticket/releases",
+  "mirrors": [
+    "https://github.com/weixiu95/wanya_ticket/releases/download/v1.0.23/wanyaAuto.exe",
+    "https://cnb.cool/wanyaauto.cloud/wanyaAuto/-/releases/download/latest/wanyaAuto.exe"
+  ]
 }
