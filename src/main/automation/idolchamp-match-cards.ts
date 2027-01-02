@@ -520,7 +520,13 @@ export class MatchCardsSkill {
       if (isStopped()) {
         return "aborted";
       }
-      this.emit("spin", stage, STAGES_PER_ROUND, `第 ${round} 轮 · 第 ${stage}/7 关`);
+      /**
+       * 顶部计数器语义（2027-01-02 用户反馈「共 7 次」混乱）：
+       * current/total 必须与轮盘/星星广告一致 = 第几轮/共几轮，
+       * 关数只进文案，不占计数器。否则「运行次数 10」的任务
+       * 进度条却显示「第 2 / 共 7 次」，用户以为轮数被改了。
+       */
+      this.emit(...stageProgress(round, maxRounds, stage));
       logger.info("matchcards", `开始第 ${stage} 关`, { round });
 
       const outcome = await this.playStage(stage);
@@ -1153,3 +1159,17 @@ export class MatchCardsSkill {
 /** 供单测：解析倒计时/分数 */
 export const testParseCountdown = parseCountdown;
 export const testParseScore = parseScore;
+
+/**
+ * 小游戏进度上报语义（2027-01-02 用户反馈修复）：
+ * 顶部计数器「第 X / 共 Y 次」必须与轮盘/星星广告一致 = 轮数，
+ * 关数只进文案。返回 [stage, current, total, message] 供 emit 展开。
+ */
+export function stageProgress(
+  round: number,
+  maxRounds: number,
+  stage: number,
+  suffix = "",
+): ["spin", number, number, string] {
+  return ["spin", round, maxRounds, `第 ${round} 轮 · 第 ${stage}/7 关${suffix}`];
+}

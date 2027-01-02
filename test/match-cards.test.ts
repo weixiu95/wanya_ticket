@@ -22,7 +22,7 @@ import {
   hueCosine,
   type CardSlot,
 } from "../src/main/automation/card-recognizer";
-import { testParseCountdown, testParseScore } from "../src/main/automation/idolchamp-match-cards";
+import { testParseCountdown, testParseScore, stageProgress } from "../src/main/automation/idolchamp-match-cards";
 import type { UiNode } from "../src/shared/api";
 import { createSuite } from "./helpers/assert";
 
@@ -243,6 +243,14 @@ test("parseScore：跳过「目标」取当前分", () => {
 
 test("parseScore：y>500 的分数不算当前分", () => {
   assert.equal(testParseScore([node("30分", 96, 800)]), null);
+});
+
+test("进度上报语义：计数器=轮数（第 X/共运行次数），关数只进文案（2027-01-02 用户反馈）", () => {
+  const [stage, current, total, message] = stageProgress(2, 10, 3);
+  assert.equal(stage, "spin");
+  assert.equal(current, 2, "current=第几轮，不是第几关");
+  assert.equal(total, 10, "total=运行次数，不是每轮 7 关");
+  assert.equal(message, "第 2 轮 · 第 3/7 关", "关数保留在文案里");
 });
 
 run();

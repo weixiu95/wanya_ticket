@@ -133,6 +133,38 @@ export type AdStartResult =
   | { state: "aborted" };
 
 /**
+ * 分段等待 + 广告弹出探测（2027-01-02 自1.log 修复）。
+ *
+ * 把一整档长等待切成 ≤4 秒的小段，每段醒来查一次前台窗口：
+ * 命中广告 Activity 就提前结束等待返回 "ad"。
+ * 探测失败（读窗口异常）不阻断等待，按原计划继续睡。
+ */
+async function waitWithAdProbe(
+  deps: AdStartDeps,
+  totalMs: number,
+): Promise<"done" | "ad" | "aborted"> {
+  const probeEveryMs = 4_000;
+  let remaining = totalMs;
+  for (;;) {
+    if (deps.isStopped()) {
+      return "aborted";
+    }
+    const slice = Math.min(probeEveryMs, remaining);
+    if (!(await deps.humanPause(slice))) {
+      return "aborted";
+    }
+    remaining -= slice;
+    if (remaining <= 0) {
+      return "done";
+    }
+    const desc = await deps.foregroundDescription().catch(() => "");
+    if (isAdActivityDescription(desc)) {
+      return "ad";
+    }
+  }
+}
+
+/**
  * 「广告不足」梯度重试外壳（用户规则 2026-12-22）。
  *
  * waitForAdStart 检测到「廣告不足」弹窗会先关弹窗再返回 no-ads，
@@ -214,8 +246,23 @@ export async function waitForAdStartWithRetry(
       if (deps.isStopped()) {
         return { state: "aborted" };
       }
-      if (!(await deps.humanPause(waitMs))) {
+      /**
+       * ══ 用户实测（2027-01-02 自1.log，用户截图取证）══
+       * 点了观看后广告其实已经弹出（Meta/AppLovin 全屏页），只是弹得比
+       * waitForAdStart 的 60 秒窗口晚；旧代码随后整段 15/30/60/180/300 秒
+       * 死睡，醒来 retryTap「找不到观看按钮」（按钮被广告压住了），
+       * 一路空转到第五档——屏幕上广告早就播完了，没人去关。
+       * 修闸：等待拆成 4 秒小段，每段醒来查一次前台 Activity，
+       * 广告已经弹出就立刻改判 ad，交广告处理器接管。
+       */
+      const probe = await waitWithAdProbe(deps, waitMs);
+      if (probe === "aborted") {
         return { state: "aborted" };
+      }
+      if (probe === "ad") {
+        logger.info("ad", "梯度等待期间广告已弹出，直接进入广告处理", { attempt });
+        deps.onStatus?.("等待期间广告已弹出，开始处理");
+        return { state: "ad" };
       }
       tapped = await retryTap();
       if (!tapped) {

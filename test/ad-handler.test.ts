@@ -28,6 +28,9 @@ import {
   isAdChoicesMenu,
   closeHitNearEdge,
   leftHostApp,
+  leftAppStreakDoomed,
+  noteCloseActIn,
+  blacklistRadiusFor,
   hasRetentionDialog,
   findRetentionContinueNode,
 } from "../src/main/automation/ad-handler";
@@ -572,6 +575,31 @@ test("「9s后可获得奖励」解锁提示要当倒计时认（奖励没解锁
 </hierarchy>`);
   const cd = findCountdownTextNode(nodes, 2664);
   assert.ok(cd, "解锁提示必须命中倒计时闸，否则形状层会提前点叉弹挽留弹窗");
+});
+
+/* -------------------------------------------------------------------------- */
+/*   2027-01-02 用户日志（自2.log）修复回归：假叉循环定罪 / 跳出应用升级      */
+/* -------------------------------------------------------------------------- */
+
+test("假叉计数：同一点 3 次「页面变了但广告没关」定罪拉黑", () => {
+  const counts: Array<{ x: number; y: number; acts: number }> = [];
+  const r = blacklistRadiusFor(1080);
+  assert.equal(noteCloseActIn(counts, 221, 376, r).doomed, false, "第 1 次不定罪");
+  assert.equal(noteCloseActIn(counts, 228, 380, r).doomed, false, "第 2 次不定罪（半径内算同一点）");
+  assert.equal(noteCloseActIn(counts, 221, 376, r).doomed, true, "第 3 次必须定罪");
+  // 自2.log 实测：假叉 (221,376) 与真叉 (~1060,280) 相距 800+px，
+  // 定罪假叉绝不能把右上角真叉一起冤枉拉黑
+  assert.equal(
+    noteCloseActIn(counts, 1060, 280, r).doomed,
+    false,
+    "远离假叉的真叉位置不受牵连",
+  );
+});
+
+test("跳出应用拉回 streak：不足 6 次不升级，达到 6 次升级重启", () => {
+  assert.equal(leftAppStreakDoomed(5), false, "第 5 次还允许继续拉回");
+  assert.equal(leftAppStreakDoomed(6), true, "第 6 次必须升级重启（自2.log 循环 150+ 次的教训）");
+  assert.equal(leftAppStreakDoomed(7), true);
 });
 
 void suite.run();

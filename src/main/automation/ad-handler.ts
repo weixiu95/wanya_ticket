@@ -359,6 +359,12 @@ export const AD_TIMEOUT_NOTICE = "广告超时卡住，重启应用重试";
 /** 广告播放中应用报服务器错误（TLS 失败/502）的进度条说明 */
 export const APP_ERROR_AD_NOTICE = "节点/网络异常：应用报服务器错误，重启应用重试";
 
+/**
+ * 跳出应用（浏览器/Play 商店弹窗）连续拉回无效的统一说明。
+ * 2027-01-02 自2.log：Play 底部弹窗抢焦点，旧代码无限拉回约 20 分钟。
+ */
+export const LEFT_APP_STUCK_NOTICE = "误跳出应用后连续拉回无效，重启应用重试";
+
 /** IdolChamp 包名。广告还在这个包里；跳去浏览器后包名会变 */
 export const HOST_PACKAGE = "com.nwz.ichampclient";
 
@@ -390,6 +396,41 @@ export function leftHostApp(pkg: string | null): boolean {
     return false;
   }
   return true;
+}
+
+/**
+ * 「点了页面变了但广告没关」的假叉计数（2027-01-02 自2.log 修复）。
+ *
+ * AppLovin 托管 Meta 广告实测：形状层反复把海报花纹打成 0.84 分假叉，
+ * 每点一次素材换帧（页面"变了"），旧逻辑 changed:true → 永不拉黑，
+ * 同一坐标循环到预算烧穿。同一点（黑名单半径内）累计 3 次即定罪。
+ *
+ * @param counts 该支广告的累计表（就地更新）
+ * @returns doomed=true 表示本次记录后达到定罪线，调用方应拉黑该点
+ */
+export function noteCloseActIn(
+  counts: Array<{ x: number; y: number; acts: number }>,
+  x: number,
+  y: number,
+  radius: number,
+): { acts: number; doomed: boolean } {
+  const hit = counts.find(
+    (point) => Math.abs(point.x - x) < radius && Math.abs(point.y - y) < radius,
+  );
+  if (hit) {
+    hit.acts += 1;
+    return { acts: hit.acts, doomed: hit.acts >= 3 };
+  }
+  counts.push({ x, y, acts: 1 });
+  return { acts: 1, doomed: false };
+}
+
+/** 跳出应用连续拉回升级重启的定罪线（2027-01-02 自2.log：旧版无限循环 20 分钟） */
+export const LEFT_APP_RETURN_LIMIT = 6;
+
+/** 连续拉回 streak 是否已达升级重启定罪线 */
+export function leftAppStreakDoomed(streak: number): boolean {
+  return streak >= LEFT_APP_RETURN_LIMIT;
 }
 
 /**
@@ -992,6 +1033,43 @@ export class AdHandler {
    */
   private failedClosePoints: Array<{ x: number; y: number }> = [];
 
+  /**
+   * 连续「前台不在宿主」被拉回的次数（2027-01-02 自2.log 修复）。
+   * Play 底部弹窗抢焦点时旧代码无限拉回 20 分钟；连续 6 次升级重启。
+   */
+  private leftAppReturns = 0;
+
+  /**
+   * returnIfLeftApp 判「拉不回」的挂起标志：tapChecked 内部调用点
+   * 不便逐层上抛，置位后由主循环下一轮开头统一走 giveUpAndRestart。
+   */
+  private leftAppStuckPending = false;
+
+  /**
+   * 同一个点当「关闭」点过之后页面变了、但广告始终没关的次数。
+   *
+   * ══ 用户实测（2027-01-02 自2.log，AppLovin 托管 Meta 广告）══
+   * 形状层把海报左侧花纹打成 close@221,376:0.84，真 X 在右上角
+   * (~1060,280)。每点假叉一次，素材换帧 → changed:true → 不拉黑；
+   * 下一帧同一个假叉又打 0.84 → 再点……循环 8 轮直到预算烧穿，
+   * 每次「页面变了」还顺手给多段预算顺延 +45 秒，越循环越烧。
+   * 修闸：同一点当 close 点了 3 次「页面变了但广告没关」= 假叉，
+   * 与点空一样拉黑，把后续轮次让给形状层其余候选与视觉兜底。
+   */
+  private closeActCounts: Array<{ x: number; y: number; acts: number }> = [];
+
+  /** 记一次「点了页面变了但广告没关」；累计 3 次拉黑该点 */
+  private noteCloseAct(x: number, y: number): void {
+    const { doomed } = noteCloseActIn(this.closeActCounts, x, y, this.blacklistRadius);
+    if (doomed) {
+      this.failedClosePoints.push({ x, y });
+      this.deps.logger.warn("ad", "这个位置当关闭点了 3 次页面都变但广告没关，判定假叉拉黑", {
+        x,
+        y,
+      });
+    }
+  }
+
   /** 安装浮层的叉不在节点里，最多换三个右上角位置去点 */
   private sheetCloseAttempts = 0;
 
@@ -1537,6 +1615,10 @@ export class AdHandler {
     this.metaSkipTappedAt = 0;
     this.metaSkipTaps = 0;
     this.metaSkipMisses = 0;
+    // 每支广告重新计「跳出应用拉回」与「假叉」计数（2027-01-02）
+    this.leftAppReturns = 0;
+    this.leftAppStuckPending = false;
+    this.closeActCounts = [];
     logger.info("ad", "广告开始计时", {
       budgetMs: TIMING.totalTimeoutMs,
       normalMaxMs: TIMING.normalMaxMs,
@@ -1582,6 +1664,9 @@ export class AdHandler {
       const away = await this.returnIfLeftApp();
       if (away === "aborted") {
         return "aborted";
+      }
+      if (away === "stuck") {
+        return this.giveUpAndRestart(round, LEFT_APP_STUCK_NOTICE);
       }
       if (away === "returned") {
         continue;
@@ -1753,6 +1838,10 @@ export class AdHandler {
           this.notAdRounds = 0;
           this.lastNotAdFrame = null;
           const step = await this.advanceClose(nodes, elapsedMs);
+          if (this.leftAppStuckPending) {
+            this.leftAppStuckPending = false;
+            return this.giveUpAndRestart(round, LEFT_APP_STUCK_NOTICE);
+          }
           if (step === "closed") {
             this.stats.elapsedMs = this.adElapsedMs(Date.now());
             logger.info("ad", "关闭成功", { round, ...this.getStats() });
@@ -1843,6 +1932,14 @@ export class AdHandler {
         break;
       }
       const step = await this.advanceClose(nodes, elapsedMs);
+      /**
+       * tapChecked 内部发现「连续拉回 6 次仍不在宿主」置的挂起标志：
+       * 统一在这里升级为卡死重启，不再空转下一轮（2027-01-02 自2.log）。
+       */
+      if (this.leftAppStuckPending) {
+        this.leftAppStuckPending = false;
+        return this.giveUpAndRestart(round, LEFT_APP_STUCK_NOTICE);
+      }
       if (step === "closed") {
         this.stats.elapsedMs = this.adElapsedMs(Date.now());
         logger.info("ad", "关闭成功", { round, ...this.getStats() });
@@ -2152,13 +2249,30 @@ export class AdHandler {
    *
    * 不在这里宣布广告结束。回到前台后，外层继续找关闭按钮。
    */
-  private async returnIfLeftApp(): Promise<"home" | "returned" | "aborted"> {
+  private async returnIfLeftApp(): Promise<"home" | "returned" | "stuck" | "aborted"> {
     const pkg = await this.deps.driver.getForegroundPackage(this.deps.serial).catch(() => null);
     if (!leftHostApp(pkg)) {
+      this.leftAppReturns = 0;
+      this.leftAppStuckPending = false;
       return "home";
     }
 
-    this.deps.logger.warn("ad", "点偏了，离开了应用，重新打开回到刚才的页面", { pkg });
+    /**
+     * ══ 用户实测（2027-01-02 自2.log，用户口述+截图取证）══
+     * 广告里第二次点「Google Play」没跳商店，而是弹出 Play 底部弹窗
+     * （前台 com.android.vending）。旧代码每轮「拉回 IdolChamp →
+     * 弹窗又抢焦点 → 再拉回」死循环 150+ 次、约 20 分钟，直到预算
+     * 顺延烧穿才重启。修两条：
+     * 1. 前台是 Play 商店时先按返回键——底部弹窗吃返回键，一按就关，
+     *    比拉回整应用快且不打断广告页；
+     * 2. 连续拉回 6 次仍不在宿主 = 弹窗关不掉/拉不回，升级按卡死
+     *    重启处理（stuck），绝不再无限循环。计数回到宿主即清零。
+     */
+    this.leftAppReturns += 1;
+    this.deps.logger.warn("ad", "点偏了，离开了应用，重新打开回到刚才的页面", {
+      pkg,
+      streak: this.leftAppReturns,
+    });
     this.deps.onStatus?.("点到了广告外面，正在回到应用");
     /**
      * 这一下跳出去如果是「当 Play 点的」造成的，那个点必假：
@@ -2180,6 +2294,31 @@ export class AdHandler {
         this.learnedPlayPoint = null;
       }
       this.lastPlayTap = null;
+    }
+    if (pkg === "com.android.vending") {
+      try {
+        await this.deps.driver.back(this.deps.serial);
+      } catch {
+        // 返回键失败就走拉回路径
+      }
+      if (!(await this.deps.humanPause(1_200))) {
+        return "aborted";
+      }
+      const pkgAfterBack = await this.deps.driver
+        .getForegroundPackage(this.deps.serial)
+        .catch(() => null);
+      if (!leftHostApp(pkgAfterBack)) {
+        this.deps.logger.info("ad", "返回键关掉了 Play 商店弹窗，已回到应用");
+        this.leftAppReturns = 0;
+        return "home";
+      }
+    }
+    if (leftAppStreakDoomed(this.leftAppReturns)) {
+      this.deps.logger.warn("ad", "跳出应用连续拉回 6 次仍回不来，按卡死重启处理", {
+        pkg: pkg ?? "",
+      });
+      this.leftAppReturns = 0;
+      return "stuck";
     }
     try {
       await this.deps.driver.bringAppToFront(this.deps.serial, HOST_PACKAGE);
@@ -2663,8 +2802,16 @@ export class AdHandler {
     /**
      * 游戏广告的倒计时在左下角，控件树里没有它。
      * 规则文档：必须等它走完再点页面，否则点不出 Google Play。
+     *
+     * 例外闸（2027-01-02 自2.log）：真游戏广告的倒计时不在控件树里，
+     * wakeAfterCountdown 只可能由 DOM 倒计时结束置位——它亮着而唤醒
+     * 配额又用尽时，像素角倒计时多半是海报数字假命中（自2.log 每轮
+     * 「左下角倒计时还在」钉死空等 187 秒）。放行找叉层，别再空等。
      */
-    if (this.countdownInCorner(image, elapsedMs)) {
+    if (
+      this.countdownInCorner(image, elapsedMs) &&
+      !(this.wakeAfterCountdown && this.revealCycles >= 5)
+    ) {
       this.sawCountdown = true;
       this.countdownClear = 0;
       this.deps.logger.info("ad", "左下角倒计时还在，等它走完再点页面");
@@ -2733,7 +2880,22 @@ export class AdHandler {
       }
     }
     if (hit === "countdown" && !skipToGlyphs) {
-      return "wait";
+      /**
+       * ══ 用户实测（2027-01-02 自2.log，tripo3d.ai Meta endcard）══
+       * DOM 倒计时已判结束（wakeAfterCountdown 反复置位），像素层却每轮
+       * 在海报笔画上假命中 countdown2.png 0.55；唤醒配额（revealCycles
+       * <5）用尽后，这条假命中把主循环钉死在 return "wait"——右上角
+       * 明明亮着真 X（用户截图圈出），形状层/视觉层一轮都没被轮到，
+       * 187 秒空等到超时重启。
+       * 修闸：DOM 已宣布倒计时结束 + 唤醒配额用尽时，像素倒计时命中
+       * 按假命中处理，放行形状层与视觉层找叉。
+       */
+      if (this.wakeAfterCountdown && this.revealCycles >= 5) {
+        this.deps.logger.info("ad", "唤醒配额已用尽且 DOM 倒计时已结束，像素倒计时命中按假命中放行找叉层");
+        skipToGlyphs = true;
+      } else {
+        return "wait";
+      }
     }
     if (hit === "none" && !skipToGlyphs && !this.outOfBudget()) {
       // 重截一次要 6 秒左右（截图 + 模板匹配），预算不够就别再截
@@ -4027,6 +4189,10 @@ export class AdHandler {
     if (away === "aborted") {
       return "aborted";
     }
+    if (away === "stuck") {
+      this.leftAppStuckPending = true;
+      return "wait";
+    }
     if (away === "returned") {
       // 这一下已经把页面点出应用，同一个坐标不要再点第二次
       if (kind === "close" || label.includes("关闭") || label.includes("角落")) {
@@ -4082,11 +4248,18 @@ export class AdHandler {
     }
     const afterNodes = xml ? parseUiNodes(xml) : [];
     if (!xml || adStillOpen(afterNodes) || pageLooksLikeWebAd(afterNodes)) {
+      if (kind === "close" || label.includes("关闭")) {
+        this.noteCloseAct(x, y);
+      }
       return "acted";
     }
     const leftLater = await this.returnIfLeftApp();
     if (leftLater === "aborted") {
       return "aborted";
+    }
+    if (leftLater === "stuck") {
+      this.leftAppStuckPending = true;
+      return "wait";
     }
     if (leftLater === "returned") {
       if (kind === "close" || label.includes("关闭") || label.includes("角落")) {
@@ -4111,6 +4284,9 @@ export class AdHandler {
       this.deps.logger.info("ad", "UI 树看着关了，但前台仍是广告 Activity，没有关闭", {
         window: endDesc.slice(-60),
       });
+      if (kind === "close" || label.includes("关闭")) {
+        this.noteCloseAct(x, y);
+      }
       return "acted";
     }
     return "closed";

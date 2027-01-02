@@ -570,4 +570,36 @@ test("server-error 不进广告不足五档梯度：外壳直接放行", async (
   );
 });
 
+test("梯度等待期间广告弹出：立即改判 ad，不再空睡下一档（2027-01-02 自1.log）", async () => {
+  let waitedMs = 0;
+  let retryCalls = 0;
+  const result = await waitForAdStartWithRetry(
+    baseDeps({
+      // waitForAdStart 先看到「广告不足」返回 no-ads（约 3 秒），进梯度
+      // 第一档 15 秒等待后，等待进行到 ≈11 秒时广告才真正弹出
+      foregroundDescription: async () =>
+        waitedMs >= 10_000
+          ? "Window{9f u0 com.nwz.ichampclient/com.applovin.adview.AppLovinFullscreenImmersiveActivity}"
+          : "Window{abc u0 com.nwz.ichampclient/.MainActivity}",
+      screenshot: async () => shot(200, 400),
+      aiClassify: async () => ({ state: "insufficient", confirm: [500, 750] }),
+      humanPause: async (ms?: number) => {
+        waitedMs += ms ?? 800;
+        return true;
+      },
+      now: () => waitedMs,
+    }),
+    async () => {
+      retryCalls += 1;
+      return true;
+    },
+  );
+  assert.equal(result.state, "ad");
+  assert.equal(retryCalls, 0, "广告已弹出就不该再点观看按钮");
+  assert.ok(
+    waitedMs < AD_INSUFFICIENT_WAITS_MS[0] + 10_000,
+    `必须在第一档 15 秒睡满前醒来接管广告，实际累计 ${waitedMs}ms`,
+  );
+});
+
 void suite.run();

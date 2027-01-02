@@ -50,6 +50,7 @@ import {
   parseUiNodes,
 } from "./ad-handler";
 import { recoverHome } from "./home-cleaner";
+import { stageProgress } from "./idolchamp-match-cards";
 import type { SkillDeps, SkillResult } from "./idolchamp-skills";
 import { decodePngRgba } from "./play-badge";
 import { jitteredTapPoint, locateSitDownChars } from "./sitdown-locator";
@@ -473,12 +474,11 @@ export class SitDownSkill {
         return "aborted";
       }
       const passive = stage > AGGRESSIVE_STAGES;
-      this.emit(
-        "spin",
-        stage,
-        STAGES_PER_ROUND,
-        `第 ${round} 轮 · 第 ${stage}/7 关${passive ? "（陪跑）" : ""}`,
-      );
+      /**
+       * 顶部计数器语义（2027-01-02 用户反馈）：current/total =
+       * 第几轮/共几轮，与轮盘/星星广告一致；关数只进文案。
+       */
+      this.emit(...stageProgress(round, maxRounds, stage, passive ? "（陪跑）" : ""));
       logger.info("sitdown", `开始第 ${stage} 关`, { round, passive });
 
       const outcome = await this.playStage(stage, passive);
