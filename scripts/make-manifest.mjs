@@ -34,7 +34,7 @@ import { fileURLToPath } from "node:url";
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-/** 解析命令行参数为对象 */
+/** 解析命令行参数为对象（重复的 --mirror 收集为数组，其余后者覆盖前者） */
 function parseArgs(argv) {
   const args = {};
   for (let i = 0; i < argv.length; i += 1) {
@@ -45,11 +45,14 @@ function parseArgs(argv) {
     const key = token.slice(2);
     const next = argv[i + 1];
     // 不带值的开关（如 --force）视为 true
-    if (next === undefined || next.startsWith("--")) {
-      args[key] = true;
+    const value = next === undefined || next.startsWith("--") ? true : next;
+    if (value !== true) i += 1;
+    if (key === "mirror") {
+      // 历史上这里直接 args[key]=value，两个 --mirror 后者覆盖前者，
+      // GitHub 备源被静默吞掉——v1.0.24 发布时实测发现，修正为累加
+      args.mirror = args.mirror === undefined ? [value] : [].concat(args.mirror, value);
     } else {
-      args[key] = next;
-      i += 1;
+      args[key] = value;
     }
   }
   return args;

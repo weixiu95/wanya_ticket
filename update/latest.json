@@ -1,14 +1,16 @@
 {
-  "version": "1.0.23",
-  "url": "https://cnb.cool/wanyaauto.cloud/wanyaAuto/-/releases/download/v1.0.23/wanyaAuto.exe",
-  "sha256": "8cd206f521a11bf33442a9f38c88f52b4228d0c0c0b32512503c078f9cc49458",
-  "size": 124467345,
-  "publishedAt": "2027-01-02T05:56:43.889Z",
-  "notes": "v1.0.23：广告弹出即接管（不再死等）；假叉3次定罪拉黑；Play弹窗抢焦点拉回封顶重启；小游戏顶部计数器改轮数",
+  "version": "1.0.24",
+  "url": "https://cnb.cool/wanyaauto.cloud/wanyaAuto/-/releases/download/v1.0.24/wanyaAuto-1.0.24-win.zip",
+  "format": "zip-dir",
+  "mirrors": [
+    "https://github.com/weixiu95/wanya_ticket/releases/download/v1.0.24/wanyaAuto-1.0.24-win.zip",
+    "https://cnb.cool/wanyaauto.cloud/wanyaAuto/-/releases/download/latest/wanyaAuto-1.0.24-win.zip"
+  ],
+  "sha256": "411ddecdd258c54a9f5f097b5fe9d726c6d52913cd1474ff213501dcbb867629",
+  "size": 179150883,
+  "publishedAt": "2027-01-02T10:31:05.911Z",
+  "notes": "v1.0.24：载荷改 zip-dir 目录形式（更新后启动不再二次解压，双击秒开）；小游戏整队保底跑满 14 轮（日送4+广告10）；新增年龄验证弹窗识别提示；zip 解压器带 zip-slip/zip-bomb 防护",
   "force": true,
   "fallbackUrl": "https://github.com/weixiu95/wanya_ticket/releases",
-  "mirrors": [
-    "https://github.com/weixiu95/wanya_ticket/releases/download/v1.0.23/wanyaAuto.exe",
-    "https://cnb.cool/wanyaauto.cloud/wanyaAuto/-/releases/download/latest/wanyaAuto.exe"
-  ]
+  "minShellVersion": "1.0.24"
 }
