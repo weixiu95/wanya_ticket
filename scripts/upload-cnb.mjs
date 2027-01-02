@@ -23,11 +23,16 @@
  * v1.0.15 发布时实测复现，勿改回原生实现。
  *
  * 用法（凭据只从环境变量读，绝不写进代码或提交仓库）：
- *   CNB_TOKEN=xxx node scripts/upload-cnb.mjs \
- *     --file release-v15/wanyaAuto.exe --tag v1.0.15 --also-tag latest
+ *   CNB_REPO=wanyaauto.cloud/wanyaAuto CNB_TOKEN=xxx node scripts/upload-cnb.mjs \
+ *     --file release/wanyaAuto.exe --file release/wanyaAuto-1.0.24-win.zip \
+ *     --tag v1.0.24 --also-tag latest [--notes "..."] [--dry-run]
  *
- * 发版惯例：exe 要同时挂 v1.0.15（精确版本）与 latest（滚动别名）两个 tag，
- * 清单里的两条 URL 都指向它们，互为备份。
+ * 发版惯例：壳 exe 与载荷 zip 都要同时挂 v1.0.2x（精确版本）与 latest
+ * （滚动别名）两个 tag——latest 上的同名资产会先删旧再传新，保证
+ * 不带版本号的固定链接
+ *   https://cnb.cool/wanyaauto.cloud/wanyaAuto/-/releases/download/latest/wanyaAuto.exe
+ * 永远指向最新版（v1.0.24 发布时踩过：只刷了 zip 没刷壳，固定链接停在旧版）。
+ * --dry-run 只查询不改动，用于发布前预演。
  * ═══════════════════════════════════════════════════════════════════════════
  */
 
@@ -38,11 +43,14 @@ import { fileURLToPath } from "node:url";
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const API = "https://api.cnb.cool";
-const REPO = process.env.CNB_REPO || "wanyauto.cloud/wanyaAuto";
+// 注意：仓库实际是 wanyaauto.cloud（两个 a）。v1.0.24 发布时默认值少个 u，
+// API 全线 errcode 5，被误判成 token 失效——勿再改错。
+const REPO = process.env.CNB_REPO || "wanyaauto.cloud/wanyaAuto";
 const TOKEN = process.env.CNB_TOKEN;
 
 function parseArgs(argv) {
   const args = {};
+  const multi = {};
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
     if (!token.startsWith("--")) continue;
@@ -51,10 +59,15 @@ function parseArgs(argv) {
     if (next === undefined || next.startsWith("--")) {
       args[key] = true;
     } else {
+      // 允许重复的开关（--file、--mirror 等）收集为数组，后者不再覆盖前者
+      if (key === "file") {
+        (multi.file ??= []).push(next);
+      }
       args[key] = next;
       i += 1;
     }
   }
+  args.__multi = multi;
   return args;
 }
 
@@ -68,6 +81,9 @@ function cnbApi(method, url, body, attempts = 12) {
   for (let i = 1; i <= attempts; i += 1) {
     const argv = [
       "-s", "-m", "60", "-X", method,
+      // api.cnb.cool 必须直连：走系统代理时代理链路波动会被网关表现成
+      // errcode 5 连续重试（v1.0.24 发布实测），--noproxy 后立稳
+      "--noproxy", "*",
       "-H", `Authorization: Bearer ${TOKEN}`,
       "-H", "Accept: application/json",
     ];
@@ -97,11 +113,27 @@ function cnbApi(method, url, body, attempts = 12) {
   return last;
 }
 
-/** 查询或创建指定 tag 的 Release，返回 release id（CNB 的 id 是字符串，勿转数字） */
+/**
+ * 分页查找指定 tag 的 Release，返回 release id（CNB 的 id 是字符串，勿转数字）。
+ * v1.0.24 发布时踩坑：releases 列表 API 的 per_page 参数不生效，每页固定只回
+ * 10 条，latest 别名排在第 2 页，只看第一页会误判不存在而重复创建撞 409。
+ * 必须按 10 条/页翻到底。
+ */
+function findRelease(tag) {
+  const PAGE_SIZE = 10; // CNB 无视 per_page，固定每页 10 条
+  for (let page = 1; page <= 10; page += 1) {
+    const list = cnbApi("GET", `${API}/${REPO}/-/releases?page=${page}`);
+    const releases = Array.isArray(list) ? list : list?.items ?? [];
+    const hit = releases.find((r) => (r.tag_name ?? r.tagName) === tag);
+    if (hit) return hit;
+    if (releases.length < PAGE_SIZE) break; // 最后一页
+  }
+  return null;
+}
+
+/** 查询或创建指定 tag 的 Release，返回 release id */
 function ensureRelease(tag, notes) {
-  const list = cnbApi("GET", `${API}/${REPO}/-/releases`);
-  const releases = Array.isArray(list) ? list : list?.items ?? [];
-  const hit = releases.find((r) => (r.tag_name ?? r.tagName) === tag);
+  const hit = findRelease(tag);
   if (hit) {
     console.log(`[CNB] Release ${tag} 已存在 id=${hit.id}`);
     return hit.id;
@@ -115,11 +147,8 @@ function ensureRelease(tag, notes) {
   });
   const id = created?.id;
   if (!id && created?.errcode === 409) {
-    // 并发/缓存下重复创建：重新列一次拿现成的
-    const retry = cnbApi("GET", `${API}/${REPO}/-/releases`);
-    const again = (Array.isArray(retry) ? retry : retry?.items ?? []).find(
-      (r) => (r.tag_name ?? r.tagName) === tag,
-    );
+    // 并发/缓存下重复创建：重新翻页找现成的
+    const again = findRelease(tag);
     if (again) {
       console.log(`[CNB] Release ${tag} 已存在（409 后查到）id=${again.id}`);
       return again.id;
@@ -130,6 +159,40 @@ function ensureRelease(tag, notes) {
   }
   console.log(`[CNB] Release ${tag} 已创建 id=${id}`);
   return id;
+}
+
+/**
+ * 替换语义：删除 release 上的同名旧资产。
+ * latest 滚动别名必须删旧传新，否则固定下载链接停在旧版（v1.0.24 实测：
+ * latest 的壳停在 1.0.23 没人发现）。资产 id 从 release 详情的 assets[] 拿
+ * （/-/releases/{id}/assets 子路径 404，勿用）。DELETE 成功返回 204 空体。
+ */
+function removeExistingAsset(releaseId, assetName) {
+  const detail = cnbApi("GET", `${API}/${REPO}/-/releases/${releaseId}`);
+  const assets = detail?.assets ?? [];
+  for (const a of assets) {
+    if ((a.name ?? a.asset_name) !== assetName) continue;
+    const delUrl = `${API}/${REPO}/-/releases/${releaseId}/assets/${a.id}`;
+    // 注意勿加 -o /dev/null：execFileSync 环境下 Windows curl 会报
+    // exit 23（write error）即使 DELETE 实际成功；204 无 body，stdout 只有状态码
+    const out = execFileSync(
+      "curl",
+      [
+        "-s", "-m", "60", "-X", "DELETE",
+        "--noproxy", "*",
+        "-H", `Authorization: Bearer ${TOKEN}`,
+        "-H", "Accept: application/json",
+        "-w", "%{http_code}",
+        delUrl,
+      ],
+      { encoding: "utf8" },
+    );
+    const code = out.trim().slice(-3);
+    if (!/^2\d\d$/.test(code)) {
+      throw new Error(`删除旧资产 ${assetName} (id=${a.id}) 失败: http=${code}`);
+    }
+    console.log(`[CNB] 已删除 ${assetName} 旧资产 id=${a.id}（替换为新版）`);
+  }
 }
 
 /** 上传单个附件：asset-upload-url → PUT(curl --upload-file) → POST verify_url */
@@ -147,6 +210,7 @@ function uploadAsset(releaseId, filePath, assetName) {
     "curl",
     [
       "-s", "-m", "1800", "-X", "PUT",
+      "--noproxy", "*",
       "-H", "Content-Type: application/octet-stream",
       "--upload-file", filePath,
       "-w", "%{http_code}",
@@ -161,6 +225,7 @@ function uploadAsset(releaseId, filePath, assetName) {
     "curl",
     [
       "-s", "-m", "60", "-X", "POST",
+      "--noproxy", "*",
       "-H", `Authorization: Bearer ${TOKEN}`,
       "-H", "Accept: application/json",
       "-w", "%{http_code}",
@@ -180,22 +245,40 @@ function main() {
     console.error("[FAIL] 请设置环境变量 CNB_TOKEN");
     process.exit(1);
   }
-  const filePath = resolve(projectRoot, typeof args.file === "string" ? args.file : "release/wanyaAuto.exe");
-  if (!existsSync(filePath)) {
-    console.error(`[FAIL] 找不到文件：${filePath}`);
-    process.exit(1);
+  // 支持多个 --file（壳 exe + 载荷 zip 一次传齐），兼容旧的单 --file 写法
+  const fileArgs = args.__multi?.file ?? [typeof args.file === "string" ? args.file : "release/wanyaAuto.exe"];
+  const files = fileArgs.map((f) => resolve(projectRoot, f));
+  for (const f of files) {
+    if (!existsSync(f)) {
+      console.error(`[FAIL] 找不到文件：${f}`);
+      process.exit(1);
+    }
   }
-  const assetName = typeof args.asset === "string" ? args.asset : basename(filePath);
   const notes = typeof args.notes === "string" ? args.notes : "";
+  const dryRun = args["dry-run"] === true;
   const tags = [args.tag, args["also-tag"]].filter((t) => typeof t === "string");
   if (tags.length === 0) {
-    console.error("[FAIL] 必须用 --tag 指定 Release 标签（如 v1.0.15），可用 --also-tag latest 双挂");
+    console.error("[FAIL] 必须用 --tag 指定 Release 标签（如 v1.0.24），可用 --also-tag latest 双挂");
     process.exit(1);
+  }
+  if (dryRun) {
+    console.log("[CNB] --dry-run：只解析目标 release，不删除、不上传");
+    for (const tag of tags) {
+      const hit = findRelease(tag);
+      console.log(`  ${tag} → ${hit ? `已存在 id=${hit.id}` : "不存在（正式运行会创建）"}`);
+    }
+    return;
   }
   for (const tag of tags) {
     const releaseId = ensureRelease(tag, notes);
-    uploadAsset(releaseId, filePath, assetName);
-    console.log(`[CNB] 完成 ${tag} → https://cnb.cool/${REPO}/-/releases/download/${tag}/${assetName}`);
+    for (const filePath of files) {
+      const assetName = basename(filePath);
+      // 同名旧资产一律删掉重传：精确 tag 下是"重发同版本"语义，
+      // latest 别名更是必须替换，否则固定链接停在旧版
+      removeExistingAsset(releaseId, assetName);
+      uploadAsset(releaseId, filePath, assetName);
+      console.log(`[CNB] 完成 ${tag} → https://cnb.cool/${REPO}/-/releases/download/${tag}/${assetName}`);
+    }
   }
 }
 
