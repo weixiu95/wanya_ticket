@@ -474,4 +474,65 @@ test("任务起点：首页挂着错误弹窗时 cleanHome 点再试一次后恢
   assert.deepEqual(taps[0], { x: 770, y: 1090 });
 });
 
+/* ---------------- 「您在哪一年出生？」年龄验证弹窗（2027-01-02 第十七轮实测） ---------------- */
+
+/** 拼一段含年龄验证弹窗的 uiautomator XML（第十七轮真机 dump 简化） */
+function ageVerifyXml(): string {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<hierarchy rotation="0">
+  <node text="您在哪一年出生？" clickable="false" bounds="[44,333][1036,419]" />
+  <node text="出生日期仅用于确认是否适合使用本服务。" clickable="false" bounds="[44,502][1036,630]" />
+  <node text="2013" clickable="false" bounds="[221,949][397,1081]" />
+</hierarchy>`;
+}
+
+test("任务起点：首页卡在年龄验证弹窗时 cleanHome 识别并返回 ageVerify，不乱点蒙层", async () => {
+  let taps = 0;
+  const result = await cleanHome(
+    {
+      screenshot: async () => homeShot(false),
+      humanTap: async () => {
+        taps += 1;
+        return true;
+      },
+      humanPause: async () => true,
+      isStopped: () => false,
+      logger: silentLogger,
+      dumpUiXml: async () => ageVerifyXml(),
+    },
+    { maxTaps: 0 },
+  );
+  assert.equal(result.clean, false);
+  assert.equal(result.ageVerify, true, "必须识别出年龄验证弹窗，否则用户看不出被谁挡住");
+  assert.equal(taps, 0, "年龄页不该烧蒙层盲点");
+});
+
+test("重启恢复：年龄验证弹窗优先于错误弹窗判据，直接停止不空烧冷启动", async () => {
+  let clock = 0;
+  let restarts = 0;
+  const result = await recoverHome(
+    {
+      foregroundPackage: async () => "com.nwz.ichampclient",
+      foregroundWindow: async () =>
+        "Window{u0 com.nwz.ichampclient/com.nwz.ichampclient.ui.xml.main.MainActivity}",
+      restartApp: async () => {
+        restarts += 1;
+      },
+      dumpUiXml: async () => ageVerifyXml(),
+      screenshot: async () => homeShot(false),
+      humanTap: async () => true,
+      humanPause: async (ms?: number) => {
+        clock += ms ?? 800;
+        return true;
+      },
+      isStopped: () => false,
+      logger: silentLogger,
+      now: () => clock,
+      maxWaitMs: 30_000,
+    },
+  );
+  assert.equal(result, "timeout");
+  assert.equal(restarts, 0, "年龄页不是网络错误，冷启动重启解决不了，不该动用重启配额");
+});
+
 void suite.run();

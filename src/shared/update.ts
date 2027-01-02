@@ -19,6 +19,15 @@
 import semver from "semver";
 
 /**
+ * 载荷形态（2027-01-02 启动慢优化）：
+ *   exe     —— 旧格式：载荷本身是 portable exe，拉起后会二次自解压（慢）
+ *   zip-dir —— 新格式：win-unpacked 目录打成的 zip，客户端解压后
+ *               直接运行目录里的原生 exe，没有二次解压
+ * 未声明按 exe 处理（兼容旧清单）。
+ */
+export type PayloadFormat = "exe" | "zip-dir";
+
+/**
  * 远程版本清单（latest.json）。
  *
  * 由发布脚本 `scripts/make-manifest.mjs` 生成并上传到固定 URL。
@@ -28,6 +37,8 @@ import semver from "semver";
 export interface UpdateManifest {
   /** 最新载荷版本号，形如 1.0.2 */
   version: string;
+  /** 载荷形态；缺省 = "exe"（旧 portable 载荷，兼容老清单） */
+  format?: PayloadFormat;
   /** 载荷 zip 的直链 */
   url: string;
   /**
@@ -140,6 +151,9 @@ export function parseManifest(raw: unknown): ManifestResult {
 
   /* ---- 可选字段：类型不符就丢弃，而不是让后续代码拿到意外的值 ---- */
   const size = typeof obj.size === "number" && obj.size > 0 ? obj.size : undefined;
+  /** 载荷形态：只认 "zip-dir"，其它值（包括伪造）一律回落 exe */
+  const format: PayloadFormat | undefined =
+    obj.format === "zip-dir" ? "zip-dir" : undefined;
   const notes = typeof obj.notes === "string" ? obj.notes.slice(0, 2_000) : undefined;
   const force = typeof obj.force === "boolean" ? obj.force : undefined;
   const publishedAt =
@@ -191,6 +205,7 @@ export function parseManifest(raw: unknown): ManifestResult {
     manifest: {
       version: normalizedVersion,
       url: parsedUrl.toString(),
+      ...(format ? { format } : {}),
       mirrors: mirrors.length > 0 ? mirrors : undefined,
       sha256: normalizedSha,
       size,

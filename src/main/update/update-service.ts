@@ -280,7 +280,16 @@ export class UpdateService {
     }
 
     const tempDir = join(userDataDir, "update-temp");
-    const tempFile = join(tempDir, `payload-${manifest.version}.exe`);
+    /**
+     * 载荷形态分流（2027-01-02 启动慢优化）：
+     *   zip-dir（新）—— win-unpacked 目录 zip，客户端解压后直跑原生 exe；
+     *   exe（旧清单缺省）—— portable 载荷，拉起后还要二次自解压。
+     */
+    const isZipPayload = manifest.format === "zip-dir";
+    const tempFile = join(
+      tempDir,
+      `payload-${manifest.version}.${isZipPayload ? "zip" : "exe"}`,
+    );
 
     try {
       /* ---- 1. 下载 ---- */
@@ -377,7 +386,9 @@ export class UpdateService {
 
       /* ---- 3. 安装到载荷目录 ---- */
       this.setState({ phase: "installing" });
-      const installedPath = this.payloads.install(tempFile, manifest.version);
+      const installedPath = isZipPayload
+        ? this.payloads.installZip(tempFile, manifest.version)
+        : this.payloads.install(tempFile, manifest.version);
 
       if (!installedPath) {
         /**

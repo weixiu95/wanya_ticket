@@ -15,7 +15,7 @@ import type { Logger } from "../core/logger";
 import type { TapPurpose } from "../safety/vote-guard";
 import { parseUiTree } from "../device/ui-parser";
 import { decodePngRgba } from "./play-badge";
-import { AD_ACTIVITY_PATTERN, findAppErrorDialog } from "./ad-layers";
+import { AD_ACTIVITY_PATTERN, findAgeVerifyDialog, findAppErrorDialog } from "./ad-layers";
 
 /**
  * 首页任务图标的像素定位参数。
@@ -256,6 +256,12 @@ export interface HomeCleanResult {
   taps: number;
   /** 是否被用户中止 */
   aborted: boolean;
+  /**
+   * 是否卡在「您在哪一年出生？」年龄验证弹窗上。
+   * 换设备/重装首启才会出现，程序不自动填年份（跨分辨率太脆、
+   * 填错写死未成年风险高），识别到就交调用方给出可操作提示。
+   */
+  ageVerify?: boolean;
 }
 
 export interface HomeCleanOptions {
@@ -361,6 +367,17 @@ export async function cleanHome(
           logger.info("home", "服务器错误弹窗重试后首页恢复干净");
           return { clean: true, taps, aborted: false };
         }
+      }
+      /**
+       * 年龄验证弹窗（2027-01-02 第十七轮实测）：换设备/重装首启会弹
+       * 「您在哪一年出生？」，盖死首页且蒙层点不掉。程序不自动滚轮填年份
+       * （跨分辨率太脆、填错写死未成年风险高），识别到就交调用方提示用户
+       * 手动设一次成年生日——设过后不再复现，是一次性门槛。
+       */
+      if (tree && tree.nodes.length > 0 && findAgeVerifyDialog(tree.nodes)) {
+        logger.warn("home", "首页卡在「您在哪一年出生？」年龄验证弹窗，需手动设置成年生日");
+        options.onStatus?.("应用要求先填写出生日期（年龄验证），请在模拟器里手动选一个成年年份后确认");
+        return { clean: false, taps, aborted: false, ageVerify: true };
       }
       const closeBtn = tree?.nodes.find(
         (n) =>
@@ -568,6 +585,17 @@ export async function recoverHome(
         try {
           const xml = await deps.dumpUiXml();
           const tree = xml ? parseUiTree(xml) : null;
+          /**
+           * 年龄验证弹窗（2027-01-02 第十七轮实测）：换设备/重装首启会弹
+           * 「您在哪一年出生？」，冷启动重启也解决不了（它不是网络错误）。
+           * 优先于错误弹窗判据识别，命中就提示用户手动设成年生日并停止，
+           * 不再空烧冷启动配额。
+           */
+          if (tree && tree.nodes.length > 0 && findAgeVerifyDialog(tree.nodes)) {
+            logger.warn("home", "首页卡在「您在哪一年出生？」年龄验证弹窗，需手动设置成年生日");
+            options.onStatus?.("应用要求先填写出生日期（年龄验证），请在模拟器里手动选一个成年年份后确认");
+            return "timeout";
+          }
           const dialog = tree && tree.nodes.length > 0 ? findAppErrorDialog(tree.nodes) : null;
           if (dialog) {
             errorDialogTries += 1;

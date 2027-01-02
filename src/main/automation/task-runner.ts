@@ -816,10 +816,18 @@ export class TaskRunner {
          * 大家快坐好 2026-12-29 接入：打 1~4 关，第 5 关故意输（人工过不了，
          * 防机器识别），每轮过 4 关自动发 10 心。
          */
+        /**
+         * 小游戏轮数不跟全局次数走（2027-01-02 用户纠正）：
+         * 游戏券日上限固定 14 张 = 系统每日送 4 + 看广告得 10，
+         * 一轮耗一张。整队从轮盘起跑时前端传的是轮盘的次数（10），
+         * 若照抄会把每天白剩的 4 张券扔掉——所以取
+         * max(用户次数, 14)：用户拖到 14 以上照用户，拖低了也跑满券数。
+         */
+        const gameRounds = Math.max(maxSpins ?? 0, 14);
         outcome =
           game === "sit-down"
-            ? await new SitDownSkill(deps).run(maxSpins ?? 14)
-            : await new MatchCardsSkill(deps).run(maxSpins ?? 10);
+            ? await new SitDownSkill(deps).run(gameRounds)
+            : await new MatchCardsSkill(deps).run(gameRounds);
         break;
       default:
         outcome = {

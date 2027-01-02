@@ -38,6 +38,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import semver from "semver";
+import { extractZip } from "./zip-extract";
 
 /** 载荷文件名，与 electron-builder 的 artifactName 保持一致 */
 const PAYLOAD_EXE_NAME = "wanyaAuto.exe";
@@ -163,7 +164,16 @@ export class PayloadManager {
     return join(this.payloadRoot, safe, PAYLOAD_EXE_NAME);
   }
 
-  /** 判断某个版本是否已完整安装 */
+  /**
+   * 判断某个版本是否已完整安装。
+   *
+   * 两种载荷形态并存（2027-01-02 起新发布用 zip-dir）：
+   *   - 旧格式：目录里就一个自解压 portable exe；
+   *   - 新格式：win-unpacked 目录解压，入口 exe + 一堆 dll。
+   * 共同判据：入口文件存在、体积合理、PE 头有效。
+   * zip-dir 解压走「临时目录 → 校验 → 原子改名」，半截状态
+   * 永远不会出现在版本目录里，无需额外完成标记。
+   */
   isInstalled(version: string): boolean {
     try {
       const exePath = this.payloadExePath(version);
@@ -303,6 +313,64 @@ export class PayloadManager {
   }
 
   /**
+   * 安装 zip-dir 格式载荷（2027-01-02 启动慢优化，新发布走这里）。
+   *
+   * 载荷是 win-unpacked 目录打成的 zip：解压到 payload\<version>.partial\，
+   * 校验入口 exe 后整目录原子改名进 payload\<version>\。
+   * 启动时直接跑目录里的原生 Electron exe——没有旧格式「portable 载荷
+   * 二次 NSIS 自解压」那 27 秒，双击更新后下次启动即秒开。
+   *
+   * @param sourceZip 已通过 SHA-256 校验的 zip 临时文件
+   * @param version   目标版本
+   * @returns 安装后的入口 exe 路径；失败返回 null（半成品已清理）
+   */
+  installZip(sourceZip: string, version: string): string | null {
+    let safeVersion: string | null = null;
+    try {
+      safeVersion = semver.valid(version);
+    } catch {
+      return null;
+    }
+    if (!safeVersion) {
+      return null;
+    }
+
+    const targetDir = join(this.payloadRoot, safeVersion);
+    const partialDir = `${targetDir}.partial`;
+    const target = join(targetDir, PAYLOAD_EXE_NAME);
+
+    try {
+      this.ensureRoot();
+      // 清掉上次失败留下的半成品
+      rmSync(partialDir, { recursive: true, force: true });
+      mkdirSync(partialDir, { recursive: true });
+
+      extractZip(sourceZip, { destDir: partialDir, maxFileBytes: 512_000_000 });
+
+      // 入口 exe 必须存在且是合法 PE（zip 里缺 wanyaAuto.exe 视为坏包）
+      const partialExe = join(partialDir, PAYLOAD_EXE_NAME);
+      if (!existsSync(partialExe) || !isPortableExecutable(partialExe)) {
+        throw new Error("zip 载荷缺少合法入口 exe");
+      }
+
+      // 旧版本目录若还在（重装同版本场景）先删掉，再原子改名顶上
+      if (existsSync(targetDir)) {
+        rmSync(targetDir, { recursive: true, force: true });
+      }
+      renameSync(partialDir, targetDir);
+    } catch {
+      try {
+        rmSync(partialDir, { recursive: true, force: true });
+      } catch {
+        // 清理失败不影响返回结果
+      }
+      return null;
+    }
+
+    return this.isInstalled(safeVersion) ? target : null;
+  }
+
+  /**
    * 切换启用版本（写 active.json）。
    *
    * 先写临时文件再 rename，避免写入过程中断电导致 active.json 变成半截 JSON
@@ -390,13 +458,32 @@ export class PayloadManager {
     try {
       let total = 0;
       for (const version of this.listInstalled()) {
-        total += statSync(this.payloadExePath(version)).size;
+        // 新格式是多文件目录、旧格式是单 exe，统一递归统计
+        total += dirSize(join(this.payloadRoot, semver.valid(version) ?? version));
       }
       return total;
     } catch {
       return 0;
     }
   }
+}
+
+/** 递归目录体积（zip-dir 载荷是多文件目录） */
+function dirSize(root: string): number {
+  let sum = 0;
+  try {
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      const child = join(root, entry.name);
+      if (entry.isDirectory()) {
+        sum += dirSize(child);
+      } else {
+        sum += statSync(child).size;
+      }
+    }
+  } catch {
+    // 目录不存在/无权限时按 0 计
+  }
+  return sum;
 }
 
 /**

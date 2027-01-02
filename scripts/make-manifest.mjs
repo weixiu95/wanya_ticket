@@ -2,15 +2,23 @@
  * 生成远程版本清单 latest.json。
  *
  * ═══════════════════════════════════════════════════════════════════════════
- * 发布流程（每次发版照做即可）：
+ * 发布流程（每次发版照做即可，2027-01-02 起推荐 zip-dir 载荷）：
  *
  *   1. 改 package.json 的 version（例如 1.0.2）
- *   2. npm run package            → 产出 release/wanyaAuto.exe
- *   3. npm run manifest -- --url https://你的域名/wanyaAuto.exe
- *                                 → 产出 release/latest.json
- *   4. 把 wanyaAuto.exe 与 latest.json 一起上传到服务器同一目录
+ *   2. npm run package            → 产出 release/wanyaAuto.exe（引导壳）
+ *      npm run payload:zip        → 产出 release/wanyaAuto-<ver>-win.zip（新载荷）
+ *   3. npm run manifest -- --file release/wanyaAuto-<ver>-win.zip \
+ *          --url https://你的域名/wanyaAuto-<ver>-win.zip --min-shell <ver>
+ *                                 → 产出 release/latest.json（自动写 format:"zip-dir"）
+ *   4. 把 zip 与 latest.json 一起上传到服务器同一目录
  *
- * 清单里的 sha256 由本脚本对实际 exe 计算，绝不手填——
+ * 仍兼容旧格式：--file 指到 portable exe 时清单不写 format，
+ * 客户端走旧 install() 路径（会二次自解压，慢）。
+ * ⚠ 切 zip 载荷必须带 --min-shell=首个支持 zip 的壳版本（1.0.24；
+ *   1.0.23 及更早的壳没有 zip-extract，不认识 zip 载荷），
+ *   否则老用户会下载到一个装不上的 zip。
+ *
+ * 清单里的 sha256 由本脚本对实际文件计算，绝不手填——
  * 手填的哈希一旦与实际文件不符，所有用户都会卡在「校验失败」。
  * ═══════════════════════════════════════════════════════════════════════════
  *
@@ -85,6 +93,15 @@ function main() {
   const sha256 = sha256Of(exePath);
 
   /**
+   * 载荷形态自动判定（2027-01-02 启动慢优化）：
+   * --file 指向 .zip（win-unpacked 目录打包，见 npm run payload:zip）
+   * → 清单写 format:"zip-dir"，客户端解压后直接运行目录内原生 exe，
+   *    不再有 portable 载荷二次自解压的 27 秒；
+   * 指向 .exe → 旧 portable 载荷，不写 format（老清单兼容）。
+   */
+  const isZipPayload = /\.zip$/i.test(exePath);
+
+  /**
    * R2 镜像直链（可选，强烈建议提供）。
    *
    * 提供后清单变成：
@@ -112,6 +129,7 @@ function main() {
   const manifest = {
     version,
     url: primaryUrl,
+    ...(isZipPayload ? { format: "zip-dir" } : {}),
     ...(mirrors.length > 0 ? { mirrors } : {}),
     sha256,
     size,

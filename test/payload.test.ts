@@ -14,7 +14,7 @@
  */
 
 import { createSuite } from "./helpers/assert";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isPortableExecutable, PayloadManager } from "../src/main/update/payload-manager";
@@ -161,6 +161,121 @@ test("合法版本号能正确拼出路径", () => {
   const path = manager.payloadExePath("1.2.3");
   assert.ok(path.includes("1.2.3"), "路径应包含版本号");
   assert.ok(path.endsWith("wanyaAuto.exe"), "路径应以载荷文件名结尾");
+});
+
+/* -------------------------------------------------------------------------- */
+/*            用例 4：zip-dir 载荷（2027-01-02 启动慢优化）                    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 手工构造最小 zip 文件（Stored + Deflate 混合，中央目录齐全）。
+ * 条目 [{ name, data, deflate? }]；不写数据描述符，本地头大小字段完整。
+ */
+function buildZip(entries: Array<{ name: string; data: Buffer; deflate?: boolean }>): Buffer {
+  const { deflateRawSync } = require("node:zlib") as typeof import("node:zlib");
+  const locals: Buffer[] = [];
+  const centrals: Buffer[] = [];
+  let offset = 0;
+  for (const e of entries) {
+    const isDir = e.name.endsWith("/");
+    const nameBuf = Buffer.from(e.name, "utf8");
+    const payload = isDir ? Buffer.alloc(0) : e.deflate ? deflateRawSync(e.data) : e.data;
+    const method = isDir ? 0 : e.deflate ? 8 : 0;
+    const local = Buffer.alloc(LOCAL_FIXED + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(e.deflate && !isDir ? 0x800 : 0, 6);
+    local.writeUInt16LE(method, 8);
+    local.writeUInt32LE(0, 14); // crc（解压器不校验，载荷完整性由 sha256 兜底）
+    local.writeUInt32LE(payload.length, 18);
+    local.writeUInt32LE(isDir ? 0 : e.data.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(local, LOCAL_FIXED);
+    locals.push(local, payload);
+
+    const central = Buffer.alloc(46 + nameBuf.length);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(e.deflate && !isDir ? 0x800 : 0, 8);
+    central.writeUInt16LE(method, 10);
+    central.writeUInt32LE(0, 14);
+    central.writeUInt32LE(payload.length, 20);
+    central.writeUInt32LE(isDir ? 0 : e.data.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(offset, 42);
+    nameBuf.copy(central, 46);
+    centrals.push(central);
+
+    offset += local.length + payload.length;
+  }
+  const cdStart = offset;
+  const cdBuf = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(cdStart, 16);
+  return Buffer.concat([...locals, cdBuf, eocd]);
+}
+
+const LOCAL_FIXED = 30;
+/** 最小合法 PE 的字节（体积粗筛要 ≥1MB，这里填充到 1MB+） */
+const fakeExe20 = (() => {
+  const buf = Buffer.alloc(1_100_000, 0);
+  buf[0] = 0x4d;
+  buf[1] = 0x5a;
+  buf.writeUInt32LE(0x40, 0x3c);
+  buf[0x40] = 0x50;
+  buf[0x41] = 0x45;
+  return buf;
+})();
+
+test("zip-dir 载荷解压安装成功，入口指向目录内原生 exe", () => {
+  const root = join(workDir, "ziptest");
+  mkdirSync(root, { recursive: true });
+  const manager = new PayloadManager(root, "1.0.1");
+  const zip = buildZip([
+    { name: "resources/", data: Buffer.alloc(0) },
+    { name: "resources/app.asar", data: Buffer.from("asar-fake"), deflate: true },
+    { name: "wanyaAuto.exe", data: fakeExe20 },
+  ]);
+  const zipFile = join(root, "payload.zip");
+  writeFileSync(zipFile, zip);
+
+  const installed = manager.installZip(zipFile, "2.0.0");
+  assert.ok(installed !== null, "zip-dir 载荷应安装成功");
+  assert.ok(installed!.endsWith("wanyaAuto.exe"));
+  assert.ok(installed!.includes(join("payload", "2.0.0")), `入口应在版本目录内：${installed}`);
+  assert.equal(manager.isInstalled("2.0.0"), true);
+  assert.ok(existsSync(join(root, "payload", "2.0.0", "resources", "app.asar")), "子文件应解压到位");
+});
+
+test("zip slip 攻击条目（../逃逸路径）整包拒绝", () => {
+  const root = join(workDir, "ziptest2");
+  mkdirSync(root, { recursive: true });
+  const manager = new PayloadManager(root, "1.0.1");
+  const zip = buildZip([
+    { name: "../../evil.txt", data: Buffer.from("pwn") },
+    { name: "wanyaAuto.exe", data: fakeExe20 },
+  ]);
+  const zipFile = join(root, "slip.zip");
+  writeFileSync(zipFile, zip);
+  const installed = manager.installZip(zipFile, "2.0.1");
+  assert.equal(installed, null, "含逃逸路径的 zip 必须整包拒绝");
+  assert.equal(existsSync(join(root, "payload", "2.0.1")), false, "拒绝后不得留下版本目录");
+  assert.equal(existsSync(join(root, "payload", "2.0.1.partial")), false, "半成品必须清理");
+});
+
+test("zip 缺入口 exe 视为坏包", () => {
+  const root = join(workDir, "ziptest3");
+  mkdirSync(root, { recursive: true });
+  const manager = new PayloadManager(root, "1.0.1");
+  const zip = buildZip([{ name: "readme.txt", data: Buffer.from("no exe here") }]);
+  const zipFile = join(root, "noexe.zip");
+  writeFileSync(zipFile, zip);
+  assert.equal(manager.installZip(zipFile, "2.0.2"), null);
 });
 
 void suite.run();
